@@ -4,7 +4,7 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.164"
+#property version   "1.165"
 #property description "双向网格：参考EA引擎（38档手数阶梯 + 100/150点间隔 + 统一止盈线 + 即时重开）+ 大单边预测停单"
 
 #include <Trade\Trade.mqh>
@@ -219,7 +219,7 @@ input int    SlipPauseSec       = 30;            // 滑点超阈后的暂停秒�
 input bool   SlipIgnorePositive = true;          // 有利滑点（抢到更好价格）不计入暂停判断（默认开）
 
 input group "===== 重要经济新闻过滤 ====="
-input bool   EnableNewsFilter   = false;         // 新闻过滤总开关（默认关；需终端有经济日历数据，取不到自动不拦）
+input bool   EnableNewsFilter   = true;          // 新闻过滤总开关（默认自动开；取不到日历数据自动不拦，无需手动开启）
 input int    NewsImportance     = 3;             // 只拦重要性≥该级别的事件（3=高，2=中高，1=低；默认3只拦高）
 input string NewsCurrencies     = "USD";         // 关注货币（逗号分隔，如 USD,EUR；空串=所有货币都拦）
 input int    NewsBeforeMin      = 15;            // 数据公布前 N 分钟停开新仓

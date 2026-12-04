@@ -4,7 +4,7 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.162"
+#property version   "1.164"
 #property description "双向网格：参考EA引擎（38档手数阶梯 + 100/150点间隔 + 统一止盈线 + 即时重开）+ 大单边预测停单"
 
 #include <Trade\Trade.mqh>
@@ -212,6 +212,21 @@ input bool   EnableTimeFilter   = false;         // 启用交易时段
 input int    StartHour          = 0;             // 开始小时（服务器时间）
 input int    EndHour            = 23;            // 结束小时
 
+input group "===== 滑点检测 + 超阈暂停 ====="
+input bool   EnableSlipDiag     = true;          // 滑点记录诊断：成交后读真实成交价与请求价对比，写日志（默认开）
+input int    SlipPausePoints    = 25;            // 实际滑点超过该点数→暂停开仓N秒（0=只记录不暂停）；黄金建议20-30
+input int    SlipPauseSec       = 30;            // 滑点超阈后的暂停秒数（暂停期只停开新仓，止盈/平仓照常）
+input bool   SlipIgnorePositive = true;          // 有利滑点（抢到更好价格）不计入暂停判断（默认开）
+
+input group "===== 重要经济新闻过滤 ====="
+input bool   EnableNewsFilter   = false;         // 新闻过滤总开关（默认关；需终端有经济日历数据，取不到自动不拦）
+input int    NewsImportance     = 3;             // 只拦重要性≥该级别的事件（3=高，2=中高，1=低；默认3只拦高）
+input string NewsCurrencies     = "USD";         // 关注货币（逗号分隔，如 USD,EUR；空串=所有货币都拦）
+input int    NewsBeforeMin      = 15;            // 数据公布前 N 分钟停开新仓
+input int    NewsAfterMin       = 15;            // 数据公布后 N 分钟停开新仓
+input int    NewsLookAheadHours = 24;            // 预读未来多少小时内的日历（默认24）
+input int    NewsWarnMin        = 60;            // 提前预警：事件前N分钟在面板/日志提示（0=不预警；不影响前后拦截窗口）
+
 input group "===== 面板（自适应） ====="
 input bool  ShowPanel = true;                        // 显示面板
 input ENUM_BASE_CORNER PanelCorner = CORNER_LEFT_UPPER; // 面板位置：左上/右上/左下/右下
@@ -280,6 +295,19 @@ bool     g_th_on      = true;          // 趋势健康度开关（面板按钮�
 bool     g_ex_on      = true;          // 趋势衰竭开关（面板按钮）：默认开；开=五级衰竭判据参与
 bool     g_l2_on      = false;         // 第二层开关（面板按钮）：开=新单进二层独立网格/独立止盈；关=二层并回一层摊平
 bool     g_freepass_limit_on = false;  // 11单限制开关（面板按钮）：默认关=≤11单放行不受趋势限制；开=≤11单也要过趋势闸门
+// === 滑点检测 + 超阈暂停 ===
+datetime g_slip_pause_until = 0;       // 滑点超阈后的开仓暂停截止时刻（只停开新仓）
+double   g_slip_last = 0.0;            // 最近一笔实际滑点（点，正=对己不利）
+double   g_slip_max  = 0.0;            // 本次运行最大不利滑点（点）
+int      g_slip_cnt  = 0;              // 已记录的成交笔数
+double   g_slip_sum  = 0.0;            // 滑点累计（用于算均值）
+datetime g_slip_log_t = 0;             // 滑点日志限频
+// === 经济新闻过滤（缓存日历，取不到数据自动降级不拦） ===
+datetime g_news_next    = 0;           // 下一个重要事件的公布时刻（服务器时间）
+string   g_news_title   = "";          // 下一个重要事件名（用于面板/日志）
+datetime g_news_scan_at = 0;           // 上次扫描日历的时刻（限频，60秒一次）
+bool     g_news_hit     = false;       // 当前是否处于新闻禁开窗口
+datetime g_news_warned_at = 0;         // 已预警过的事件时刻（同一事件只提示一次）
 // === 顺势链状态（手动按钮 / 自动模式共用） ===
 bool     g_tc_active    = false;      // 是否有正在铺的顺势链
 int      g_tc_side      = -1;         // 顺势侧（SIDE_BUY/SIDE_SELL）
@@ -1382,20 +1410,176 @@ double IntervalForSide(const int side, const int count)
 }
 
 //==================================================================
+// 滑点检测 + 超阈暂停 + 经济新闻过滤（v1.163）
+// 设计要点：
+//  - 请求价 = 下单瞬间的 Ask/Bid；成交价 = CTrade.ResultPrice()（券商真实成交价）
+//  - 滑点 = 成交价 - 请求价，按方向折成「对己不利为正」：多单成交价>请求价=亏；空单成交价<请求价=亏
+//  - 超阈暂停只拦开新仓（首单/加仓/补仓/顺势链统一在两处开仓函数入口调用），不碰平仓/改TP
+//  - 新闻用 MQL5 内置经济日历；终端没日历数据或读取失败 → 自动降级为不拦，不误伤交易
+//==================================================================
+
+// 把一笔成交的真实滑点记入统计，并按阈值决定是否暂停开仓
+void RecordSlippage(const int side, const double req_price, const string tag)
+{
+   if(!EnableSlipDiag) return;
+   double fill = trade.ResultPrice();
+   if(fill <= 0.0 || req_price <= 0.0) return;   // 券商没返回成交价，跳过
+   double raw = (side == SIDE_BUY) ? (fill - req_price) : (req_price - fill);
+   double pts = raw / _Point;                    // 正=对己不利（多买贵/空卖便宜）
+   g_slip_last = pts;
+   g_slip_cnt++;
+   g_slip_sum += pts;
+   if(pts > g_slip_max) g_slip_max = pts;
+
+   // 记录诊断：每笔成交都写日志（含请求价/成交价/滑点），日志含累计均值便于长期观察
+   PrintFormat("【滑点记录】%s %s 请求%.*f 成交%.*f 滑点%+.1f点（正=不利）｜本次第%d笔 均值%+.1f 最大%+.1f",
+               tag, (side == SIDE_BUY ? "多" : "空"), _Digits, req_price, _Digits, fill, pts,
+               g_slip_cnt, (g_slip_cnt > 0 ? g_slip_sum / g_slip_cnt : 0.0), g_slip_max);
+
+   // 超阈暂停：只看不利滑点；有利滑点按参数可忽略
+   if(SlipPausePoints <= 0) return;
+   bool adverse = (pts > 0.0);
+   if(SlipIgnorePositive && !adverse) return;
+   if(pts > (double)SlipPausePoints)
+   {
+      g_slip_pause_until = TimeCurrent() + SlipPauseSec;
+      PrintFormat("【滑点超阈·暂停开仓】%s 实际滑点 %.1f 点 > %d 点 → 暂停开新仓 %d 秒（止盈/平仓照常）",
+                  tag, pts, SlipPausePoints, SlipPauseSec);
+   }
+}
+
+// 开仓总闸之一：滑点超阈暂停期内拦开新仓
+bool SlipPauseBlocks()
+{
+   if(g_slip_pause_until <= TimeCurrent()) return false;
+   static datetime last_log = 0;
+   if(TimeCurrent() - last_log >= 10)
+   {
+      last_log = TimeCurrent();
+      PrintFormat("【滑点暂停中】剩余 %d 秒不开新仓（已有持仓按止盈线管理，不受影响）",
+                  (int)(g_slip_pause_until - TimeCurrent()));
+   }
+   return true;
+}
+
+// 字符串是否含某货币（逗号分隔，精确匹配）
+bool NewsCurrencyMatch(const string cur)
+{
+   if(StringLen(NewsCurrencies) == 0) return true;   // 空串=所有货币
+   string parts[];
+   int n = StringSplit(NewsCurrencies, ',', parts);
+   for(int i = 0; i < n; i++)
+   {
+      string s = parts[i];
+      StringTrimLeft(s);
+      StringTrimRight(s);
+      if(s == cur) return true;
+   }
+   return false;
+}
+
+// 扫描经济日历：找未来最近的、重要性达标、货币匹配的事件，缓存到全局变量。
+// 返回 false 表示取不到日历数据（终端无日历/未授权），调用方据此降级不拦。
+bool ScanNewsCalendar()
+{
+   datetime now = TimeCurrent();
+   if(now - g_news_scan_at < 60 && g_news_scan_at > 0) return (g_news_next > 0 || g_news_hit);
+   g_news_scan_at = now;
+   g_news_next = 0; g_news_title = "";
+
+   MqlCalendarValue vals[];
+   datetime from = now - NewsAfterMin * 60;                 // 含刚公布后仍在窗口内的
+   datetime to   = now + NewsLookAheadHours * 3600;
+   int got = CalendarValueHistory(vals, from, to);
+   if(got <= 0) return false;                               // 无日历数据 → 降级
+
+   // 只留重要性/货币达标的，取其中时间最近的一个。
+   // 注意：importance/currency_code 属于 MqlCalendarEvent，要用 event_id 反查；MqlCalendarValue 里只有 time/value。
+   datetime best = 0;
+   string   best_title = "";
+   for(int i = 0; i < got; i++)
+   {
+      if(vals[i].time <= 0) continue;
+      MqlCalendarEvent ev;
+      if(!CalendarEventById(vals[i].event_id, ev)) continue;
+      if((int)ev.importance < NewsImportance) continue;
+      MqlCalendarCountry country;
+      if(!CalendarCountryById(ev.country_id, country)) continue;
+      if(!NewsCurrencyMatch(country.currency)) continue;
+      if(best == 0 || vals[i].time < best)
+      {
+         best = vals[i].time;
+         best_title = ev.name;
+      }
+   }
+   g_news_next  = best;
+   g_news_title = best_title;
+   return true;
+}
+
+// 统一刷新新闻状态：给开仓总闸和面板共用，避免面板用旧状态。
+// 取不到日历时降级为不拦、也不预警；同一事件只预警一次，不刷屏。
+void UpdateNewsState()
+{
+   g_news_hit = false;
+   if(!EnableNewsFilter) return;
+   if(!ScanNewsCalendar()) return;
+
+   datetime now = TimeCurrent();
+   if(g_news_next <= 0) return;
+   g_news_hit = (now >= g_news_next - NewsBeforeMin * 60 &&
+                 now <= g_news_next + NewsAfterMin * 60);
+
+   if(NewsWarnMin > 0 && !g_news_hit && g_news_warned_at != g_news_next &&
+      now >= g_news_next - NewsWarnMin * 60 && now < g_news_next - NewsBeforeMin * 60)
+   {
+      g_news_warned_at = g_news_next;
+      PrintFormat("【新闻预警】%s %s 还有 %d 分钟公布（前%d/后%d分钟暂停开新仓）",
+                  TimeToString(g_news_next, TIME_DATE | TIME_MINUTES), g_news_title,
+                  (int)((g_news_next - now) / 60), NewsBeforeMin, NewsAfterMin);
+   }
+}
+
+// 开仓总闸之二：当前是否处于重要新闻禁开窗口（前/后 N 分钟）
+bool NewsBlocksOpen()
+{
+   if(!EnableNewsFilter) return false;
+   UpdateNewsState();
+   if(!g_news_hit) return false;
+
+   static datetime last_log = 0;
+   datetime now = TimeCurrent();
+   if(now - last_log >= 30)
+   {
+      last_log = now;
+      PrintFormat("【新闻过滤·暂停开仓】%s %s 数据窗口（前%d/后%d分钟）→ 暂停开新仓；已有持仓照常管理",
+                  TimeToString(g_news_next, TIME_DATE | TIME_MINUTES), g_news_title,
+                  NewsBeforeMin, NewsAfterMin);
+   }
+   return true;
+}
+
+//==================================================================
 // 开仓 / 平仓
 //==================================================================
 bool OpenPosition(const int side, const double lots, const string tag)
 {
+   if(SlipPauseBlocks()) return false;   // v1.163 滑点超阈暂停
+   if(NewsBlocksOpen())  return false;   // v1.163 重要新闻窗口
    string cmt = OrderComment + "|" + tag;
    bool ok = false;
+   double req_price = (side == SIDE_BUY) ? Ask() : Bid();   // 请求价（下单前取）
    if(side == SIDE_BUY)
       ok = trade.Buy(lots, _Symbol, 0.0, 0.0, 0.0, cmt);
    else
       ok = trade.Sell(lots, _Symbol, 0.0, 0.0, 0.0, cmt);
 
    if(ok)
+   {
+      RecordSlippage(side, req_price, tag);
       PrintFormat("【%s】%s %.2f 手 @%.*f（%s）", tag, (side == SIDE_BUY ? "开多" : "开空"),
-                  lots, _Digits, (side == SIDE_BUY ? Ask() : Bid()), cmt);
+                  lots, _Digits, req_price, cmt);
+   }
    else
    {
       // 失败原因一次只报一条：行情跳动/滑点会导致同一秒反复重试，不节流会刷满日志
@@ -1560,15 +1744,21 @@ int BuildChainLots(const double start_lot, double &out[])
 // 开一笔链单（带逐单 TP，备注★顺）：skip_limits=true 时跳过网格单边手数上限，只守保证金/单笔上限
 bool OpenChainLot(const int side, const double lots, const int seq, const double tp)
 {
+   if(SlipPauseBlocks()) return false;   // v1.163 滑点超阈暂停
+   if(NewsBlocksOpen())  return false;   // v1.163 重要新闻窗口
    string tag = StringFormat("★顺%s%d★", (side == SIDE_BUY ? "多" : "空"), seq);
    string cmt = OrderComment + "|" + tag;
    bool ok = false;
+   double req_price = (side == SIDE_BUY) ? Ask() : Bid();
    if(side == SIDE_BUY) ok = trade.Buy(lots, _Symbol, 0.0, 0.0, tp, cmt);
    else                 ok = trade.Sell(lots, _Symbol, 0.0, 0.0, tp, cmt);
    if(ok)
+   {
+      RecordSlippage(side, req_price, "顺势链");
       PrintFormat("【顺势链】第%d笔 %s %.2f 手 @%.*f TP=%.*f（%s）", seq,
                   (side == SIDE_BUY ? "开多" : "开空"), lots, _Digits,
-                  (side == SIDE_BUY ? Ask() : Bid()), _Digits, tp, cmt);
+                  req_price, _Digits, tp, cmt);
+   }
    else
    {
       static datetime last_fail = 0;
@@ -4660,7 +4850,7 @@ int TextH(const string s, const int size)
 void RowAdd(string &t[], color &c[], int &f[], bool &sp[], int &n,
             const string text, const color clr, const int size, const bool sep)
 {
-   if(n >= 48) return;
+   if(n >= 56) return;
    t[n] = text; c[n] = clr; f[n] = size; sp[n] = sep;
    n++;
 }
@@ -4789,7 +4979,7 @@ void PanelUpdate(const bool force = false)
       if(fx < 0) fx = 0;
       if(fy < 0) fy = 0;
       // 清掉展开态的所有行、分隔线、按钮，避免残留
-      for(int i = 0; i < 48; i++)
+      for(int i = 0; i < 56; i++)
       {
          ObjectDelete(0, "GP_R"  + IntegerToString(i));
          ObjectDelete(0, "GP_SP" + IntegerToString(i));
@@ -4843,7 +5033,7 @@ void PanelUpdate(const bool force = false)
 
    // ---------------- 组行（每行只放一件事，绝不拼长句） ----------------
    string t[]; color c[]; int f[]; bool sp[];
-   ArrayResize(t, 48); ArrayResize(c, 48); ArrayResize(f, 48); ArrayResize(sp, 48);
+   ArrayResize(t, 56); ArrayResize(c, 56); ArrayResize(f, 56); ArrayResize(sp, 56);
    int n = 0;
 
    RowAdd(t, c, f, sp, n, "黄金网格 Pro  v1.11", CLR_KEY, 11, false);
@@ -5116,8 +5306,98 @@ void PanelUpdate(const bool force = false)
    if(g_side_off[1])
       RowAdd(t, c, f, sp, n, "已手动停空单开单（点「停空单」解除）", CLR_WARN, 10, false);
 
+   // v1.163 滑点检测 + 新闻状态；v1.164 新闻状态常显 + 预警 + 逆势拦截行
+   if(EnableSlipDiag || SlipPausePoints > 0)
+   {
+      string stx = StringFormat("滑点检测：%s · 阈值%d点停%d秒 · 最近%+.1f 均值%+.1f 最大%+.1f（%d笔）",
+                                (EnableSlipDiag ? "开" : "关"), SlipPausePoints, SlipPauseSec,
+                                g_slip_last, (g_slip_cnt > 0 ? g_slip_sum / g_slip_cnt : 0.0),
+                                g_slip_max, g_slip_cnt);
+      if(g_slip_pause_until > TimeCurrent())
+         stx += StringFormat(" · ⏸暂停剩%d秒", (int)(g_slip_pause_until - TimeCurrent()));
+      RowAdd(t, c, f, sp, n, stx,
+             (g_slip_pause_until > TimeCurrent() ? CLR_STOP : CLR_KEY), 10, false);
+   }
+   // 逆势下单拦截：把「当前方向 + 逆势侧 + 是否真拦」说清楚，避免只看报警不知道有没有拦
+   {
+      int dir = (g_adv_lock_dir != 0) ? g_adv_lock_dir :
+                ((g_tsm_dir != 0) ? g_tsm_dir : g_rev_conf_dir);
+      string atx;
+      color  aclr = CLR_DIM;
+      if(dir == 0)
+         atx = "逆势下单拦截：待机（方向未明确，暂无逆势侧）";
+      else
+      {
+         int    adv = (dir > 0) ? SIDE_SELL : SIDE_BUY;
+         string an  = (adv == SIDE_BUY ? "多" : "空");
+         if(AdverseLocked(adv))
+         {
+            int left = (int)(g_adv_lock_until[adv] - TimeCurrent());
+            if(left < 0) left = 0;
+            atx = StringFormat("逆势下单拦截：⛔%s单 · 硬锁剩%d秒（首单/加仓全拦）", an, left);
+            aclr = CLR_STOP;
+         }
+         else if(CtBanActive(adv))
+         {
+            atx = StringFormat("逆势下单拦截：⛔%s单 · 禁令生效（%d笔；%s）", an, CountPositions(adv),
+                               (g_ctban_on ? "手动开禁令" : "超11笔自动开"));
+            aclr = CLR_STOP;
+         }
+         else
+         {
+            atx = StringFormat("逆势下单拦截：%s单放行（%d笔；%s）", an, CountPositions(adv),
+                               (InFreePass(adv) ? "≤11笔放行" : "回调转向确认解锁"));
+            aclr = CLR_KEY;
+         }
+      }
+      RowAdd(t, c, f, sp, n, atx, aclr, 10, false);
+   }
+
+   // 新闻状态始终显示：关=明确告诉用户关；开=预警/窗口内/下一事件三态
+   {
+      string ntx;
+      color  nclr = CLR_DIM;
+      if(!EnableNewsFilter)
+      {
+         ntx = StringFormat("新闻过滤：关（重要性≥%d，%s，前%d/后%d分；预警关）",
+                            NewsImportance, NewsCurrencies, NewsBeforeMin, NewsAfterMin);
+      }
+      else if(g_news_next <= 0)
+      {
+         ntx = StringFormat("新闻过滤：开 · 无日历数据/暂无达标事件 → 不拦截（重要性≥%d，%s）",
+                            NewsImportance, NewsCurrencies);
+         nclr = CLR_WARN;
+      }
+      else
+      {
+         datetime now = TimeCurrent();
+         int mins = (int)((g_news_next - now) / 60);
+         string when = TimeToString(g_news_next, TIME_DATE | TIME_MINUTES);
+         if(g_news_hit)
+         {
+            ntx = StringFormat("新闻过滤：⛔%s %s 窗口内 → 暂停开新仓（前%d/后%d分）",
+                               when, g_news_title, NewsBeforeMin, NewsAfterMin);
+            nclr = CLR_STOP;
+         }
+         else if(NewsWarnMin > 0 && mins <= NewsWarnMin && mins > NewsBeforeMin)
+         {
+            ntx = StringFormat("新闻预警：%s %s 还有 %d 分钟（前%d/后%d分停）",
+                               when, g_news_title, mins, NewsBeforeMin, NewsAfterMin);
+            nclr = CLR_WARN;
+         }
+         else
+         {
+            if(mins < 0) mins = 0;
+            ntx = StringFormat("新闻过滤：开 · 下一个 %s %s（%d分钟后，前%d/后%d分停）",
+                               when, g_news_title, mins, NewsBeforeMin, NewsAfterMin);
+            nclr = CLR_KEY;
+         }
+      }
+      RowAdd(t, c, f, sp, n, ntx, nclr, 10, false);
+   }
+
    // ---------------- 用真实像素测量排版 ----------------
-   int rh[48];
+   int rh[56];
    int textw = 0;
 
    // 上一帧实测的「真实行高」：TextGetSize 与渲染偶尔有偏差，用它兜住，保证不压字。
@@ -5205,7 +5485,7 @@ void PanelUpdate(const bool force = false)
       }
       cy += rh[i];
    }
-   for(int i = n; i < 48; i++)
+   for(int i = n; i < 56; i++)
    {
       ObjectDelete(0, "GP_R"  + IntegerToString(i));
       ObjectDelete(0, "GP_SP" + IntegerToString(i));
@@ -5376,6 +5656,9 @@ int OnInit()
    PrintFormat("加仓间隔：前 %d 笔 %.0f 点，之后 %.0f 点%s",
                StageSwitchCount, FixedInterval1, FixedInterval2,
                EnableATRSpacing ? StringFormat("（ATR≥%.1f 时 ×%.1f）", ATRSpacingThreshold, ATRSpacingMultiplier) : "");
+   PrintFormat("滑点检测：%s，超阈%d点暂停%d秒；新闻过滤：%s（%s 重要性≥%d 前%d/后%d分，提前%d分预警，取不到日历自动不拦）",
+               (EnableSlipDiag ? "开" : "关"), SlipPausePoints, SlipPauseSec,
+               (EnableNewsFilter ? "开" : "关"), NewsCurrencies, NewsImportance, NewsBeforeMin, NewsAfterMin, NewsWarnMin);
    if(UsePerOrderTP)
       PrintFormat("止盈：逐单独立（对齐参考EA）每笔 = 自身开仓价 ± (%.0f - %.0f×序号) 点",
                   InitialTpPoints, DecreaseTpPoints);
@@ -5480,6 +5763,7 @@ void OnTick()
    ManageTrendChain();       // 顺势链：自动模式启动 + 回撤保护 + 按间隔铺下一笔
    ManageOrderTrail();       // 动态止盈·追踪档：逐单记峰值、回落/停滞落袋
    UpdateTpLines();          // 多/空止盈线跟均价走
+   UpdateNewsState();        // 新闻状态/预警：面板与开仓闸共用同一份最新状态
 
    PanelUpdate();
 }
@@ -5506,6 +5790,7 @@ void OnTimer()
    TrackHaltRelease();
    ManageOrderTrail();       // 没 tick 时停滞落袋也要走
    UpdateTpLines();          // 算法交易关着时也要能清线/跟价
+   UpdateNewsState();        // 没 tick 时也要推进新闻预警
    PanelUpdate();
 }
 

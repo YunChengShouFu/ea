@@ -4,7 +4,7 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.165"
+#property version   "1.166"
 #property description "双向网格：参考EA引擎（38档手数阶梯 + 100/150点间隔 + 统一止盈线 + 即时重开）+ 大单边预测停单"
 
 #include <Trade\Trade.mqh>
@@ -97,7 +97,7 @@ input int    ManualCatchMaxPerClick = 1;          // 每点一次补几笔（默
 // --- 顺势链：逆势被套 → 顺势方向铺一条「手数递减」的单链（按钮手动 / 自动两种启动方式） ---
 input int    TrendTpPoints         = 150;         // 顺势链每笔固定止盈点数（逐单独立挂TP；0=不挂）
 input int    TrendTrailStopPoints  = 200;         // 顺势链回撤保护：价格从链内极值回撤该点数 → 全平剩余链单（0=关闭保护）
-input bool   TrendChainAuto        = false;        // 顺势链自动模式启动默认值（默认自动开）；运行时可用面板「顺势自动」按钮随时切换
+input bool   TrendChainAuto        = true;        // 顺势链自动模式启动默认值（默认自动开）；运行时可用面板「顺势自动」按钮随时切换
 input int    TrendChainMaxOrders   = 8;           // 顺势链最多铺几笔（手数序列用完也提前结束；0=不限）
 input int    TrendChainMinScore    = 6;           // 顺势链启动最低大单边分数（6=实时升分后只停逆势首单+加仓档；7=要等到双向停单才起链）
 // --- 补仓智能门控：单边结束后不再「一解除就无脑补」，必须三关全过才真补 ---
@@ -317,7 +317,7 @@ double   g_tc_gap       = 0.0;        // 链间隔（点）= 启动时逆势侧�
 double   g_tc_next_px   = 0.0;        // 下一笔触发价
 double   g_tc_extreme   = 0.0;        // 链内极值（顺势方向最远价）：多单取最高Bid，空单取最低Ask
 double   g_tc_lots[];                 // 本链手数序列（降序），启动时生成
-bool     g_tc_auto_on   = false;       // 自动模式运行时开关（OnInit 取 TrendChainAuto 初值，面板按钮可切）
+bool     g_tc_auto_on   = true;       // 自动模式运行时开关（OnInit 取 TrendChainAuto 初值，面板按钮可切）
 int      g_tc_auto_dir  = 0;          // 自动模式已为哪个方向起过链（+1/-1），方向反转或归零才重置
 bool     g_panel_fold = false;        // 面板折叠状态（收起成一条标题栏，点「展开」还原）
 bool     g_guard_on   = true;         // 面板可切守卫

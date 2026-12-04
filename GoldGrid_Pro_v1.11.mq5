@@ -4,7 +4,7 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.153"
+#property version   "1.154"
 #property description "双向网格：参考EA引擎（38档手数阶梯 + 100/150点间隔 + 统一止盈线 + 即时重开）+ 大单边预测停单"
 
 #include <Trade\Trade.mqh>
@@ -104,6 +104,10 @@ input bool   EnableCatchUpSmart   = true;        // 补仓智能门控（推荐�
 input double CatchUpGapAtr        = 0.6;         // 关1 真缺口：停单极值偏离逆势最后一笔 ≥该倍数×ATR（没跳过档位就不补）
 input double CatchUpRetraceAtr    = 0.25;        // 关2 真回撤：价格从极值回落/反弹 ≥该倍数×ATR（确认转向，不是中途停顿）
 input double CatchUpMinLossAtr    = 0.3;         // 关3 仍浮亏：逆势侧整体浮亏 ≥该倍数×ATR（已回本/浮盈就不补）
+// --- 逆势硬锁：大单边升分到6（只停逆势那档）时，给逆势侧上一段时间硬锁，防判据抖动漏单 ---
+input int    AdverseLockMinutes   = 5;           // 逆势硬锁时长（分钟）；6分单边确认即锁逆势侧，期间首单/加仓一律不开；0=关闭
+input double AdverseLockScore     = 6.0;         // 触发硬锁的最低大单边分数（默认6；设7=只在双向停单档锁）
+input double AdverseLockFreePass  = 12.0;        // 该侧笔数 > 此值才上锁（默认12，与12单放行一致；≤此值仍放行）
 input double AdxStrongLevel       = 30.0;        // 判据1：H1 ADX 强度
 input double DiSeparationMin      = 6.0;         // 判据1：H1 DI+/- 最小间距
 input double DeviationAtrMult     = 2.5;         // 判据2：偏离 H1 EMA55 的 ATR 倍数
@@ -381,6 +385,10 @@ int      g_rev_dir = 0;              // 转向方向：+1 转涨 / -1 转跌 / 0
 double   g_rev_dn  = 0.0;            // 从近期高点回撤（ATR）
 double   g_rev_up  = 0.0;            // 从近期低点反弹（ATR）
 datetime g_rev_log_t = 0;            // 拦单日志限频
+// 逆势硬锁：单边升分到阈值时给逆势侧上锁，期间判据怎么抖都不放行（顺势侧不受影响）
+datetime g_adv_lock_until[2] = {0, 0};   // 多/空侧硬锁截止时刻
+int      g_adv_lock_dir  = 0;           // 上锁时的单边方向（+1涨/-1跌），方向反转时立即解锁重判
+datetime g_adv_lock_log  = 0;           // 上锁/拦截日志限频
 bool     g_stalled  = false;         // 横盘衰竭标志：近 StallLookBars 根振幅收窄 → 方向状态应清除
 bool     g_stall_rel = false;        // 横盘且已过「趋势三关」→ 才允许解除趋势保护（振幅小≠趋势结束）
 datetime g_csv_t = 0;
@@ -2201,6 +2209,62 @@ int BigTrendScore(int &dir)
 
 void InvalidateTrendCache() { g_sc_t = 0; }
 
+//==================================================================
+// 逆势硬锁：大单边升分到 6 分（只停逆势那档）时，给逆势侧上一段硬锁。
+// 背景：回撤转向/慢趋势/实时升分这些判据是逐 tick 软判断，价格在阈值边缘
+// 抖动时某些 tick 会掉下来 → 守卫那一瞬间放行 → 漏开逆势单（实测 21:42 连漏 3 笔）。
+// 硬锁一旦上了就不看判据，首单/加仓一律拦，直到到期或方向反转；顺势侧完全不受影响。
+// 12 单放行仍优先：该侧未超过 AdverseLockFreePass 时不上锁。
+//==================================================================
+bool AdverseLocked(const int side)
+{
+   if(AdverseLockMinutes <= 0) return false;
+   return (g_adv_lock_until[side] > TimeCurrent());
+}
+
+void ManageAdverseLock()
+{
+   datetime now = TimeCurrent();
+   if(AdverseLockMinutes <= 0)
+   {
+      g_adv_lock_until[0] = 0; g_adv_lock_until[1] = 0; g_adv_lock_dir = 0;
+      return;
+   }
+
+   // 1) 到期的锁清掉
+   for(int s = 0; s < 2; s++)
+      if(g_adv_lock_until[s] > 0 && g_adv_lock_until[s] <= now) g_adv_lock_until[s] = 0;
+
+   // 2) 方向反转：旧锁立刻作废，避免行情掉头后还锁着已经变成顺势的那一侧
+   int dir = 0;
+   int sc  = BigTrendScore(dir);
+   if(g_adv_lock_dir != 0 && dir != 0 && dir != g_adv_lock_dir)
+   {
+      g_adv_lock_until[0] = 0; g_adv_lock_until[1] = 0; g_adv_lock_dir = 0;
+      if(now - g_adv_lock_log >= 30)
+      {
+         g_adv_lock_log = now;
+         PrintFormat("【逆势硬锁】单边方向反转为%s，旧锁提前解除", (dir > 0 ? "上涨" : "下跌"));
+      }
+   }
+
+   // 3) 上锁：分数够 + 方向明确 + 逆势侧已超放行笔数
+   if(dir == 0 || sc < (int)MathCeil(AdverseLockScore)) return;
+   int adv = (dir > 0) ? SIDE_SELL : SIDE_BUY;
+   if(CountPositions(adv) <= (int)AdverseLockFreePass) return;   // 放行期内不上锁
+   if(g_adv_lock_until[adv] > now) return;                       // 已在锁期内，不反复续
+
+   g_adv_lock_until[adv] = now + AdverseLockMinutes * 60;
+   g_adv_lock_dir = dir;
+   if(now - g_adv_lock_log >= 30)
+   {
+      g_adv_lock_log = now;
+      PrintFormat("【逆势硬锁】单边%s %d/10分 · 逆势%s %d笔 > %d → 锁 %d 分钟（首单/加仓全拦，判据抖动不再漏单；顺势侧照常）",
+                  (dir > 0 ? "上涨" : "下跌"), sc, (adv == SIDE_BUY ? "多" : "空"),
+                  CountPositions(adv), (int)AdverseLockFreePass, AdverseLockMinutes);
+   }
+}
+
 //------------------------------------------------------------------
 // 秒级急冲预判：纯 tick 采样，不等 K 线收盘、不等分数。
 // 每 2 秒记一次 Bid，回看 FastBurstSec 秒算净推进 / M15 ATR。
@@ -2697,6 +2761,16 @@ void TrendSelfCheck()
 
 bool GuardBlocksAdd(const int side)
 {
+   if(AdverseLocked(side))              // 逆势硬锁：优先于放行，判据抖动也不漏
+   {
+      if(TimeCurrent() - g_adv_lock_log >= 30)
+      {
+         g_adv_lock_log = TimeCurrent();
+         PrintFormat("【逆势硬锁】拦%s加仓：剩 %d 分钟", (side == SIDE_BUY ? "多" : "空"),
+                     (int)MathCeil((g_adv_lock_until[side] - TimeCurrent()) / 60.0));
+      }
+      return true;
+   }
    if(InFreePass(side)) return false;   // 放行期：该侧未超 12 笔，分数/急停拦截全放行
    if(!EnableBigTrendGuard || !g_guard_on || !g_big_on) return false;
    if(TimeCurrent() < g_halt_manual) return false;   // 手动解除保护期内：分数层拦截全部放行
@@ -2750,6 +2824,16 @@ bool GuardBlocksAdd(const int side)
 
 bool GuardBlocksFirst(const int side)
 {
+   if(AdverseLocked(side))              // 逆势硬锁：首单也拦
+   {
+      if(TimeCurrent() - g_adv_lock_log >= 30)
+      {
+         g_adv_lock_log = TimeCurrent();
+         PrintFormat("【逆势硬锁】拦%s首单：剩 %d 分钟", (side == SIDE_BUY ? "多" : "空"),
+                     (int)MathCeil((g_adv_lock_until[side] - TimeCurrent()) / 60.0));
+      }
+      return true;
+   }
    if(InFreePass(side)) return false;   // 放行期：该侧未超 12 笔，首单拦截放行
    if(!EnableBigTrendGuard || !g_guard_on || !g_big_on) return false;
    if(TimeCurrent() < g_halt_manual) return false;   // 手动解除保护期内：分数层拦截全部放行
@@ -2881,6 +2965,7 @@ bool HaltActive()
 // 单边下跌(-1)反之。冲突急停(g_halt_kind==2)多空打架、方向不明，仍双向全停。
 bool HaltBlocksSide(const int side)
 {
+   if(AdverseLocked(side)) return true; // 逆势硬锁：优先于放行，锁期内一律拦
    if(InFreePass(side)) return false;   // 放行期：该侧未超 12 笔，停单期间也放行开仓
    if(!HaltActive()) return false;
    if(g_halt_kind == 2) return true;
@@ -4845,6 +4930,13 @@ void PanelUpdate(const bool force = false)
                           CountPositions(SIDE_SELL),
                           (InFreePass(SIDE_SELL) ? "·放行" : "·拦截")),
              CLR_KEY, 10, false);
+   if(AdverseLocked(SIDE_BUY) || AdverseLocked(SIDE_SELL))
+   {
+      string ls = "";
+      if(AdverseLocked(SIDE_BUY))  ls += StringFormat("多侧剩 %d 分 ", (int)MathCeil((g_adv_lock_until[0]-TimeCurrent())/60.0));
+      if(AdverseLocked(SIDE_SELL)) ls += StringFormat("空侧剩 %d 分 ", (int)MathCeil((g_adv_lock_until[1]-TimeCurrent())/60.0));
+      RowAdd(t, c, f, sp, n, "逆势硬锁：" + ls + "（首单/加仓全拦）", CLR_STOP, 10, false);
+   }
    if(g_tc_active || ChainCountAll() > 0)
       RowAdd(t, c, f, sp, n,
              StringFormat("顺势链：%s %d/%d 笔 · 间隔%.0f点 · 已铺%d笔 · 自动%s",
@@ -5232,6 +5324,7 @@ void OnTick()
    ComputeTsm();             // 五级趋势状态机：统一调度+顺势限额
    ComputeTwWarn();          // 趋势启动预警器：M5 五信号抢跑
    ManageTrim();             // 逆势减仓兜底：单侧浮亏超线 → 只减不加
+   ManageAdverseLock();      // 逆势硬锁：6分单边确认即锁逆势侧（防判据抖动漏单）
 
    ManageSide(SIDE_BUY);
    ManageSide(SIDE_SELL);
@@ -5332,6 +5425,7 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
       }
       // 无论是否处于停单，都启动 20 分钟全放行保护期（分数层拦截也放行）
       g_halt_manual = TimeCurrent() + 1200;
+      g_adv_lock_until[0] = 0; g_adv_lock_until[1] = 0; g_adv_lock_dir = 0;   // 手动放行同时也解除逆势硬锁
       PrintFormat("【面板】手动放开守卫 20 分钟：急停/双向停单/逆势停加仓全部放行（包括急跌急涨），到期自动恢复");
    }
    else if(sparam == "GP_BN16")

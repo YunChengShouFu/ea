@@ -4,7 +4,7 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.155"
+#property version   "1.156"
 #property description "双向网格：参考EA引擎（38档手数阶梯 + 100/150点间隔 + 统一止盈线 + 即时重开）+ 大单边预测停单"
 
 #include <Trade\Trade.mqh>
@@ -108,6 +108,8 @@ input double CatchUpMinLossAtr    = 0.3;         // 关3 仍浮亏：逆势侧�
 // --- 逆势硬锁：大单边升分到6（只停逆势那档）时，给逆势侧上一段时间硬锁，防判据抖动漏单 ---
 input int    AdverseLockMinutes   = 5;           // 逆势硬锁时长（分钟）；6分单边确认即锁逆势侧，期间首单/加仓一律不开；0=关闭
 input double AdverseLockScore     = 6.0;         // 触发硬锁的最低大单边分数（默认6；设7=只在双向停单档锁）
+input double AdverseLockReleaseScore = 4.0;      // 硬锁提前解锁：分数跌回该值以下且平静够秒数 → 提前解锁（默认4；0=不提前解，干等满时长）
+input int    AdverseLockReleaseSec = 60;         // 硬锁提前解锁：分数低于解锁线需持续平静的秒数（默认60）
 input double AdverseLockFreePass  = 12.0;        // 该侧笔数 > 此值才上锁（默认12，与12单放行一致；≤此值仍放行）
 input double AdxStrongLevel       = 30.0;        // 判据1：H1 ADX 强度
 input double DiSeparationMin      = 6.0;         // 判据1：H1 DI+/- 最小间距
@@ -390,6 +392,8 @@ datetime g_rev_log_t = 0;            // 拦单日志限频
 datetime g_adv_lock_until[2] = {0, 0};   // 多/空侧硬锁截止时刻
 int      g_adv_lock_dir  = 0;           // 上锁时的单边方向（+1涨/-1跌），方向反转时立即解锁重判
 datetime g_adv_lock_log  = 0;           // 上锁/拦截日志限频
+datetime g_adv_calm_from = 0;           // 提前解锁：分数跌回解锁线以下的平静起始时刻（分数回升则清零）
+datetime g_adv_release_at = 0;          // 提前解锁后的再上锁冷却截止时刻（避免刚解又立刻锁回去）
 bool     g_stalled  = false;         // 横盘衰竭标志：近 StallLookBars 根振幅收窄 → 方向状态应清除
 bool     g_stall_rel = false;        // 横盘且已过「趋势三关」→ 才允许解除趋势保护（振幅小≠趋势结束）
 datetime g_csv_t = 0;
@@ -2247,6 +2251,7 @@ void ManageAdverseLock()
    if(AdverseLockMinutes <= 0)
    {
       g_adv_lock_until[0] = 0; g_adv_lock_until[1] = 0; g_adv_lock_dir = 0;
+      g_adv_calm_from = 0; g_adv_release_at = 0;
       return;
    }
 
@@ -2267,8 +2272,34 @@ void ManageAdverseLock()
       }
    }
 
+   // 2.5) 提前解锁：锁期内分数跌回解锁线以下且持续平静够秒数 → 提前解除，不必干等满时长。
+   // 分数回升则平静计时清零；AdverseLockReleaseSec<=0 时关闭本功能，干等满 AdverseLockMinutes。
+   bool any_lock = (g_adv_lock_until[0] > now || g_adv_lock_until[1] > now);
+   if(AdverseLockReleaseSec > 0 && any_lock)
+   {
+      if(dir == 0 || sc < (int)MathCeil(AdverseLockReleaseScore))
+      {
+         if(g_adv_calm_from == 0) g_adv_calm_from = now;
+         if(now - g_adv_calm_from >= AdverseLockReleaseSec)
+         {
+            g_adv_lock_until[0] = 0; g_adv_lock_until[1] = 0; g_adv_lock_dir = 0;
+            g_adv_calm_from = 0;
+            g_adv_release_at = now + AdverseLockReleaseSec;   // 冷却期=平静秒数，期间不重上锁；分数重新站稳才会再锁
+            if(now - g_adv_lock_log >= 30)
+            {
+               g_adv_lock_log = now;
+               PrintFormat("【逆势硬锁】分数已回落至 %d/10 分（<%d）且平静 %d 秒 → 提前解锁，逆势恢复开仓（%d 秒冷却期内不重锁）",
+                           sc, (int)MathCeil(AdverseLockReleaseScore), AdverseLockReleaseSec, AdverseLockReleaseSec);
+            }
+         }
+      }
+      else g_adv_calm_from = 0;   // 分数回升 → 平静计时作废
+   }
+   else g_adv_calm_from = 0;
+
    // 3) 上锁：分数够 + 方向明确 + 逆势侧已超放行笔数
    if(dir == 0 || sc < (int)MathCeil(AdverseLockScore)) return;
+   if(now < g_adv_release_at) return;   // 提前解锁冷却期内不再上锁
    int adv = (dir > 0) ? SIDE_SELL : SIDE_BUY;
    if(CountPositions(adv) <= (int)AdverseLockFreePass) return;   // 放行期内不上锁
    if(g_adv_lock_until[adv] > now) return;                       // 已在锁期内，不反复续
@@ -4954,6 +4985,8 @@ void PanelUpdate(const bool force = false)
       string ls = "";
       if(AdverseLocked(SIDE_BUY))  ls += StringFormat("多侧剩 %d 分 ", (int)MathCeil((g_adv_lock_until[0]-TimeCurrent())/60.0));
       if(AdverseLocked(SIDE_SELL)) ls += StringFormat("空侧剩 %d 分 ", (int)MathCeil((g_adv_lock_until[1]-TimeCurrent())/60.0));
+      if(AdverseLockReleaseSec > 0 && g_adv_calm_from > 0)
+         ls += StringFormat(" · 平静 %d/%ds 将提前解", (int)(TimeCurrent() - g_adv_calm_from), AdverseLockReleaseSec);
       RowAdd(t, c, f, sp, n, "逆势硬锁：" + ls + "（首单/加仓全拦）", CLR_STOP, 10, false);
    }
    if(g_tc_active || ChainCountAll() > 0)
@@ -5445,6 +5478,7 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
       // 无论是否处于停单，都启动 20 分钟全放行保护期（分数层拦截也放行）
       g_halt_manual = TimeCurrent() + 1200;
       g_adv_lock_until[0] = 0; g_adv_lock_until[1] = 0; g_adv_lock_dir = 0;   // 手动放行同时也解除逆势硬锁
+      g_adv_calm_from = 0; g_adv_release_at = 0;
       PrintFormat("【面板】手动放开守卫 20 分钟：急停/双向停单/逆势停加仓全部放行（包括急跌急涨），到期自动恢复");
    }
    else if(sparam == "GP_BN16")

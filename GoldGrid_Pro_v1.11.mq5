@@ -4,7 +4,7 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.167"
+#property version   "1.168"
 #property description "双向网格：参考EA引擎（38档手数阶梯 + 100/150点间隔 + 统一止盈线 + 即时重开）+ 大单边预测停单"
 
 #include <Trade\Trade.mqh>
@@ -1987,7 +1987,9 @@ void ManageTrendChain()
    ChainTpPrice(g_tc_side, ref2, tp2);
    if(!OpenChainLot(g_tc_side, lot, g_tc_step + 1, tp2)) return;
    g_tc_step++;
-   g_tc_next_px = ref2;
+   // v1.168：触发基准与 moved 计算同口径——多单用 Bid、空单用 Ask。
+   // ref2 是开仓成交参考价（多 Ask/空 Bid），直接当 next_px 会让第二笔起每笔间隔多算一个点差。
+   g_tc_next_px = (g_tc_side == SIDE_BUY) ? bid : ask;
 }
 
 bool CloseSide(const int side, const string reason)

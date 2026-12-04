@@ -4,7 +4,7 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.154"
+#property version   "1.155"
 #property description "双向网格：参考EA引擎（38档手数阶梯 + 100/150点间隔 + 统一止盈线 + 即时重开）+ 大单边预测停单"
 
 #include <Trade\Trade.mqh>
@@ -99,6 +99,7 @@ input int    TrendTpPoints         = 150;         // 顺势链每笔固定止盈
 input int    TrendTrailStopPoints  = 200;         // 顺势链回撤保护：价格从链内极值回撤该点数 → 全平剩余链单（0=关闭保护）
 input bool   TrendChainAuto        = false;       // 顺势链自动模式启动默认值（默认关）；运行时可用面板「顺势自动」按钮随时切换
 input int    TrendChainMaxOrders   = 8;           // 顺势链最多铺几笔（手数序列用完也提前结束；0=不限）
+input int    TrendChainMinScore    = 6;           // 顺势链启动最低大单边分数（6=实时升分后只停逆势首单+加仓档；7=要等到双向停单才起链）
 // --- 补仓智能门控：单边结束后不再「一解除就无脑补」，必须三关全过才真补 ---
 input bool   EnableCatchUpSmart   = true;        // 补仓智能门控（推荐开：避免单边一结束就盲目补仓）
 input double CatchUpGapAtr        = 0.6;         // 关1 真缺口：停单极值偏离逆势最后一笔 ≥该倍数×ATR（没跳过档位就不补）
@@ -1560,6 +1561,22 @@ double ChainTpPrice(const int side, const double ref, double &tp_out)
 }
 
 // 启动一条顺势链。adverse_hint=-1 表示自动取浮亏更深侧；否则传入逆势侧
+// 顺势链信号：方向明确 + 分数够高 + 非横盘放行 + 非冲突急停。
+// v1.153 升分封顶 6 分后，永远到不了 GuardStopAllScore(7) → g_halt_dir 恒 0，
+// 旧启动闸（要求 HaltActive）使顺势链再也无法启动。改用实时评分方向 g_sc_dir：
+//   单边分数 ≥TrendChainMinScore(6) 且方向明确即可起链，不必等 7 分双向停单。
+// 仍然「只顺单边、非顺势不启动」：方向取 BigTrendScore 的实时方向，冲突急停（多空打架）不算。
+bool TrendChainSignal(int &dir)
+{
+   dir = 0;
+   int sc = BigTrendScore(dir);
+   if(dir == 0) return false;
+   if(sc < TrendChainMinScore) return false;
+   if(g_stall_rel) return false;                              // 横盘已过趋势三关 → 放行期，不算单边
+   if(g_halt_kind == 2 && g_halt_until > TimeCurrent()) return false;  // 冲突急停方向不明 → 非顺势
+   return true;
+}
+
 bool StartTrendChain(const int adverse_hint = -1)
 {
    if(!TerminalInfoInteger(TERMINAL_TRADE_ALLOWED))
@@ -1567,10 +1584,11 @@ bool StartTrendChain(const int adverse_hint = -1)
       Print("【顺势链】算法交易未开（Ctrl+E），未启动");
       return false;
    }
-   // 顺势闸：手动/自动统一要求「大单边认出方向且正在停单」；冲突急停方向不明，不算有效顺势
-   if(g_halt_dir == 0 || !HaltActive() || g_halt_kind == 2)
+   // 顺势闸：实时评分方向明确 + 分数够高 + 非横盘/冲突急停。不再要求 7 分双向停单（那样永远起不来）
+   int sig_dir = 0;
+   if(!TrendChainSignal(sig_dir))
    {
-      Print("【顺势链】当前无明确单边方向（大单边未认出/未停单/冲突急停），非顺势，未启动");
+      Print("【顺势链】当前无明确单边信号（分数不足/横盘放行/冲突急停），非顺势，未启动");
       return false;
    }
    int nb = CountPositions(SIDE_BUY), ns = CountPositions(SIDE_SELL);
@@ -1582,11 +1600,11 @@ bool StartTrendChain(const int adverse_hint = -1)
    int adverse = adverse_hint;
    if(adverse != SIDE_BUY && adverse != SIDE_SELL)
    {
-      // 顺势模式：逆势侧固定为「大单边停的那一侧」，链始终顺着单边方向铺
-      //   单边涨(+1) → 停空 → 逆势侧=空 → 链做多
-      //   单边跌(-1) → 停多 → 逆势侧=多 → 链做空
-      if(g_halt_dir > 0)      adverse = SIDE_SELL;
-      else if(g_halt_dir < 0) adverse = SIDE_BUY;
+      // 顺势模式：逆势侧固定为「单边方向的反面」，链始终顺着单边方向铺
+      //   单边涨(+1) → 逆势侧=空 → 链做多
+      //   单边跌(-1) → 逆势侧=多 → 链做空
+      if(sig_dir > 0)      adverse = SIDE_SELL;
+      else if(sig_dir < 0) adverse = SIDE_BUY;
       else
       {
          if(nb <= 0)      adverse = SIDE_SELL;
@@ -1595,8 +1613,8 @@ bool StartTrendChain(const int adverse_hint = -1)
       }
    }
    int trend = (adverse == SIDE_BUY) ? SIDE_SELL : SIDE_BUY;
-   // 双保险：推算方向必须顺大单边，否则拒绝（非顺势链不启动）
-   if((g_halt_dir > 0 && trend != SIDE_BUY) || (g_halt_dir < 0 && trend != SIDE_SELL))
+   // 双保险：推算方向必须顺单边信号，否则拒绝（非顺势链不启动）
+   if((sig_dir > 0 && trend != SIDE_BUY) || (sig_dir < 0 && trend != SIDE_SELL))
    {
       Print("【顺势链】推算方向与大单边方向不一致（非顺势），未启动");
       return false;
@@ -1665,19 +1683,20 @@ void CloseChainAll(const string reason)
 // 每 tick 维护链：回撤保护 + 按间隔铺下一笔 + 自动模式启动
 void ManageTrendChain()
 {
-   // 自动模式：大单边认出方向 → 起链；同一方向只起一次，反转或归零才重置
+   // 自动模式：实时评分认出单边方向 → 起链；同一方向只起一次，反转或归零才重置
    if(g_tc_auto_on)
    {
-      if(g_halt_dir == 0) g_tc_auto_dir = 0;
-      else if(g_tc_auto_dir != g_halt_dir && HaltActive())
+      int sig_dir = 0;
+      if(!TrendChainSignal(sig_dir)) g_tc_auto_dir = 0;
+      else if(g_tc_auto_dir != sig_dir)
       {
          if(!g_tc_active && ChainCountAll() == 0)
          {
-            int trend = (g_halt_dir > 0) ? SIDE_BUY : SIDE_SELL;
+            int trend = (sig_dir > 0) ? SIDE_BUY : SIDE_SELL;
             int adv   = (trend == SIDE_BUY) ? SIDE_SELL : SIDE_BUY;
-            if(StartTrendChain(adv)) g_tc_auto_dir = g_halt_dir;
+            if(StartTrendChain(adv)) g_tc_auto_dir = sig_dir;
          }
-         else g_tc_auto_dir = g_halt_dir;   // 已有链在场也记账，避免方向反复时重复起链
+         else g_tc_auto_dir = sig_dir;   // 已有链在场也记账，避免方向反复时重复起链
       }
    }
 
@@ -5596,7 +5615,7 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
       g_tc_auto_on = !g_tc_auto_on;
       if(!g_tc_auto_on) g_tc_auto_dir = 0;
       PrintFormat("【面板】顺势链自动模式 %s：%s", (g_tc_auto_on ? "开启" : "关闭"),
-                  (g_tc_auto_on ? "大单边认出方向时自动起一条顺势链（同方向只起一次）" : "顺势链已停用（手动启动按钮已移除，需要请打开自动模式）"));
+                  (g_tc_auto_on ? "单边方向明确且分数≥6时自动起一条顺势链（不必等7分双向停；同方向只起一次）" : "顺势链已停用（手动启动按钮已移除，需要请打开自动模式）"));
    }
 
    else if(sparam == "GP_BN11" || sparam == "GP_BN12" || sparam == "GP_BN13" || sparam == "GP_BN14")

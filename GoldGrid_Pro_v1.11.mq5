@@ -4,7 +4,7 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.156"
+#property version   "1.157"
 #property description "双向网格：参考EA引擎（38档手数阶梯 + 100/150点间隔 + 统一止盈线 + 即时重开）+ 大单边预测停单"
 
 #include <Trade\Trade.mqh>
@@ -4985,8 +4985,17 @@ void PanelUpdate(const bool force = false)
       string ls = "";
       if(AdverseLocked(SIDE_BUY))  ls += StringFormat("多侧剩 %d 分 ", (int)MathCeil((g_adv_lock_until[0]-TimeCurrent())/60.0));
       if(AdverseLocked(SIDE_SELL)) ls += StringFormat("空侧剩 %d 分 ", (int)MathCeil((g_adv_lock_until[1]-TimeCurrent())/60.0));
-      if(AdverseLockReleaseSec > 0 && g_adv_calm_from > 0)
-         ls += StringFormat(" · 平静 %d/%ds 将提前解", (int)(TimeCurrent() - g_adv_calm_from), AdverseLockReleaseSec);
+      if(AdverseLockReleaseSec > 0)
+      {
+         if(g_adv_calm_from > 0)
+         {
+            int left = AdverseLockReleaseSec - (int)(TimeCurrent() - g_adv_calm_from);
+            if(left < 0) left = 0;
+            ls += StringFormat(" · 提前解锁倒计时 %ds", left);
+         }
+         else
+            ls += StringFormat(" · 等分数<%d起算", (int)MathCeil(AdverseLockReleaseScore));
+      }
       RowAdd(t, c, f, sp, n, "逆势硬锁：" + ls + "（首单/加仓全拦）", CLR_STOP, 10, false);
    }
    if(g_tc_active || ChainCountAll() > 0)

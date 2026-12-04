@@ -4,7 +4,7 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.166"
+#property version   "1.167"
 #property description "双向网格：参考EA引擎（38档手数阶梯 + 100/150点间隔 + 统一止盈线 + 即时重开）+ 大单边预测停单"
 
 #include <Trade\Trade.mqh>
@@ -1851,6 +1851,9 @@ bool StartTrendChain(const int adverse_hint = -1)
    if(base <= 0.0) base = NormalizeLots(InitialLots);
    double seq[];
    int nseq = BuildChainLots(base, seq);
+   // v1.167：笔数上限生效（此前该参数从未被使用，链会铺满整个手数序列）
+   if(TrendChainMaxOrders > 0 && nseq > TrendChainMaxOrders)
+      nseq = TrendChainMaxOrders;
    if(nseq <= 0)
    {
       PrintFormat("【顺势链】起点手数 %.2f 无可用阶梯档位，未启动", base);
@@ -1879,8 +1882,12 @@ bool StartTrendChain(const int adverse_hint = -1)
    g_tc_adverse = adverse;
    g_tc_step    = 1;                 // 已开 1 笔，下一笔取 seq[1]
    g_tc_gap     = gap;
-   g_tc_next_px = ref;
-   g_tc_extreme = ref;
+   // v1.167：触发价/极值基准与 tick 更新同口径——多单用 Bid、空单用 Ask。
+   // 原来用开仓成交价 ref（多=Ask/空=Bid），与后续 bid/ask 更新混用，差一个点差：
+   // 多单极值被 Ask 抬高→回撤保护提前触发；下一笔触发价也偏一个点差。改为现价对应侧。
+   double init_px = (trend == SIDE_BUY) ? Bid() : Ask();
+   g_tc_next_px = init_px;
+   g_tc_extreme = init_px;
 
    PrintFormat("【顺势链】启动：%s方向（逆势%s最后一单 %.2f 手），手数序列 %s，间隔 %.0f 点，逐单TP %d 点，回撤保护 %d 点",
                (trend == SIDE_BUY ? "多" : "空"), (adverse == SIDE_BUY ? "多" : "空"), base,
@@ -4851,7 +4858,13 @@ void RowAdd(string &t[], color &c[], int &f[], bool &sp[], int &n,
             const string text, const color clr, const int size, const bool sep)
 {
    if(n >= 56) return;
-   t[n] = text; c[n] = clr; f[n] = size; sp[n] = sep;
+   // v1.167：PanelFontSize 生效（此前参数从未使用，字号写死）。
+   // 以默认 10 为基准做偏移：传入 size=10 → 实际 PanelFontSize；标题11/小字9/分隔6 同比缩放。
+   // PanelFontSize=10 时偏移为 0，行为与旧版完全一致。
+   int adj = size + (PanelFontSize - 10);
+   if(adj < 5) adj = 5;
+   if(adj > 18) adj = 18;
+   t[n] = text; c[n] = clr; f[n] = adj; sp[n] = sep;
    n++;
 }
 
@@ -5024,7 +5037,7 @@ void PanelUpdate(const bool force = false)
          fclr = (dir > 0 ? CLR_UP : (dir < 0 ? CLR_DOWN : CLR_DIM));
       }
       UI_Rect("GP_BG", fx, fy, fw, fh, PanelBg);
-      UI_Label("GP_FOLD_R", fx + 10, fy + 8, ftxt, fclr, 11);
+      UI_Label("GP_FOLD_R", fx + 10, fy + 8, ftxt, fclr, PanelFontSize + 1);
       UI_Button("GP_FOLD", fx + fw - 46, fy + 3, 40, 24, "展开", C'42,48,60', PanelFg);
       g_panel_right_px = fx + fw;   // 止盈线裁剪跟随折叠条
       g_panel_left_px  = fx;

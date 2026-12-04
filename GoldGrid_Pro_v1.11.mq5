@@ -4,7 +4,7 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.152"
+#property version   "1.153"
 #property description "双向网格：参考EA引擎（38档手数阶梯 + 100/150点间隔 + 统一止盈线 + 即时重开）+ 大单边预测停单"
 
 #include <Trade\Trade.mqh>
@@ -25,6 +25,12 @@ input int    L2DirBars           = 6;            // 第二层预测：M5 净位�
 input double L2DirDispAtr        = 0.5;          // 第二层预测：净位移阈值（×M15 ATR）
 input double L2GapPoints         = 100.0;        // 第二层：固定加仓间隔（点）
 input int    FastStopMinScore    = 50;           // M15直冲急停：最低总分 0-100（50=5/10，0=不校验）
+// --- 实时强信号升分：收盘判据滞后时，把回撤转向/慢趋势/秒级急冲的幅度折算进大单边评分 ---
+// 只升分数不动方向，封顶 RealtimeBoostCap 分（默认6=只停逆势加仓+首单，绝不触发7分双向停）
+input bool   EnableRealtimeBoost  = true;         // 实时强信号升分（默认开）：强行情不再只判 2-3 分
+input int    RealtimeBoostCap     = 6;            // 升分封顶（≤6 只停逆势侧；7 会触发双向停，别轻易改）
+input double RtBoostAddAtr        = 2.0;          // 实时强度≥该×ATR → 至少 5 分（停逆势加仓）
+input double RtBoostFirstAtr      = 3.0;          // 实时强度≥该×ATR → 至少 6 分（停逆势首单+加仓）
 input double ThEffFloor          = 0.15;         // 趋势健康度：路径效率低于此值按震荡处理，不判趋势
 input double GapAtrCap           = 2.0;          // 加仓间隔的ATR倍数上限（0=不限；2.0=最多基准2倍）
 
@@ -384,6 +390,7 @@ bool     g_selfcheck_done = false;
 datetime g_sc_t   = 0;
 int      g_sc_val = 0;
 int      g_sc_dir = 0;
+int      g_sc_raw = 0;   // 纯收盘判据原始分（不含实时升分）：急停闸 FastStopMinScore 专用，防止升分误复活双向停单
 
 //==================================================================
 // 通用小工具
@@ -2158,6 +2165,34 @@ int BigTrendScore(int &dir)
    // 横盘衰竭：单边已停，方向归 0（分数保留供面板显示「未触发」），避免三行一直挂跌/涨
    if(g_stall_rel) dir = 0;   // 只有通过趋势三关的横盘才清方向
 
+   // 原始收盘分留档：急停闸 FastStopMinScore 必须用它，否则实时升分后会把 M15 急停"复活"→ 双向停单，
+   // 违背「只停逆势侧」的设定。这里存的是含方向覆盖、但不含实时升分的分。
+   g_sc_raw = sc;
+
+   // 实时强信号升分：H4/H1/M15 收盘判据要等 K 线收完，非农这种几分钟急拉它还没跟上，
+   // 但回撤转向/慢趋势/秒级急冲已经在喊单边。把这些实时强度按 ATR 幅度折算进分数：
+   //   ≥RtBoostAddAtr×ATR → 至少 5 分（停逆势加仓）
+   //   ≥RtBoostFirstAtr×ATR → 至少 6 分（停逆势首单+加仓）
+   // 只升分数、不改方向；封顶 RealtimeBoostCap（默认6），绝不触发 7 分双向停。
+   // 只在方向明确（dir≠0）且非横盘放行期才升。
+   if(EnableRealtimeBoost && dir != 0 && !g_stall_rel)
+   {
+      // 取同向的实时强度最大值：回撤转向幅度 / 慢趋势净位移 / 秒级急冲
+      double rt = 0.0;
+      if(g_rev_dir == dir)  rt = MathMax(rt, (dir > 0 ? g_rev_up : g_rev_dn));
+      if(g_slow_dir == dir) rt = MathMax(rt, g_slow_disp);
+      if(g_burst_dir == dir) rt = MathMax(rt, MathAbs(g_burst));
+
+      int boost = 0;
+      if(rt >= RtBoostFirstAtr)      boost = 6;
+      else if(rt >= RtBoostAddAtr)   boost = 5;
+      if(boost > 0)
+      {
+         if(boost > RealtimeBoostCap) boost = RealtimeBoostCap;   // 封顶：≤6 只停逆势侧
+         if(boost > sc) sc = boost;                               // 只升不降
+      }
+   }
+
    g_sc_t   = now;
    g_sc_val = sc;
    g_sc_dir = dir;
@@ -3110,7 +3145,10 @@ void ManageBigTrendHalt()
 
    int  fdir = 0, fkind = 0;
    bool fast = EvalFastStop(fdir, sc, fkind);
-   if(fast && fkind == 1 && FastStopMinScore > 0 && sc * 10 < FastStopMinScore) fast = false;   // 修正：FastStopMinScore 是0-100制(50=5/10)，sc是0-10制，需×10再比较；原写法会让所有急停失效
+   // FastStopMinScore 是0-100制(50=5/10)，用 g_sc_raw 原始收盘分比较：
+   // 实时升分后 sc 可能到5-6，若用升分后的 sc 会把 M15 急停"复活"→ 触发双向停单，
+   // 违背「只停逆势侧」的设定。故这里锁在原始分上，升分只影响 GuardBlocksAdd/First。
+   if(fast && fkind == 1 && FastStopMinScore > 0 && g_sc_raw * 10 < FastStopMinScore) fast = false;
    int  hdir = (fast ? fdir : dir);          // 急停用推进方向，不用净分方向
    int  hfeat = 0;
    if(fkind == 2) { int u = 0, d = 0; FeatSplit(u, d); hfeat = MathMax(u, d); }

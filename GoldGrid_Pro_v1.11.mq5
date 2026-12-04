@@ -4,7 +4,7 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.161"
+#property version   "1.162"
 #property description "双向网格：参考EA引擎（38档手数阶梯 + 100/150点间隔 + 统一止盈线 + 即时重开）+ 大单边预测停单"
 
 #include <Trade\Trade.mqh>
@@ -79,7 +79,7 @@ input int    GuardConflictMinFeat = 5;           // 冲突急停：单向判据�
 input int    GuardConflictMaxScore= 3;           // 冲突急停：净分 ≤ 该值
 input int    GuardMaxRenew        = 18;          // 续期上限（每次 10 分钟），到顶强制解除，防止无限停
 input int    GuardStopAllMinutes  = 30;          // 停单保持分钟（分数一直高就自动续期）
-input int    FreePassMaxCount     = 12;          // 放行期：该侧持仓 ≤ 此笔数时，跳过全部行情拦截（分数/急停/趋势阀门全放行）；各侧独立算；0=关闭此功能始终拦截
+input int    FreePassMaxCount     = 11;          // 放行期：该侧持仓 ≤ 此笔数时，跳过全部行情拦截（分数/急停/趋势阀门全放行）；各侧独立算；0=关闭此功能始终拦截
 input double HaltRetraceAtr       = 1.0;         // 价格从停单期极值回撤该倍数 ATR → 视为单边结束，立即解除
 input int    HaltExitConfirmSec    = 120;         // 预测已无涨跌后，还需连续平静该秒数才退回震荡（0=立即放行）
 // --- 单边结束后的「补仓窗口」：停单期间逆势侧没加上，单边一结束就按当前手数继续补齐，不用等价格回到老间隔 ---
@@ -111,8 +111,8 @@ input double AdverseLockScore     = 6.0;         // 触发硬锁的最低大单�
 input double AdverseLockReleaseScore = 4.0;      // 硬锁提前解锁：分数跌回该值以下且平静够秒数 → 提前解锁（默认4；0=不提前解，干等满时长）
 input int    AdverseLockReleaseSec = 60;         // 硬锁提前解锁：分数低于解锁线需持续平静的秒数（默认60）
 input int    AdverseLockMinHoldSec = 180;        // 最短锁定期：上锁后至少锁满这些秒才允许提前解锁（默认180=3分钟；0=不设最短期）
-input bool   AdverseLockRequireScore = false;    // 硬锁是否要求评分门槛（默认false=不看分数，方向明确+超12笔就锁；true=回到旧的≥6分门槛）
-input double AdverseLockFreePass  = 12.0;        // 该侧笔数 > 此值才上锁（默认12，与12单放行一致；≤此值仍放行）
+input bool   AdverseLockRequireScore = false;    // 硬锁是否要求评分门槛（默认false=不看分数，方向明确+超11笔就锁；true=回到旧的≥6分门槛）
+input double AdverseLockFreePass  = 11.0;        // 该侧笔数 > 此值才上锁（默认11，与11单放行一致；≤此值仍放行）
 input double AdxStrongLevel       = 30.0;        // 判据1：H1 ADX 强度
 input double DiSeparationMin      = 6.0;         // 判据1：H1 DI+/- 最小间距
 input double DeviationAtrMult     = 2.5;         // 判据2：偏离 H1 EMA55 的 ATR 倍数
@@ -130,6 +130,7 @@ input double FastNowAtrMult       = 1.5;         // 急停C/方向直判：现�
 input bool   EnableReversal       = true;         // 峰值回撤转向：现价从近期高点回撤够多 → 立即翻方向并停逆势侧加仓
 input int    ReversalLookBars     = 8;            // 回看 M15 根数（高低点窗口，默认8根=2小时）
 input double ReversalAtrMult      = 1.2;          // 从近期高点回撤 ≥该倍数 M15ATR → 判转向
+input int    CtBanRevConfirmSec   = 20;          // 逆势禁令回调解锁：转向方向需持续该秒数才确认放开（防瞬时抖动反复开关漏单；0=立即生效回到旧行为）
 // --- 秒级急冲预判：纯 tick 采样，不等 K 线收盘、不等分数，抢在单边成型前拦逆势加仓 ---
 input bool   EnableFastBurst       = true;        // 秒级急冲预判（提前拦逆势加仓+提前急停）
 input int    FastBurstSec          = 10;          // 回看窗口秒数（近 N 秒净推进，越短越灵敏）
@@ -269,7 +270,7 @@ double   g_cap_side[2] = {0, 0};           // 多/空侧各自的手数上限（
 bool     g_trail_side[2] = {false, false}; // 逐单追踪止盈开关（多/空侧独立，面板按钮切换，重挂后回到关）
 int      g_panel_right_px = 0;        // 面板右边界像素（止盈线到此为止，绝不钻到面板下面）
 int      g_panel_left_px  = 0;        // 面板左边界像素（面板在右侧时，止盈线右端退到这里）
-// === 面板功能开关：默认全部关闭，需要时再在面板上手动开启 ===
+// === 面板功能开关（v1.161起）：5个趋势判据默认开，逆势禁令保持自动挡（超11笔启用/回调确认放开），可点按钮切换 ===
 bool     g_ctban_on   = false;         // 逆势禁令总开关（面板按钮）：默认关；开=慢趋势/健康度/预警/衰竭旧向/状态机逆势禁令生效
 bool     g_tw_on      = true;          // 趋势预警开关（面板按钮）：默认开；开=趋势预警器生效
 bool     g_tsm_on     = true;          // 趋势状态机开关（面板按钮）：默认开；开=S1~S4 分级限制生效
@@ -278,7 +279,7 @@ bool     g_slow_on    = true;          // 慢趋势闸门开关（面板按钮�
 bool     g_th_on      = true;          // 趋势健康度开关（面板按钮）：默认开；开=结构健康判据参与
 bool     g_ex_on      = true;          // 趋势衰竭开关（面板按钮）：默认开；开=五级衰竭判据参与
 bool     g_l2_on      = false;         // 第二层开关（面板按钮）：开=新单进二层独立网格/独立止盈；关=二层并回一层摊平
-bool     g_freepass_limit_on = false;  // 12单限制开关（面板按钮）：默认关=≤12单放行不受趋势限制；开=≤12单也要过趋势闸门
+bool     g_freepass_limit_on = false;  // 11单限制开关（面板按钮）：默认关=≤11单放行不受趋势限制；开=≤11单也要过趋势闸门
 // === 顺势链状态（手动按钮 / 自动模式共用） ===
 bool     g_tc_active    = false;      // 是否有正在铺的顺势链
 int      g_tc_side      = -1;         // 顺势侧（SIDE_BUY/SIDE_SELL）
@@ -386,7 +387,10 @@ double   g_burst    = 0.0;             // 净推进（ATR 单位，带符号：�
 int      g_burst_dir = 0;              // 急冲方向：1 涨 / -1 跌 / 0 无
 datetime g_burst_log_t[2] = {0, 0};    // 拦单日志限频
 // 峰值回撤转向：实时专用，不写 g_feat/g_diag —— 自检回放不受影响
-int      g_rev_dir = 0;              // 转向方向：+1 转涨 / -1 转跌 / 0 无
+int      g_rev_dir = 0;              // 转向方向：+1 转涨 / -1 转跌 / 0 无（逐 tick 瞬时值，会抖）
+int      g_rev_conf_dir = 0;         // 回调解锁确认后的转向方向：需持续 CtBanRevConfirmSec 秒同向才置位，供 CtBanActive 用
+int      g_rev_conf_raw = 0;         // 瞬时转向的原始方向（用于检测方向变化、重置确认计时）
+datetime g_rev_conf_since = 0;       // 当前转向方向开始时刻（用于确认计时）
 double   g_rev_dn  = 0.0;            // 从近期高点回撤（ATR）
 double   g_rev_up  = 0.0;            // 从近期低点反弹（ATR）
 datetime g_rev_log_t = 0;            // 拦单日志限频
@@ -504,27 +508,29 @@ int ChainCountAll()
 }
 
 // 放行期判断：该侧持仓未超过 FreePassMaxCount 时，所有「行情拦截」放行（分数/急停/趋势阀门）。
-// 各侧独立计算：多 12 笔、空 12 笔互不干扰，两边合计最多 24 笔在放行期。
-// 面板「12单限制」按钮打开时全局关闭放行：≤12 单也要过趋势闸门（多空两侧同时生效）。
+// 各侧独立计算：多 11 笔、空 11 笔互不干扰，两边合计最多 22 笔在放行期。
+// 面板「11单限制」按钮打开时全局关闭放行：≤11 单也要过趋势闸门（多空两侧同时生效）。
 // 注意：资金/总浮亏/时段/点差/保证金等底线风控不走这里，始终生效。
 bool InFreePass(const int side)
 {
-   if(g_freepass_limit_on) return false;      // 12单限制开：不再放行，全部按正常趋势闸门判断
+   if(g_freepass_limit_on) return false;      // 11单限制开：不再放行，全部按正常趋势闸门判断
    if(FreePassMaxCount <= 0) return false;
    return (CountPositions(side) <= FreePassMaxCount);
 }
 
-// 逆势禁令门控（v1.160）：面板总开关开 或 该侧已超 12 笔 → 禁令生效。
-// 超 12 笔自动启用（不必手动开总开关）；回落到 ≤12 笔时 InFreePass 先行放行，自动关闭。
+// 逆势禁令门控（v1.160→v1.162修）：面板总开关开 或 该侧已超 11 笔 → 禁令生效。
+// 超 11 笔自动启用（不必手动开总开关）；回落到 ≤11 笔时 InFreePass 先行放行，自动关闭。
 // 替代原来所有逆势判据里的 `if(!g_ctban_on) return false;`，堵住「总开关忘开→只报警不拦截」的漏洞。
 bool CtBanActive(const int side)
 {
    if(g_ctban_on) return true;                 // 面板手动开：始终启用（手动开优先级最高，回调不解锁）
-   if(FreePassMaxCount > 0 && CountPositions(side) <= FreePassMaxCount) return false;  // ≤12笔：自动关闭
-   // 超12笔：默认启用，但行情朝该侧回调转向确认时自动关闭 → 让网格补仓摊平解套。
-   // g_rev_dir=-1（从高点回撤够→转跌）：空侧(side=SELL)由逆势变顺势 → 放开空侧；
-   // g_rev_dir=+1（从低点反弹够→转涨）：多侧同理放开。
-   if(EnableReversal && g_rev_dir != 0 && g_rev_dir == DirOf(side)) return false;
+   // ≤11笔自动关闭——但「11单限制」按钮打开时不豁免：那按钮的目的就是让≤11笔也过闸门（bug①修复）。
+   if(!g_freepass_limit_on && FreePassMaxCount > 0 && CountPositions(side) <= FreePassMaxCount) return false;
+   // 超11笔：默认启用，但行情朝该侧回调转向**持续确认**够秒数时自动关闭 → 让网格补仓摊平解套。
+   // 用 g_rev_conf_dir（已确认方向）而非瞬时 g_rev_dir，防价格边缘抖动导致禁令反复开关漏单（bug②修复）。
+   // g_rev_conf_dir=-1（从高点回撤够→转跌）：空侧(side=SELL)由逆势变顺势 → 放开空侧；
+   // g_rev_conf_dir=+1（从低点反弹够→转涨）：多侧同理放开。
+   if(EnableReversal && g_rev_conf_dir != 0 && g_rev_conf_dir == DirOf(side)) return false;
    return true;
 }
 
@@ -535,7 +541,7 @@ string CtBanLogText(const int dir)
    if(dir == 0) return "仅报警·未拦截（方向未明确）";
    int adv = (dir > 0) ? SIDE_SELL : SIDE_BUY;
    if(CtBanActive(adv)) return "禁止逆势开仓";
-   return "仅报警·未拦截（逆势侧≤12笔，或已回调转向→自动关闭）";
+   return "仅报警·未拦截（逆势侧≤11笔放行·已手动放行·或回调转向持续确认→自动关闭；注：≤11笔放行优先于手动禁令）";
 }
 
 double SideLots(const int side)
@@ -1407,7 +1413,7 @@ bool OpenPosition(const int side, const double lots, const string tag)
 //==================================================================
 // 手动补仓（面板「补仓1笔」按钮）
 // 点一次 → 往「浮亏金额更深」的一侧补一笔，固定手数、不跟阶梯。
-// 完全绕过行情拦截（大单边急停/趋势闸门/12单规则都不参与），只守硬上限：
+// 完全绕过行情拦截（大单边急停/趋势闸门/11单规则都不参与），只守硬上限：
 //   终端允许交易 / 单边笔数上限 / 单边手数上限 / 单笔上限 / 可用保证金。
 // 补完立刻刷新该侧统一止盈线（与自动加仓一致）。
 //==================================================================
@@ -1947,23 +1953,50 @@ void ComputeStall()
    StallFinalize(span, atr);
 }
 
+// 回调解锁确认（v1.162 bug②修复）：瞬时 g_rev_dir 在阈值边缘会反复 0↔±1 抖动，
+// 直接拿它解锁逆势禁令会让空侧反复开关、漏单。这里要求方向连续同向够 CtBanRevConfirmSec 秒
+// 才写入 g_rev_conf_dir 供 CtBanActive 用；方向一变计时重置。CtBanRevConfirmSec=0 时退化为即时（旧行为）。
+// 必须在每次 ComputeReversal 后调用（含提前 return 路径），保证转向消失时确认立即作废。
+void SyncRevConfirm()
+{
+   datetime now = TimeCurrent();
+   if(g_rev_dir == 0)
+   {
+      g_rev_conf_dir = 0;          // 转向消失：确认立即作废，禁令恢复
+      g_rev_conf_raw = 0;
+      g_rev_conf_since = 0;
+      return;
+   }
+   if(g_rev_dir != g_rev_conf_raw)
+   {
+      g_rev_conf_raw = g_rev_dir;  // 方向变了：重新起算
+      g_rev_conf_since = now;
+      if(CtBanRevConfirmSec <= 0) g_rev_conf_dir = g_rev_dir;   // 参数=0：即时生效
+      else g_rev_conf_dir = 0;
+      return;
+   }
+   if(g_rev_conf_since > 0 &&
+      (CtBanRevConfirmSec <= 0 || now - g_rev_conf_since >= CtBanRevConfirmSec))
+      g_rev_conf_dir = g_rev_dir;  // 同向持续够秒数：确认生效
+}
+
 //------------------------------------------------------------------
 void ComputeReversal()
 {
    g_rev_dir = 0; g_rev_dn = 0.0; g_rev_up = 0.0;
-   if(!EnableReversal) return;
-   if(g_stalled) return;   // 横盘衰竭：不清掉任何转向状态，直接保持 0
+   if(!EnableReversal) { SyncRevConfirm(); return; }
+   if(g_stalled) { SyncRevConfirm(); return; }   // 横盘衰竭：转向保持 0
    double atr = BufValue(g_h_atr_m15, 0, 0);
    double px  = Bid();
-   if(atr <= 0.0 || px <= 0.0) return;
+   if(atr <= 0.0 || px <= 0.0) { SyncRevConfirm(); return; }
 
    int nb = MathMax(3, ReversalLookBars);
    int ih = iHighest(_Symbol, PERIOD_M15, MODE_HIGH, nb, 1);
    int il = iLowest (_Symbol, PERIOD_M15, MODE_LOW,  nb, 1);
-   if(ih < 0 || il < 0) return;
+   if(ih < 0 || il < 0) { SyncRevConfirm(); return; }
    double hh = iHigh(_Symbol, PERIOD_M15, ih);
    double ll = iLow (_Symbol, PERIOD_M15, il);
-   if(hh <= 0.0 || ll <= 0.0) return;
+   if(hh <= 0.0 || ll <= 0.0) { SyncRevConfirm(); return; }
    if(px > hh) hh = px;
    if(px < ll) ll = px;
 
@@ -1976,6 +2009,8 @@ void ComputeReversal()
    if(dn >= rvth && (ih <= il || dn > up * 1.5)) g_rev_dir = -1;
    // 低点更近（或反弹远大于回撤）→ 刚从底部上来 → 转涨
    else if(up >= rvth && (il < ih || up > dn * 1.5)) g_rev_dir = 1;
+
+   SyncRevConfirm();
 }
 
 // 12 判据计算核心：sh1/sh15/sh4 为各周期「最后一根已收盘」的 shift
@@ -2264,7 +2299,7 @@ void InvalidateTrendCache() { g_sc_t = 0; }
 // 背景：回撤转向/慢趋势/实时升分这些判据是逐 tick 软判断，价格在阈值边缘
 // 抖动时某些 tick 会掉下来 → 守卫那一瞬间放行 → 漏开逆势单（实测 21:42 连漏 3 笔）。
 // 硬锁一旦上了就不看判据，首单/加仓一律拦，直到到期或方向反转；顺势侧完全不受影响。
-// 12 单放行仍优先：该侧未超过 AdverseLockFreePass 时不上锁。
+// 11 单放行仍优先：该侧未超过 AdverseLockFreePass 时不上锁。
 //==================================================================
 bool AdverseLocked(const int side)
 {
@@ -2338,7 +2373,7 @@ void ManageAdverseLock()
    else g_adv_calm_from = 0;
 
    // 3) 上锁：方向明确 + 逆势侧已超放行笔数。
-   // 方案②：默认不看评分（AdverseLockRequireScore=false），只要方向明确 dir≠0 且逆势侧>12笔就锁，
+   // 方案②：默认不看评分（AdverseLockRequireScore=false），只要方向明确 dir≠0 且逆势侧>11笔就锁，
    // 堵住评分在 6↔3 抖动、掉到 3 分就锁不上的漏洞。需要旧行为时把 AdverseLockRequireScore 设 true。
    if(dir == 0) return;
    if(AdverseLockRequireScore && sc < (int)MathCeil(AdverseLockScore)) return;
@@ -2865,7 +2900,7 @@ bool GuardBlocksAdd(const int side)
       }
       return true;
    }
-   if(InFreePass(side)) return false;   // 放行期：该侧未超 12 笔，分数/急停拦截全放行
+   if(InFreePass(side)) return false;   // 放行期：该侧未超 11 笔，分数/急停拦截全放行
    if(!EnableBigTrendGuard || !g_guard_on || !g_big_on) return false;
    if(TimeCurrent() < g_halt_manual) return false;   // 手动解除保护期内：分数层拦截全部放行
    if(g_lock_until[side] > TimeCurrent()) return true;
@@ -2928,7 +2963,7 @@ bool GuardBlocksFirst(const int side)
       }
       return true;
    }
-   if(InFreePass(side)) return false;   // 放行期：该侧未超 12 笔，首单拦截放行
+   if(InFreePass(side)) return false;   // 放行期：该侧未超 11 笔，首单拦截放行
    if(!EnableBigTrendGuard || !g_guard_on || !g_big_on) return false;
    if(TimeCurrent() < g_halt_manual) return false;   // 手动解除保护期内：分数层拦截全部放行
    if(g_lock_until[side] > TimeCurrent()) return true;
@@ -3060,7 +3095,7 @@ bool HaltActive()
 bool HaltBlocksSide(const int side)
 {
    if(AdverseLocked(side)) return true; // 逆势硬锁：优先于放行，锁期内一律拦
-   if(InFreePass(side)) return false;   // 放行期：该侧未超 12 笔，停单期间也放行开仓
+   if(InFreePass(side)) return false;   // 放行期：该侧未超 11 笔，停单期间也放行开仓
    if(!HaltActive()) return false;
    if(g_halt_kind == 2) return true;
    if(g_halt_dir > 0) return (side == SIDE_SELL);
@@ -3630,8 +3665,8 @@ void ComputeSlowTrend()
 
 bool SlowTrendAgainst(const int side)
 {
-   if(InFreePass(side)) return false;   // 放行期：该侧未超 12 笔
-   if(!CtBanActive(side)) return false;   // 面板开 或 超12笔自动启用；≤12笔自动关闭
+   if(InFreePass(side)) return false;   // 放行期：该侧未超 11 笔
+   if(!CtBanActive(side)) return false;   // 面板开 或 超11笔自动启用；≤11笔自动关闭
    if(!EnableSlowTrend || !g_slow_on || g_slow_dir == 0) return false;
    return (DirOf(side) != g_slow_dir);      // 与该方向相反＝逆势
 }
@@ -3821,8 +3856,8 @@ void ComputeTwWarn()
 // 一级预警：禁逆势加仓（普通加仓与 ★补仓 都拦）
 bool TwBlocksAdd(const int side)
 {
-   if(InFreePass(side)) return false;   // 放行期：该侧未超 12 笔
-   if(!CtBanActive(side)) return false;   // 面板开 或 超12笔自动启用；≤12笔自动关闭
+   if(InFreePass(side)) return false;   // 放行期：该侧未超 11 笔
+   if(!CtBanActive(side)) return false;   // 面板开 或 超11笔自动启用；≤11笔自动关闭
    if(!EnableTwWarn || g_tw_level < 1 || g_tw_dir == 0) return false;
    return (DirOf(side) != g_tw_dir);
 }
@@ -3830,8 +3865,8 @@ bool TwBlocksAdd(const int side)
 // 二级预警：再禁逆势首单（加仓已被一级拦住）
 bool TwBlocksFirst(const int side)
 {
-   if(InFreePass(side)) return false;   // 放行期：该侧未超 12 笔
-   if(!CtBanActive(side)) return false;   // 面板开 或 超12笔自动启用；≤12笔自动关闭
+   if(InFreePass(side)) return false;   // 放行期：该侧未超 11 笔
+   if(!CtBanActive(side)) return false;   // 面板开 或 超11笔自动启用；≤11笔自动关闭
    if(!EnableTwWarn || g_tw_level < 2 || g_tw_dir == 0) return false;
    if(DirOf(side) == g_tw_dir) return false;
    // 仲裁（2026-12-04）：大单边未确认该方向时，趋势预警降级为「只禁加仓」，不禁逆势首单。
@@ -3982,8 +4017,8 @@ void ComputeTrendHealth()
 
 bool TrendHealthAgainst(const int side)
 {
-   if(InFreePass(side)) return false;   // 放行期：该侧未超 12 笔
-   if(!CtBanActive(side)) return false;   // 面板开 或 超12笔自动启用；≤12笔自动关闭
+   if(InFreePass(side)) return false;   // 放行期：该侧未超 11 笔
+   if(!CtBanActive(side)) return false;   // 面板开 或 超11笔自动启用；≤11笔自动关闭
    return (EnableTrendHealth && g_th_on && g_th_state == 1 && g_th_dir != 0 &&
            side == (g_th_dir > 0 ? SIDE_SELL : SIDE_BUY));
 }
@@ -4093,15 +4128,15 @@ void ComputeExhaust()
 
 bool ExBlocksAdd(const int side)     // 衰竭≥3：原趋势方向禁加仓（含补仓）
 {
-   if(InFreePass(side)) return false;   // 放行期：该侧未超 12 笔
+   if(InFreePass(side)) return false;   // 放行期：该侧未超 11 笔
    return (EnableTrendExhaust && g_ex_on && g_ex_state >= 2 && g_ex_dir != 0 &&
            side == (g_ex_dir > 0 ? SIDE_BUY : SIDE_SELL));
 }
 
 bool ExBlocksFirst(const int side)   // 衰竭≥4：解除旧趋势——首单也停（反转须另行确认，不自动反手）
 {
-   if(InFreePass(side)) return false;   // 放行期：该侧未超 12 笔
-   if(!CtBanActive(side)) return false;   // 面板开 或 超12笔自动启用；≤12笔自动关闭
+   if(InFreePass(side)) return false;   // 放行期：该侧未超 11 笔
+   if(!CtBanActive(side)) return false;   // 面板开 或 超11笔自动启用；≤11笔自动关闭
    return (EnableTrendExhaust && g_ex_on && g_ex_state >= 3 && g_ex_dir != 0 &&
            side == (g_ex_dir > 0 ? SIDE_BUY : SIDE_SELL));
 }
@@ -4189,8 +4224,8 @@ bool TsmIsTrendSide(const int side)
 // S4：旧趋势方向停止追单——首单和加仓都停，等待新方向确认（不自动反手）
 bool TsmBlocksOldDir(const int side)
 {
-   if(InFreePass(side)) return false;   // 放行期：该侧未超 12 笔
-   if(!CtBanActive(side)) return false;   // 面板开 或 超12笔自动启用；≤12笔自动关闭
+   if(InFreePass(side)) return false;   // 放行期：该侧未超 11 笔
+   if(!CtBanActive(side)) return false;   // 面板开 或 超11笔自动启用；≤11笔自动关闭
    return (EnableTrendState && g_tsm_state >= 4 && TsmIsTrendSide(side));
 }
 
@@ -4221,8 +4256,8 @@ double TsmGapMult(const int side)
 // S1 起：逆势补仓停（降低逆势风险的第一步）
 bool TsmCtBlocked(const int side)
 {
-   if(InFreePass(side)) return false;   // 放行期：该侧未超 12 笔
-   if(!CtBanActive(side)) return false;   // 面板开 或 超12笔自动启用；≤12笔自动关闭
+   if(InFreePass(side)) return false;   // 放行期：该侧未超 11 笔
+   if(!CtBanActive(side)) return false;   // 面板开 或 超11笔自动启用；≤11笔自动关闭
    return (EnableTrendState && g_tsm_state >= 1 && g_tsm_dir != 0 && !TsmIsTrendSide(side));
 }
 
@@ -5019,7 +5054,7 @@ void PanelUpdate(const bool force = false)
    if(FreePassMaxCount > 0)
       RowAdd(t, c, f, sp, n,
              StringFormat("放行期(≤%d笔)%s：多 %d 笔%s / 空 %d 笔%s",
-                          FreePassMaxCount, (g_freepass_limit_on ? "·[12单限制已开]" : ""),
+                          FreePassMaxCount, (g_freepass_limit_on ? "·[11单限制已开]" : ""),
                           CountPositions(SIDE_BUY),
                           (InFreePass(SIDE_BUY) ? "·放行" : "·拦截"),
                           CountPositions(SIDE_SELL),
@@ -5101,7 +5136,7 @@ void PanelUpdate(const bool force = false)
                       (TrailAny() ? "动态止盈·开" : "动态止盈·关"), "解除停单", "停多单", "停空单",
                       "动态止盈·多单", "动态止盈·空单", "多上限+0.1", "多上限-0.1", "空上限+0.1", "空上限-0.1",
                       "恢复守卫", "扩距·开", "逆势禁令·开", "第二层·开", "趋势预警·开", "趋势状态机·开", "大单边·开", "慢趋势·开", "健康度·开", "衰竭·开",
-                      "补仓1笔", (g_freepass_limit_on ? "12单限制·开" : "12单限制·关"),
+                      "补仓1笔", (g_freepass_limit_on ? "11单限制·开" : "11单限制·关"),
                       "止盈摊平", (g_tc_auto_on ? "顺势自动·开" : "顺势自动·关")};
    int blw = 0;
    for(int i = 0; i < 28; i++) blw = MathMax(blw, TextW(btxt[i], 10));
@@ -5218,7 +5253,7 @@ void PanelUpdate(const bool force = false)
              g_trail_side[0] ? C'70,52,26' : C'42,48,60', g_trail_side[0] ? CLR_WARN : CLR_DIM);
    UI_Button("GP_BN10", bx_r, by+5*vst,    bw, bh, "动态止盈·空单",
              g_trail_side[1] ? C'70,52,26' : C'42,48,60', g_trail_side[1] ? CLR_WARN : CLR_DIM);
-   bool ctban_eff = CtBanActive(SIDE_BUY) || CtBanActive(SIDE_SELL);   // 手动开 或 任一侧超12笔自动启用
+   bool ctban_eff = CtBanActive(SIDE_BUY) || CtBanActive(SIDE_SELL);   // 手动开 或 任一侧超11笔自动启用
    string ctban_txt = g_ctban_on ? "逆势禁令·开" : (ctban_eff ? "逆势禁令·自动" : "逆势禁令·关");
    UI_Button("GP_BN17", bx_l, by+6*vst,    bw, bh, ctban_txt,
              ctban_eff ? C'42,48,60' : C'70,52,26', ctban_eff ? CLR_DIM : CLR_WARN);
@@ -5241,7 +5276,7 @@ void PanelUpdate(const bool force = false)
    UI_Button("GP_BN13", bx_l, by+8*vst,    bw, bh, "空上限+0.1", C'42,48,60', PanelFg);
    UI_Button("GP_BN14", bx_r, by+8*vst,    bw, bh, "空上限-0.1", C'42,48,60', PanelFg);
    UI_Button("GP_BN25", bx_l, by+12*vst,   bw, bh, "补仓1笔", C'58,44,26', CLR_WARN);
-   UI_Button("GP_BN26", bx_r, by+12*vst,   bw, bh, (g_freepass_limit_on ? "12单限制·开" : "12单限制·关"),
+   UI_Button("GP_BN26", bx_r, by+12*vst,   bw, bh, (g_freepass_limit_on ? "11单限制·开" : "11单限制·关"),
              g_freepass_limit_on ? C'42,48,60' : C'70,52,26', g_freepass_limit_on ? CLR_DIM : CLR_WARN);
    UI_Button("GP_BN27", bx_l, by+13*vst,   bw, bh, "止盈摊平", C'58,44,26', CLR_WARN);
    UI_Button("GP_BN28", bx_r, by+13*vst,   bw, bh, (g_tc_auto_on ? "顺势自动·开" : "顺势自动·关"),
@@ -5696,9 +5731,9 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
    else if(sparam == "GP_BN26")
    {
       g_freepass_limit_on = !g_freepass_limit_on;
-      PrintFormat("【面板】12单限制 %s：%s", (g_freepass_limit_on ? "开启" : "关闭"),
-                  (g_freepass_limit_on ? "≤12单也要过趋势闸门（大单边/急停/趋势禁令全部生效）"
-                                      : "≤12单恢复放行，不受趋势限制"));
+      PrintFormat("【面板】11单限制 %s：%s", (g_freepass_limit_on ? "开启" : "关闭"),
+                  (g_freepass_limit_on ? "≤11单也要过趋势闸门（大单边/急停/趋势禁令全部生效）"
+                                      : "≤11单恢复放行，不受趋势限制"));
    }
 
    else if(sparam == "GP_BN27")

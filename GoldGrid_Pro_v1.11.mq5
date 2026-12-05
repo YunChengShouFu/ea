@@ -100,6 +100,12 @@ input int    TrendTrailStopPoints  = 200;         // 顺势链回撤保护：价
 input bool   TrendChainAuto        = true;        // 顺势链自动模式启动默认值（默认自动开）；运行时可用面板「顺势自动」按钮随时切换
 input int    TrendChainMaxOrders   = 8;           // 顺势链最多铺几笔（手数序列用完也提前结束；0=不限）
 input int    TrendChainMinScore    = 6;           // 顺势链启动最低大单边分数（6=实时升分后只停逆势首单+加仓档；7=要等到双向停单才起链）
+// --- v1.183 大单边急停追势单：急停确认那一刻顺势下一笔轻仓长目标单（独立通道★追，不碰网格/顺势链/深水） ---
+input bool   EnableRushOnHalt      = true;        // 追势单总开关（默认开；大单边急停触发且方向明确时下1笔）
+input double RushLots              = 0.1;         // 追势单固定手数（美分账户 0.1 手=0.1 盎司）
+input int    RushTpPoints          = 500;         // 追势单止盈点数（500点=$5 波动，0.1手盈利=$0.5=50美分）
+input int    RushMaxPerDay         = 3;           // 北京时间每天最多几笔（0=不限；按北京时间 00:00 重置，重挂不清零）
+input int    RushDayShiftHours     = 0;           // 北京时间日相对本机日的平移小时（本机已是北京时间→填0；跑在UTC机器→填8）
 // --- 深水区回调补丁：极端单边（涨跌≥100美元）时用极轻仓、极大间隔逆势接单，赌均值回归；独立通道，不碰网格/顺势链 ---
 input bool   EnableDeepPatch       = false;       // 深水回调补丁总开关（默认关；需用时面板「深水补丁」按钮开启）
 input double DeepStartUSD          = 100.0;       // 起手门槛：价格从该侧最后一笔网格单逆行多少美元，开第1笔（默认100美元）
@@ -330,6 +336,9 @@ double   g_tc_extreme   = 0.0;        // 链内极值（顺势方向最远价）
 double   g_tc_lots[];                 // 本链手数序列（降序），启动时生成
 bool     g_tc_auto_on   = true;       // 自动模式运行时开关（OnInit 取 TrendChainAuto 初值，面板按钮可切）
 int      g_tc_auto_dir  = 0;          // 自动模式已为哪个方向起过链（+1/-1），方向反转或归零才重置
+// v1.183 追势单：北京时间每日计数写进终端全局变量，重挂 EA / 换图表都不清零（同一终端内）
+string   g_rush_gv_cnt  = "";         // 当日已开笔数的全局变量名
+string   g_rush_gv_day  = "";         // 该计数对应北京时间日的全局变量名
 // === 深水区回调补丁状态（独立第三通道） ===
 bool     g_deep_on       = false;     // 运行时开关（OnInit 取 EnableDeepPatch，默认关；面板按钮可切）
 double   g_deep_anchor[2] = {0, 0};   // 各侧锚点价：初次起手时该侧最后一笔网格单开仓价
@@ -536,7 +545,15 @@ bool IsDeepTicket(const ulong ticket)
    return (StringFind(PositionGetString(POSITION_COMMENT), "★深") >= 0);
 }
 
-// 统计网格持仓时排除链单 + 深水单（传 include_special=true 可拿到含特殊单的全部笔数）
+// v1.183 追势单：备注带「★追」标记。第四独立通道——不占网格阶梯/手数/均价/止盈，
+// 不被顺势链/深水管理带走，只有自己的 500 点 TP（不加保护，用户拍板）。
+bool IsRushTicket(const ulong ticket)
+{
+   if(!PositionSelectByTicket(ticket)) return false;
+   return (StringFind(PositionGetString(POSITION_COMMENT), "★追") >= 0);
+}
+
+// 统计网格持仓时排除链单 + 深水单 + 追势单（传 include_special=true 可拿到含特殊单的全部笔数）
 int CountPositions(const int side, const bool exclude_chain = true)
 {
    int n = 0;
@@ -544,7 +561,7 @@ int CountPositions(const int side, const bool exclude_chain = true)
    {
       ulong t = PositionGetTicket(i);
       if(t == 0 || !IsMine(t)) continue;
-      if(exclude_chain && (IsChainTicket(t) || IsDeepTicket(t))) continue;
+      if(exclude_chain && (IsChainTicket(t) || IsDeepTicket(t) || IsRushTicket(t))) continue;
       if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
       n++;
    }
@@ -608,7 +625,7 @@ double SideLots(const int side)
    {
       ulong t = PositionGetTicket(i);
       if(t == 0 || !IsMine(t)) continue;
-      if(IsChainTicket(t) || IsDeepTicket(t)) continue;   // 链单/深水单不占网格手数上限
+      if(IsChainTicket(t) || IsDeepTicket(t) || IsRushTicket(t)) continue;   // 链单/深水单不占网格手数上限
       if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
       v += PositionGetDouble(POSITION_VOLUME);
    }
@@ -622,7 +639,7 @@ double SideProfitMoney(const int side)
    {
       ulong t = PositionGetTicket(i);
       if(t == 0 || !IsMine(t)) continue;
-      if(IsChainTicket(t) || IsDeepTicket(t)) continue;   // 链单/深水单不进网格浮亏口径
+      if(IsChainTicket(t) || IsDeepTicket(t) || IsRushTicket(t)) continue;   // 链单/深水单不进网格浮亏口径
       if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
       p += PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
    }
@@ -641,7 +658,7 @@ double SideAvgPrice(const int side)
    {
       ulong t = PositionGetTicket(i);
       if(t == 0 || !IsMine(t)) continue;
-      if(IsChainTicket(t) || IsDeepTicket(t)) continue;   // 链单/深水单不进网格均价
+      if(IsChainTicket(t) || IsDeepTicket(t) || IsRushTicket(t)) continue;   // 链单/深水单不进网格均价
       if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
       double v = PositionGetDouble(POSITION_VOLUME);
       lots += v;
@@ -686,7 +703,7 @@ int CountL(const int side, const int layer)
    {
       ulong t = PositionGetTicket(i);
       if(t == 0 || !IsMine(t)) continue;
-      if(IsChainTicket(t) || IsDeepTicket(t)) continue;   // 链单/深水单不占网格阶梯
+      if(IsChainTicket(t) || IsDeepTicket(t) || IsRushTicket(t)) continue;   // 链单/深水单不占网格阶梯
       if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
       if(!PosInLayer(t, layer)) continue;
       n++;
@@ -701,7 +718,7 @@ double AvgL(const int side, const int layer)
    {
       ulong t = PositionGetTicket(i);
       if(t == 0 || !IsMine(t)) continue;
-      if(IsChainTicket(t) || IsDeepTicket(t)) continue;   // 链单/深水单不进网格均价
+      if(IsChainTicket(t) || IsDeepTicket(t) || IsRushTicket(t)) continue;   // 链单/深水单不进网格均价
       if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
       if(!PosInLayer(t, layer)) continue;
       double v = PositionGetDouble(POSITION_VOLUME);
@@ -719,7 +736,7 @@ double LotsL(const int side, const int layer)
    {
       ulong t = PositionGetTicket(i);
       if(t == 0 || !IsMine(t)) continue;
-      if(IsChainTicket(t) || IsDeepTicket(t)) continue;   // 链单/深水单不占网格手数
+      if(IsChainTicket(t) || IsDeepTicket(t) || IsRushTicket(t)) continue;   // 链单/深水单不占网格手数
       if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
       if(!PosInLayer(t, layer)) continue;
       lots += PositionGetDouble(POSITION_VOLUME);
@@ -746,7 +763,7 @@ double LastOrderLossPoints(const int side, const int layer = 0)
    {
       ulong t = PositionGetTicket(i);
       if(t == 0 || !IsMine(t)) continue;
-      if(IsChainTicket(t) || IsDeepTicket(t)) continue;   // 只看网格最后一单
+      if(IsChainTicket(t) || IsDeepTicket(t) || IsRushTicket(t)) continue;   // 只看网格最后一单
       if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
       if(!PosInLayer(t, layer)) continue;
       datetime tm = (datetime)PositionGetInteger(POSITION_TIME);
@@ -772,7 +789,7 @@ double LastOrderOpenPrice(const int side, const int layer = 0)
    {
       ulong t = PositionGetTicket(i);
       if(t == 0 || !IsMine(t)) continue;
-      if(IsChainTicket(t) || IsDeepTicket(t)) continue;   // 只看网格最后一单（深水锚点也用它）
+      if(IsChainTicket(t) || IsDeepTicket(t) || IsRushTicket(t)) continue;   // 只看网格最后一单（深水锚点也用它）
       if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
       if(!PosInLayer(t, layer)) continue;
       datetime tm = (datetime)PositionGetInteger(POSITION_TIME);
@@ -938,7 +955,7 @@ int ManageOrderTrail()
       if(tk == 0 || !PositionSelectByTicket(tk)) continue;
       if(PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
       if(!ManageAllMagics && (ulong)PositionGetInteger(POSITION_MAGIC) != (ulong)MagicNumber) continue;
-      if(IsChainTicket(tk) || IsDeepTicket(tk)) continue;  // 链单/深水单走自己的出场，不参与动态止盈
+      if(IsChainTicket(tk) || IsDeepTicket(tk) || IsRushTicket(tk)) continue;  // 链单/深水单走自己的出场，不参与动态止盈
 
       ENUM_POSITION_TYPE type = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
       int    side = (type == POSITION_TYPE_BUY ? SIDE_BUY : SIDE_SELL);
@@ -1008,7 +1025,7 @@ int CloseLayer(const int side, const int layer, const string reason)
    {
       ulong t = PositionGetTicket(i);
       if(t == 0 || !IsMine(t)) continue;
-      if(IsDeepTicket(t)) continue;                       // 深水单独立出场，不被网格层平仓带走
+      if(IsDeepTicket(t) || IsRushTicket(t)) continue;                       // 深水单独立出场，不被网格层平仓带走
       if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
       if(!PosInLayer(t, layer)) continue;
       profit += PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
@@ -1157,7 +1174,7 @@ void UpdateLayerTP(const int side, const int layer)
    {
       ulong t = PositionGetTicket(i);
       if(t == 0 || !IsMine(t)) continue;
-      if(IsChainTicket(t) || IsDeepTicket(t)) continue;  // 链单/深水单有自己的出场，不被统一止盈线覆盖
+      if(IsChainTicket(t) || IsDeepTicket(t) || IsRushTicket(t)) continue;  // 链单/深水单有自己的出场，不被统一止盈线覆盖
       if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
       if(!PosInLayer(t, layer)) continue;
       double cur = PositionGetDouble(POSITION_TP);
@@ -1191,7 +1208,7 @@ void UpdatePerOrderTP(const int side, const int layer)
    {
       ulong t = PositionGetTicket(i);
       if(t == 0 || !IsMine(t)) continue;
-      if(IsChainTicket(t) || IsDeepTicket(t)) continue;  // 链单/深水单有自己的逐单TP，不参与网格逐单止盈
+      if(IsChainTicket(t) || IsDeepTicket(t) || IsRushTicket(t)) continue;  // 链单/深水单有自己的逐单TP，不参与网格逐单止盈
       if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
       if(!PosInLayer(t, layer)) continue;
       int n = ArraySize(tks);
@@ -1295,7 +1312,7 @@ void FlattenAllTP()
       {
          ulong t = PositionGetTicket(i);
          if(t == 0 || !IsMine(t)) continue;
-         if(IsDeepTicket(t)) continue;                       // 深水单独立出场，不摊平到网格止盈线
+         if(IsDeepTicket(t) || IsRushTicket(t)) continue;                       // 深水单独立出场，不摊平到网格止盈线
          if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
          if(MathAbs(PositionGetDouble(POSITION_TP) - tp) <= _Point * 0.5) { changed++; continue; }
          if(!trade.PositionModify(t, 0.0, tp))
@@ -1365,7 +1382,7 @@ double NextLot(const int side, const int count, const int layer = 0)
    {
       ulong t = PositionGetTicket(i);
       if(t == 0 || !IsMine(t)) continue;
-      if(IsChainTicket(t) || IsDeepTicket(t)) continue;   // 链单/深水单不占网格手数阶梯档位
+      if(IsChainTicket(t) || IsDeepTicket(t) || IsRushTicket(t)) continue;   // 链单/深水单不占网格手数阶梯档位
       if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
       if(!PosInLayer(t, layer)) continue;              // 分层：二层开时只按二层持仓找档
       if(IsCatchUpPosition()) continue;                  // ★ 补仓单不计档
@@ -1872,7 +1889,7 @@ double AdverseLastLot(const int side)
    for(int i = PositionsTotal() - 1; i >= 0; i--)
    {
       ulong t = PositionGetTicket(i);
-      if(t == 0 || !IsMine(t) || IsChainTicket(t) || IsDeepTicket(t)) continue;
+      if(t == 0 || !IsMine(t) || IsChainTicket(t) || IsDeepTicket(t) || IsRushTicket(t)) continue;
       if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
       datetime tm = (datetime)PositionGetInteger(POSITION_TIME);
       if(tm >= best_tm)
@@ -2386,7 +2403,7 @@ bool CloseSide(const int side, const string reason)
    {
       ulong t = PositionGetTicket(i);
       if(t == 0 || !IsMine(t)) continue;
-      if(IsDeepTicket(t)) continue;                       // 深水单独立出场，网格平仓/手动平仓不带走它
+      if(IsDeepTicket(t) || IsRushTicket(t)) continue;                       // 深水单独立出场，网格平仓/手动平仓不带走它
       if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
       profit += PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
       lots   += PositionGetDouble(POSITION_VOLUME);
@@ -3675,6 +3692,110 @@ bool HaltActive()
    return (g_halt_until > TimeCurrent());
 }
 
+//==================================================================
+// v1.183 大单边急停追势单（独立第四通道 ★追）
+//   触发：大单边急停「首次」确认那一刻（方向明确、非冲突急停），续期不重复开。
+//   出场：只挂 RushTpPoints 点 TP，不加回撤/状态机保护（用户拍板）。
+//   额度：北京时间每天 RushMaxPerDay 笔，计数写终端全局变量，重挂 EA 不清零。
+//   隔离：★追 不占网格阶梯/手数/均价/止盈，不被网格平仓、顺势链、深水管理带走。
+//==================================================================
+int BeijingDay()
+{
+   // TimeLocal() 是运行 EA 的机器本地墙钟时间；用户 PC 为北京时间时直接取日。
+   // 若 EA 跑在别的时区机器上，用 RushDayShiftHours 平移到北京时间日。
+   datetime t = (datetime)(TimeLocal() + (long)RushDayShiftHours * 3600);
+   return (int)((long)t / 86400);
+}
+
+int RushTodayCount()
+{
+   if(g_rush_gv_cnt == "" || g_rush_gv_day == "") return 0;
+   int day = BeijingDay();
+   long saved_day = (long)GlobalVariableGet(g_rush_gv_day);
+   if(saved_day != day)   // 跨北京时间 00:00 → 计数重置（覆盖，不删变量）
+   {
+      GlobalVariableSet(g_rush_gv_day, (double)day);
+      GlobalVariableSet(g_rush_gv_cnt, 0.0);
+      PrintFormat("【追势单】北京时间跨日（%d），今日额度重置为 %d 笔", day, RushMaxPerDay);
+      return 0;
+   }
+   return (int)GlobalVariableGet(g_rush_gv_cnt);
+}
+
+double RushTpPrice(const int side, const double ref, double &tp_out)
+{
+   tp_out = 0.0;
+   if(RushTpPoints <= 0) return 0.0;
+   long   stops = SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL);
+   double min_dist = (double)stops * _Point;
+   double raw = (side == SIDE_BUY) ? (ref + RushTpPoints * _Point)
+                                   : (ref - RushTpPoints * _Point);
+   if(side == SIDE_BUY  && raw < ref + min_dist) return 0.0;
+   if(side == SIDE_SELL && raw > ref - min_dist) return 0.0;
+   tp_out = NormalizeDouble(raw, _Digits);
+   return tp_out;
+}
+
+bool OpenRushLot(const int side, const double lots, const double tp)
+{
+   if(SlipPauseBlocks()) return false;
+   if(NewsBlocksOpen())  return false;
+   if(!TerminalInfoInteger(TERMINAL_TRADE_ALLOWED)) return false;
+   double price = (side == SIDE_BUY) ? Ask() : Bid();
+   if(price <= 0.0) return false;
+   double need = 0.0;
+   double free_margin = AccountInfoDouble(ACCOUNT_MARGIN_FREE);
+   ENUM_ORDER_TYPE type = (side == SIDE_BUY) ? ORDER_TYPE_BUY : ORDER_TYPE_SELL;
+   if(OrderCalcMargin(type, _Symbol, lots, price, need) && need > free_margin * 0.80)
+   {
+      PrintFormat("【追势单】保证金不足：需 %.0f 可用 %.0f（保留20%%缓冲），本次跳过", need, free_margin);
+      return false;
+   }
+   string tag = StringFormat("★追%s★", (side == SIDE_BUY ? "多" : "空"));
+   string cmt = OrderComment + "|" + tag;
+   bool ok = false;
+   if(side == SIDE_BUY) ok = trade.Buy(lots, _Symbol, 0.0, 0.0, tp, cmt);
+   else                 ok = trade.Sell(lots, _Symbol, 0.0, 0.0, tp, cmt);
+   if(ok)
+   {
+      RecordSlippage(side, price, "追势单");
+      PrintFormat("【追势单】%s %.2f 手 @%.*f TP=%.*f（大单边急停顺势，%s）",
+                  (side == SIDE_BUY ? "开多" : "开空"), lots, _Digits, price, _Digits, tp, cmt);
+   }
+   else
+   {
+      PrintFormat("【追势单】下单失败 ret=%d %s", trade.ResultRetcode(), trade.ResultRetcodeDescription());
+   }
+   return ok;
+}
+
+void TryRushOnHalt()
+{
+   if(!EnableRushOnHalt) return;
+   if(RushLots <= 0.0 || RushMaxPerDay < 0) return;
+   if(g_halt_dir == 0 || g_halt_kind == 2) return;   // 冲突急停方向不明 → 不追
+   if(!HaltActive()) return;
+   int side = (g_halt_dir > 0) ? SIDE_BUY : SIDE_SELL;
+   int used = RushTodayCount();
+   if(RushMaxPerDay > 0 && used >= RushMaxPerDay)
+   {
+      PrintFormat("【追势单】今日已开 %d/%d 笔（北京时间日 %d），跳过", used, RushMaxPerDay, BeijingDay());
+      return;
+   }
+   double lots = NormalizeLots(RushLots);
+   double ref  = (side == SIDE_BUY) ? Ask() : Bid();
+   double tp   = 0.0;
+   RushTpPrice(side, ref, tp);
+   if(RushTpPoints > 0 && tp == 0.0)
+   {
+      Print("【追势单】TP 距离不满足经纪商 stops level，本次跳过");
+      return;
+   }
+   if(!OpenRushLot(side, lots, tp)) return;
+   GlobalVariableSet(g_rush_gv_cnt, (double)(used + 1));
+   PrintFormat("【追势单】今日第 %d/%d 笔已开（北京时间日 %d）", used + 1, RushMaxPerDay, BeijingDay());
+}
+
 // 大单边停单只拦「逆势侧」：单边上涨(+1)只停空单，多单（顺势）照常开单/加仓；
 // 单边下跌(-1)反之。冲突急停(g_halt_kind==2)多空打架、方向不明，仍双向全停。
 bool HaltBlocksSide(const int side)
@@ -3991,6 +4112,7 @@ void ManageBigTrendHalt()
                      g_diag[12], g_diag[3], MathAbs(g_diag[9]), g_diag[7], g_body_atr, GuardStopAllMinutes);
          if(fkind == 2)
             PrintFormat("    └ 冲突急停依据：短周期 %d 个判据一边倒，净分只有 %d/10（长周期在抵消）→ 这正是逆势加仓加在最高点的形态", hfeat, sc);
+         TryRushOnHalt();   // v1.183：急停首次确认 → 顺势下一笔★追单（内部已挡冲突/额度/方向不明）
       }
       return;
    }
@@ -4268,7 +4390,7 @@ bool CloseWorstPosition(const int side, const string reason)
    {
       ulong t = PositionGetTicket(i);
       if(t == 0 || !IsMine(t)) continue;
-      if(IsDeepTicket(t)) continue;                       // 深水单独立出场，不参与逆势减仓
+      if(IsDeepTicket(t) || IsRushTicket(t)) continue;                       // 深水单独立出场，不参与逆势减仓
       if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
       double p = PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
       if(worst == 0 || p < worst_p) { worst = t; worst_p = p; }
@@ -5418,6 +5540,10 @@ void PanelUpdate(const bool force = false)
       }
    }
 
+   // v1.183：大单边行末尾附追势单今日额度（不增加面板行数）
+   if(EnableRushOnHalt)
+      gtxt += StringFormat(" · 追%d/%d", RushTodayCount(), RushMaxPerDay);
+
    // v1.182：折叠态已移除（无「收起」按钮，面板固定展开）
 
    // ---------------- 组行（每行只放一件事，绝不拼长句） ----------------
@@ -6130,6 +6256,13 @@ int OnInit()
    PrintFormat("手数序列（前14笔）：%s", ladd);
    g_expand_deep = ExpandSpacingWhenDeep;
    g_tc_auto_on  = TrendChainAuto;       // 顺势链自动模式：取参数初值，之后走面板按钮
+   // v1.183 追势单：全局变量名按 magic+品种隔离，重挂 EA / 换图表都保留当日计数
+   g_rush_gv_cnt = "GP_RUSH_CNT_" + IntegerToString(MagicNumber) + "_" + _Symbol;
+   g_rush_gv_day = "GP_RUSH_DAY_" + IntegerToString(MagicNumber) + "_" + _Symbol;
+   PrintFormat("追势单：%s · 每笔 %.2f 手 · TP %d 点 · 北京时间每日%s（全局变量 %s，重挂不清零；本机日平移 %d 小时）",
+               (EnableRushOnHalt ? "开" : "关"), RushLots, RushTpPoints,
+               (RushMaxPerDay > 0 ? StringFormat("≤%d 笔", RushMaxPerDay) : "不限笔数"),
+               g_rush_gv_cnt, RushDayShiftHours);
    g_deep_on     = EnableDeepPatch;      // 深水补丁：取参数初值（默认关），面板按钮可切
    g_deep_stop_day = 0;
    g_deep_flat_since = 0;

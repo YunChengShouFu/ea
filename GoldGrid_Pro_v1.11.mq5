@@ -5496,7 +5496,7 @@ void PanelUpdate(const bool force = false)
    string headTip = StringFormat("模式：%s\n点差：%.0f 点\n余额：%.0f\n净值：%.0f\n浮动盈亏：%s",
                                  modeTip, spread, bal, eq, SignText(fl));
    RowAdd(t, c, f, sp, n,
-          StringFormat("黄金网格 Pro v1.11 | 点差 %.0f | 余额 %.0f 净值 %.0f | 浮盈 %s",
+          StringFormat("点差 %.0f | 余额 %.0f 净值 %.0f | 浮盈 %s",
                        spread, bal, eq, SignText(fl)), flc, 10, false, headTip);
    // v1.180：全单模式不再单独占行显示（用户嫌醒目黄字碍眼）；非全单模式仍显示魔术号
    if(!ManageAllMagics)

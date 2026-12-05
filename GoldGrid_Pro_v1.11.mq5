@@ -581,6 +581,20 @@ int ChainCountAll()
    return n;
 }
 
+// v1.184：当前市场上存在的★追单笔数（不分多空）——「一次只能存在一笔」靠实时持仓判断，重挂也不失效
+int RushCountAll()
+{
+   int n = 0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong t = PositionGetTicket(i);
+      if(t == 0 || !IsMine(t)) continue;
+      if(!IsRushTicket(t)) continue;
+      n++;
+   }
+   return n;
+}
+
 // 放行期判断：该侧持仓未超过 FreePassMaxCount 时，所有「行情拦截」放行（分数/急停/趋势阀门）。
 // 各侧独立计算：多 11 笔、空 11 笔互不干扰，两边合计最多 22 笔在放行期。
 // 面板「11单限制」按钮打开时全局关闭放行：≤11 单也要过趋势闸门（多空两侧同时生效）。
@@ -3776,6 +3790,13 @@ void TryRushOnHalt()
    if(g_halt_dir == 0 || g_halt_kind == 2) return;   // 冲突急停方向不明 → 不追
    if(!HaltActive()) return;
    int side = (g_halt_dir > 0) ? SIDE_BUY : SIDE_SELL;
+   // v1.184：一次只能存在一笔★追单（不分多空）——上一笔 TP 没平掉前，新急停一律跳过
+   int alive = RushCountAll();
+   if(alive >= 1)
+   {
+      PrintFormat("【追势单】市场上已有 %d 笔★追单未平，本次跳过（一次只留一笔，不分多空）", alive);
+      return;
+   }
    int used = RushTodayCount();
    if(RushMaxPerDay > 0 && used >= RushMaxPerDay)
    {

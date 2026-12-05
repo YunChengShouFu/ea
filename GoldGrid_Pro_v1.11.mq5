@@ -5498,8 +5498,10 @@ void PanelUpdate(const bool force = false)
    RowAdd(t, c, f, sp, n,
           StringFormat("黄金网格 Pro v1.11 | 点差 %.0f | 余额 %.0f 净值 %.0f | 浮盈 %s",
                        spread, bal, eq, SignText(fl)), flc, 10, false, headTip);
-   RowAdd(t, c, f, sp, n, ManageAllMagics ? ">>> 全单模式 <<<" : ("仅本EA · 魔术号 " + IntegerToString(MagicNumber)),
-          (ManageAllMagics ? C'255,205,60' : CLR_DIM), 9, false, modeTip);
+   // v1.180：全单模式不再单独占行显示（用户嫌醒目黄字碍眼）；非全单模式仍显示魔术号
+   if(!ManageAllMagics)
+      RowAdd(t, c, f, sp, n, "仅本EA · 魔术号 " + IntegerToString(MagicNumber),
+             CLR_DIM, 9, false, modeTip);
    RowAdd(t, c, f, sp, n, "", PanelFg, 6, true);
    // v1.174：趋势判据合成「趋势 + 拦截」两行。关闭态/未触发项不再单独占行，原文进悬停。
    string trendTip = gtxt;

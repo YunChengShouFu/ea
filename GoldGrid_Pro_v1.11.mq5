@@ -341,6 +341,7 @@ bool     g_deep_exit_tick[2]  = {false, false}; // 本 tick 刚止盈平仓的�
 datetime g_deep_flat_since   = 0;     // 大单边方向消失的起算时刻（持续 DeepFlatPauseSec 秒才暂停开新单）
 long     g_deep_stop_day  = 0;        // 硬止损熔断当天（TimeCurrent 按日取整），当天不再启动任何深水单
 bool     g_panel_fold = false;        // 面板折叠状态（收起成一条标题栏，点「展开」还原）
+int      g_panel_page = 0;            // 面板按钮页：0=常用，1=更多（v1.174 降高度）
 bool     g_guard_on   = true;         // 面板可切守卫
 datetime g_guard_log_t[2];            // 每个方向最近一次「守卫拦单」日志时刻（限频用）
 datetime g_guard_beat_t = 0;          // 守卫心跳日志时刻（每 5 分钟一次，便于和另一套EA对比）
@@ -5243,8 +5244,11 @@ int TextH(const string s, const int size)
 
 
 // 面板行缓冲：先攒行，最后统一排版
+// v1.174：每行可挂一条悬停原文（tip），短行只显示关键状态，鼠标停在行上看完整明细。
+string g_row_tip[56];
 void RowAdd(string &t[], color &c[], int &f[], bool &sp[], int &n,
-            const string text, const color clr, const int size, const bool sep)
+            const string text, const color clr, const int size, const bool sep,
+            const string tip = "")
 {
    if(n >= 56) return;
    // v1.167：PanelFontSize 生效（此前参数从未使用，字号写死）。
@@ -5253,7 +5257,7 @@ void RowAdd(string &t[], color &c[], int &f[], bool &sp[], int &n,
    int adj = size + (PanelFontSize - 10);
    if(adj < 5) adj = 5;
    if(adj > 18) adj = 18;
-   t[n] = text; c[n] = clr; f[n] = adj; sp[n] = sep;
+   t[n] = text; c[n] = clr; f[n] = adj; sp[n] = sep; g_row_tip[n] = tip;
    n++;
 }
 
@@ -5386,7 +5390,7 @@ void PanelUpdate(const bool force = false)
          ObjectDelete(0, "GP_R"  + IntegerToString(i));
          ObjectDelete(0, "GP_SP" + IntegerToString(i));
       }
-      for(int i = 1; i <= 29; i++) ObjectDelete(0, "GP_BN" + IntegerToString(i));
+      for(int i = 1; i <= 30; i++) ObjectDelete(0, "GP_BN" + IntegerToString(i));
 
       // 精简趋势状态：折叠后一眼看到单边方向，配色与展开面板一致（涨红跌绿）
       string ftxt;
@@ -5436,48 +5440,56 @@ void PanelUpdate(const bool force = false)
    // ---------------- 组行（每行只放一件事，绝不拼长句） ----------------
    string t[]; color c[]; int f[]; bool sp[];
    ArrayResize(t, 56); ArrayResize(c, 56); ArrayResize(f, 56); ArrayResize(sp, 56);
+   for(int qi = 0; qi < 56; qi++) g_row_tip[qi] = "";   // v1.174：悬停原文逐帧重算
    int n = 0;
 
-   RowAdd(t, c, f, sp, n, "黄金网格 Pro  v1.11", CLR_KEY, 11, false);
-   // 管理范围：全单模式下给一条醒目黄底标记，一眼看出「手动单也被接管」；只认本EA时低调显示魔术号
-   if(ManageAllMagics)
-      RowAdd(t, c, f, sp, n, ">>> 全单模式：手动单也管 <<<", C'255,205,60', 10, false);
-   else
-      RowAdd(t, c, f, sp, n, "仅本EA单 · 魔术号 " + IntegerToString(MagicNumber), CLR_DIM, 9, false);
-   RowAdd(t, c, f, sp, n, StringFormat("点差 %.0f 点", spread), PanelFg, 10, false);
-   RowAdd(t, c, f, sp, n, StringFormat("余额 %.0f      净值 %.0f", bal, eq), PanelFg, 10, false);
-   RowAdd(t, c, f, sp, n, StringFormat("浮动盈亏 %s", SignText(fl)), flc, 10, false);
+   // v1.174：基础信息压成 2 行，完整明细挂悬停，避免为 5 个短行各留一行高度
+   string modeTip = ManageAllMagics ? "全单模式：手动单也管" : ("仅本EA单 · 魔术号 " + IntegerToString(MagicNumber));
+   string headTip = StringFormat("模式：%s\n点差：%.0f 点\n余额：%.0f\n净值：%.0f\n浮动盈亏：%s",
+                                 modeTip, spread, bal, eq, SignText(fl));
+   RowAdd(t, c, f, sp, n,
+          StringFormat("黄金网格 Pro v1.11 | 点差 %.0f | 余额 %.0f 净值 %.0f | 浮盈 %s",
+                       spread, bal, eq, SignText(fl)), flc, 10, false, headTip);
+   RowAdd(t, c, f, sp, n, ManageAllMagics ? ">>> 全单模式 <<<" : ("仅本EA · 魔术号 " + IntegerToString(MagicNumber)),
+          (ManageAllMagics ? C'255,205,60' : CLR_DIM), 9, false, modeTip);
    RowAdd(t, c, f, sp, n, "", PanelFg, 6, true);
-   RowAdd(t, c, f, sp, n, gtxt, gclr, 10, false);
-   // 秒级急冲状态：一眼看到近 N 秒推进了几倍 ATR（这是最快的一层预判）
+   // v1.174：趋势判据合成「趋势 + 拦截」两行。关闭态/未触发项不再单独占行，原文进悬停。
+   string trendTip = gtxt;
+   string trendTxt = gtxt;
+   string blockTip = "";
+   string blockTxt = "";
+
+   // 秒级急冲：只在触发时进短行，数值与结论都进悬停
    if(EnableFastBurst)
    {
       double ab = MathAbs(g_burst);
-      bool   quiet = g_stalled;   // 横盘衰竭：微抖不算急冲，方向按无处理
-      color  bc = (quiet ? CLR_DIM : (ab >= FastBurstStopMult ? CLR_STOP : (ab >= FastBurstAtrMult ? CLR_WARN : CLR_DIM)));
+      bool   quiet = g_stalled;
       string bs = (quiet ? (g_stall_rel ? "横盘" : "横盘·趋势未退") : (g_burst_dir > 0 ? "急涨" : (g_burst_dir < 0 ? "急跌" : "—")));
-      RowAdd(t, c, f, sp, n,
-             StringFormat("秒级预判  %d 秒 %s %.1f×ATR%s", FastBurstSec, bs, ab,
-                          (quiet ? "" :
-                           (ab >= FastBurstStopMult ? " → 已触发急停" :
-                            (ab >= FastBurstAtrMult ? " → 拦逆势加仓" : "")))),
-             bc, 10, false);
+      string one = StringFormat("秒级预判  %d 秒 %s %.1f×ATR%s", FastBurstSec, bs, ab,
+                                (quiet ? "" :
+                                 (ab >= FastBurstStopMult ? " → 已触发急停" :
+                                  (ab >= FastBurstAtrMult ? " → 拦逆势加仓" : ""))));
+      trendTip += "\n" + one;
+      if(quiet || ab >= FastBurstAtrMult)
+         trendTxt += " | 秒级 " + bs + (quiet ? "" : StringFormat(" %.1f×ATR", ab));
    }
-   // 峰值回撤转向：一眼看到当前是否刚从高点/低点转向
+   // 峰值回撤转向
    if(EnableReversal)
    {
-      color rc = (g_rev_dir != 0 ? CLR_WARN : CLR_DIM);
       string rs = (g_rev_dir > 0 ? "转涨" : (g_rev_dir < 0 ? "转跌" : "—"));
-      RowAdd(t, c, f, sp, n,
-             StringFormat("回撤转向  %s  高回撤 %.1f / 低反弹 %.1f×ATR%s", rs, g_rev_dn, g_rev_up,
-                          (g_rev_dir < 0 ? " → 停多单" : (g_rev_dir > 0 ? " → 停空单" : ""))),
-             rc, 10, false);
+      string one = StringFormat("回撤转向  %s  高回撤 %.1f / 低反弹 %.1f×ATR%s", rs, g_rev_dn, g_rev_up,
+                                (g_rev_dir < 0 ? " → 停多单" : (g_rev_dir > 0 ? " → 停空单" : "")));
+      trendTip += "\n" + one;
+      if(g_rev_dir != 0) trendTxt += " | 回撤" + rs;
    }
    int fu_all = 0, fd_all = 0;
    FeatSplit(fu_all, fd_all);
    if(g_guard_on && (HaltActive() || (dir != 0 && sc >= GuardBlockAddScore) ||
                      (sc == 0 && fu_all + fd_all >= 4)))
-      RowAdd(t, c, f, sp, n, "判据 " + FeatText(), CLR_DIM, 9, false);
+      trendTip += "\n判据 " + FeatText();
+
+   // 补仓窗口有倒计时，仍单独占一行（不塞进悬停）
+   string catchTxt = "";
    {
       string cau = "";
       for(int s2 = 0; s2 < 2; s2++)
@@ -5490,55 +5502,76 @@ void PanelUpdate(const bool force = false)
                              (hint == "" ? "" : "〔" + hint + "〕"));
       }
       if(cau != "")
-         RowAdd(t, c, f, sp, n, StringFormat("补仓窗口  %s（每层 %.2f 手 / %.0f 点）", cau, CatchUpLots, CatchUpSpacing()),
-                C'255,205,60', 10, false);
+         catchTxt = StringFormat("补仓窗口  %s（每层 %.2f 手 / %.0f 点）", cau, CatchUpLots, CatchUpSpacing());
    }
+
+   // 各趋势闸门：关闭态只进悬停；真正触发才进「拦截」短行
    if(EnableTwWarn && !g_tw_on)
-      RowAdd(t, c, f, sp, n, "趋势预警  已关闭（M5 抢跑器不参与判断）", C'120,120,130', 10, false);
+      trendTip += "\n趋势预警 已关闭（M5 抢跑器不参与判断）";
    else if(EnableTwWarn && g_tw_level > 0)
-      RowAdd(t, c, f, sp, n,
-             StringFormat("趋势预警%s级 %s（%d/5 信号）→ %s",
-                          (g_tw_level >= 2 ? "二" : "一"), (g_tw_dir > 0 ? "上涨" : "下跌"), g_tw_cnt,
-                          (g_tw_level >= 2 ? "禁逆势首单·准备对冲" : "禁逆势加仓")), C'255,170,60', 10, false);
+   {
+      string one = StringFormat("趋势预警%s级 %s（%d/5 信号）→ %s",
+                                (g_tw_level >= 2 ? "二" : "一"), (g_tw_dir > 0 ? "上涨" : "下跌"), g_tw_cnt,
+                                (g_tw_level >= 2 ? "禁逆势首单·准备对冲" : "禁逆势加仓"));
+      trendTip += "\n" + one; blockTip += "\n" + one;
+      blockTxt += "预警" + (g_tw_level >= 2 ? "二级禁首单" : "一级禁加仓") + " · ";
+   }
    if(EnableSlowTrend && !g_slow_on)
-      RowAdd(t, c, f, sp, n, "慢趋势闸门  已关闭（M15 位移判据不参与）", C'120,120,130', 10, false);
+      trendTip += "\n慢趋势闸门 已关闭（M15 位移判据不参与）";
    else if(EnableSlowTrend && g_slow_dir != 0)
-      RowAdd(t, c, f, sp, n,
-             StringFormat("慢趋势闸门  近%d根M15净%s %.1f×ATR → 禁逆势开仓", SlowTrendBars,
-                          (g_slow_dir > 0 ? "涨" : "跌"), g_slow_disp), C'255,150,60', 10, false);
+   {
+      string one = StringFormat("慢趋势闸门  近%d根M15净%s %.1f×ATR → 禁逆势开仓", SlowTrendBars,
+                                (g_slow_dir > 0 ? "涨" : "跌"), g_slow_disp);
+      trendTip += "\n" + one; blockTip += "\n" + one;
+      blockTxt += "慢趋势" + (g_slow_dir > 0 ? "涨" : "跌") + "禁逆势 · ";
+   }
    if(EnableTrendHealth && !g_th_on)
-      RowAdd(t, c, f, sp, n, "趋势健康  已关闭（结构健康判据不参与）", C'120,120,130', 10, false);
+      trendTip += "\n趋势健康 已关闭（结构健康判据不参与）";
    else if(EnableTrendHealth && g_th_state != 0 && g_th_dir != 0)
-      RowAdd(t, c, f, sp, n,
-             StringFormat("趋势健康  %s·%s（%s）", (g_th_dir > 0 ? "上涨" : "下跌"),
-                          (g_th_state == 1 ? "健康·禁逆势" : "衰竭观察"), g_th_note),
-             (g_th_state == 1 ? C'255,150,60' : C'180,170,80'), 10, false);
+   {
+      string one = StringFormat("趋势健康  %s·%s（%s）", (g_th_dir > 0 ? "上涨" : "下跌"),
+                                (g_th_state == 1 ? "健康·禁逆势" : "衰竭观察"), g_th_note);
+      trendTip += "\n" + one; blockTip += "\n" + one;
+      if(g_th_state == 1) blockTxt += "健康" + (g_th_dir > 0 ? "涨" : "跌") + "禁逆势 · ";
+   }
    if(EnableTrendExhaust && !g_ex_on)
-      RowAdd(t, c, f, sp, n, "趋势衰竭  已关闭（五级衰竭判据不参与）", C'120,120,130', 10, false);
+      trendTip += "\n趋势衰竭 已关闭（五级衰竭判据不参与）";
    else if(EnableTrendExhaust && g_ex_state != 0)
-      RowAdd(t, c, f, sp, n,
-             StringFormat("趋势衰竭  %s %d/5·%s（%s）", (g_ex_dir > 0 ? "上涨" : "下跌"), g_ex_score,
-                          (g_ex_state == 1 ? "预警" : (g_ex_state == 2 ? "禁趋势加仓" : "解除旧趋势")),
-                          g_ex_note),
-             (g_ex_state == 1 ? C'230,200,90' : (g_ex_state == 2 ? C'255,150,60' : C'255,110,90')), 10, false);
+   {
+      string one = StringFormat("趋势衰竭  %s %d/5·%s（%s）", (g_ex_dir > 0 ? "上涨" : "下跌"), g_ex_score,
+                                (g_ex_state == 1 ? "预警" : (g_ex_state == 2 ? "禁趋势加仓" : "解除旧趋势")), g_ex_note);
+      trendTip += "\n" + one; blockTip += "\n" + one;
+      if(g_ex_state > 0) blockTxt += "衰竭" + IntegerToString(g_ex_score) + "/5 · ";
+   }
    if(EnableTrendState)
-      RowAdd(t, c, f, sp, n,
-             (!g_tsm_on ? "趋势状态机  已关闭（按 S0 震荡处理，不受 S1~S4 限制）"
-                        : StringFormat("趋势状态机  S%d·%s%s", g_tsm_state, TsmStateName(),
-                          (g_tsm_dir != 0 ? (g_tsm_dir > 0 ? " ·上涨" : " ·下跌") : ""))),
-             (!g_tsm_on ? C'120,120,130' :
-              (g_tsm_state == 0 ? CLR_DIM :
-              (g_tsm_state == 1 ? C'230,200,90' :
-              (g_tsm_state == 2 ? C'255,150,60' :
-              (g_tsm_state == 3 ? C'255,110,90' : C'200,120,255'))))), 10, false);
+   {
+      string one = (!g_tsm_on ? "趋势状态机 已关闭（按 S0 震荡处理，不受 S1~S4 限制）"
+                              : StringFormat("趋势状态机  S%d·%s%s", g_tsm_state, TsmStateName(),
+                                (g_tsm_dir != 0 ? (g_tsm_dir > 0 ? " ·上涨" : " ·下跌") : "")));
+      trendTip += "\n" + one;
+      if(g_tsm_on && g_tsm_state > 0)
+      {
+         blockTip += "\n" + one;
+         blockTxt += "状态机S" + IntegerToString(g_tsm_state) + " · ";
+      }
+   }
    if(g_trim_block[0] || g_trim_block[1])
-      RowAdd(t, c, f, sp, n,
-             StringFormat("逆势减仓  多%s · 空%s（浮亏≥余额%.1f%% 只减不加%s）",
-                          (g_trim_block[0] ? "超线" : "正常"), (g_trim_block[1] ? "超线" : "正常"),
-                          TrimLossBalancePct, (TrimAutoClose ? "，自动减仓开" : "")),
-             C'255,110,90', 10, false);
+   {
+      string one = StringFormat("逆势减仓  多%s · 空%s（浮亏≥余额%.1f%% 只减不加%s）",
+                                (g_trim_block[0] ? "超线" : "正常"), (g_trim_block[1] ? "超线" : "正常"),
+                                TrimLossBalancePct, (TrimAutoClose ? "，自动减仓开" : ""));
+      trendTip += "\n" + one; blockTip += "\n" + one;
+      blockTxt += "逆势减仓超线 · ";
+   }
+   if(StringLen(blockTxt) > 3 && StringSubstr(blockTxt, StringLen(blockTxt) - 3) == " · ")
+      blockTxt = StringSubstr(blockTxt, 0, StringLen(blockTxt) - 3);
+
+   RowAdd(t, c, f, sp, n, trendTxt, gclr, 10, false, trendTip);
+   if(blockTxt != "") RowAdd(t, c, f, sp, n, "拦截  " + blockTxt, CLR_STOP, 10, false, blockTip);
+   if(catchTxt != "") RowAdd(t, c, f, sp, n, catchTxt, C'255,205,60', 10, false, catchTxt);
    RowAdd(t, c, f, sp, n, "", PanelFg, 6, true);
 
+   // v1.174：每侧从 4~6 行压成 2 行（空仓 1 行），未拼进短行的明细全部进悬停
    for(int side = 0; side < 2; side++)
    {
       int    cnt   = CountL(side, GL());      // 网格层口径：二层开=二层，关=全部
@@ -5553,46 +5586,56 @@ void PanelUpdate(const bool force = false)
 
       if(cnt <= 0)
       {
-         RowAdd(t, c, f, sp, n, StringFormat("● %s   空仓", sname), sclr, 11, false);
-         RowAdd(t, c, f, sp, n,
-                StringFormat("首单 %.2f 手 · 间隔 %.0f 点", NextLot(side, 0, GL()), g_l2_on ? L2GapPoints : IntervalFor(0)),
-                CLR_DIM, 10, false);
+         string one = StringFormat("● %s 空仓 · 首单 %.2f 手 · 间隔 %.0f 点",
+                                   sname, NextLot(side, 0, GL()), g_l2_on ? L2GapPoints : IntervalFor(0));
+         RowAdd(t, c, f, sp, n, one, sclr, 11, false, one);
       }
       else
       {
-         if(g_l2_on)
-            RowAdd(t, c, f, sp, n,
-                   StringFormat("● %s  一层 %d笔%.2f手 ｜ 二层 %d笔%.2f手", sname,
-                                CountL(side,1), LotsL(side,1), CountL(side,2), LotsL(side,2)),
-                   sclr, 11, false);
-         else
-            RowAdd(t, c, f, sp, n,
-                   StringFormat("● %s   %d 笔   %.2f 手", sname, cnt, SideLots(side)), sclr, 11, false);
-         RowAdd(t, c, f, sp, n,
-                StringFormat("均价 %.2f · 浮盈 %s（%+.0f 点）", avg, SignText(pf), pp),
-                (pf >= 0 ? CLR_UP : CLR_DOWN), 10, false);
-         double iv  = g_l2_on ? L2GapPoints : IntervalForSide(side, cnt) * TsmGapMult(side);   // 与加仓路径同口径
+         string head = g_l2_on
+                     ? StringFormat("● %s 一层%d笔%.2f手｜二层%d笔%.2f手", sname,
+                                    CountL(side,1), LotsL(side,1), CountL(side,2), LotsL(side,2))
+                     : StringFormat("● %s %d笔 %.2f手", sname, cnt, SideLots(side));
+         string headTip = head + StringFormat("\n均价 %.2f · 浮盈 %s（%+.0f 点）", avg, SignText(pf), pp);
+         head += StringFormat(" · 均价 %.2f · 浮盈 %s(%+.0f点)", avg, SignText(pf), pp);
+         RowAdd(t, c, f, sp, n, head, (pf >= 0 ? CLR_UP : CLR_DOWN), 10, false, headTip);
+
+         double iv  = g_l2_on ? L2GapPoints : IntervalForSide(side, cnt) * TsmGapMult(side);
          double ivb = IntervalFor(cnt);
-         bool   cuw = CatchUpActive(side);                              // 补仓窗口开着
-         bool   cu  = cuw && CatchUpReady(side) && !TsmCtBlocked(side) && !g_l2_on; // 二层不做补仓
+         bool   cuw = CatchUpActive(side);
+         bool   cu  = cuw && CatchUpReady(side) && !TsmCtBlocked(side) && !g_l2_on;
          if(cu) iv = MathMin(iv, CatchUpSpacing());
          string ivtag = "";
          if(g_l2_on && cuw)      ivtag = "（二层开·不补仓）";
-         else if(cuw && !cu)          ivtag = (TsmCtBlocked(side) ? "（补仓窗口开·状态机拦）" : "（补仓窗口开·三关未过）");
+         else if(cuw && !cu)     ivtag = (TsmCtBlocked(side) ? "（补仓窗口开·状态机拦）" : "（补仓窗口开·三关未过）");
          else if(cu)             ivtag = "（补仓）";
          else if(iv > ivb + 0.5) ivtag = StringFormat("（放宽×%.1f）", iv / MathMax(1.0, ivb));
          double trig = LastOrderOpenPrice(side, GL()) + ((side == SIDE_BUY) ? -iv : iv) * _Point;
          string blk = AddBlockReason(side, cnt);
-         RowAdd(t, c, f, sp, n,
-                (NextLot(side, cnt, GL()) > 0.0
-                 ? StringFormat("最后单 %.0f 点 · 下次 +%.2f @ %.0f 点 · %s %.2f%s%s",
-                                LastOrderLossPoints(side, GL()), NextLot(side, cnt, GL()), iv,
-                                (side == SIDE_BUY ? "跌到" : "涨到"), trig, ivtag,
-                                (blk != "" ? " · ⛔" + blk : ""))
-                 : StringFormat("最后单 %.0f 点 · 已加满 %.2f 手",
-                                LastOrderLossPoints(side, GL()), SideLots(side))), PanelFg, 10, false);
+         string nextTxt = (NextLot(side, cnt, GL()) > 0.0
+                          ? StringFormat("下次+%.2f@%s%.2f（%.0f点%s）%s", NextLot(side, cnt, GL()),
+                                         (side == SIDE_BUY ? "跌" : "涨"), trig, iv, ivtag,
+                                         (blk != "" ? " ⛔" + blk : ""))
+                          : StringFormat("已加满%.2f手", SideLots(side)));
+         string line2 = StringFormat("止盈 %.2f(%s%.0f) · %s · 上限%.2f(可加%.2f)",
+                                    tp, (side == SIDE_BUY ? "+" : "-"), tgt, nextTxt,
+                                    cap, MathMax(0.0, cap - SideLots(side)));
+         string line2Tip = StringFormat("最后单 %.0f 点 · 下次 +%.2f @ %.0f 点 · %s %.2f%s%s\n止盈线 %.2f（%s %.0f 点）\n手数上限 %.2f · 还可加 %.2f",
+                                        LastOrderLossPoints(side, GL()), NextLot(side, cnt, GL()), iv,
+                                        (side == SIDE_BUY ? "跌到" : "涨到"), trig, ivtag,
+                                        (blk != "" ? " · ⛔" + blk : ""), tp,
+                                        (side == SIDE_BUY ? "+" : "-"), tgt, cap,
+                                        MathMax(0.0, cap - SideLots(side)));
+         if(g_l2_on && CountL(side, 1) > 0)
+         {
+            double t1 = 0.0;
+            double tp1 = SideTpPrice(side, t1, 1);
+            line2Tip += StringFormat("\n一层止盈线 %.2f（%s %.0f 点，二层开期间冻结）",
+                                     tp1, (side == SIDE_BUY ? "+" : "-"), t1);
+         }
+         RowAdd(t, c, f, sp, n, line2, CLR_KEY, 10, false, line2Tip);
 
-         // 补仓进度（三层单）：★=已补 ☆=剩余。补满立刻收手进冷却，之后只按上面那行的正常间隔加
+         // 补仓进度（三层单）：有进度才占行，★=已补 ☆=剩余
          int cu_used = MathMax(0, CatchUpMaxOrders - g_catch_left[side]);
          if(cu_used > 0 && (CatchUpActive(side) || g_catch_cool[side] > TimeCurrent()))
          {
@@ -5606,58 +5649,82 @@ void PanelUpdate(const bool force = false)
                        : StringFormat("补仓 %s 已补满 %d 层 · 恢复 %.0f 点间隔（%d 分内不补）",
                                       stars, cu_used, IntervalFor(cnt),
                                       MathMax(1, (int)MathCeil((g_catch_cool[side] - TimeCurrent()) / 60.0)));
-            RowAdd(t, c, f, sp, n, cst, (CatchUpActive(side) ? C'255,205,60' : CLR_DIM), 9, false);
+            RowAdd(t, c, f, sp, n, cst, (CatchUpActive(side) ? C'255,205,60' : CLR_DIM), 9, false, cst);
          }
-         RowAdd(t, c, f, sp, n,
-                StringFormat("止盈线 %.2f（%s %.0f 点）",
-                             tp, (side == SIDE_BUY ? "+" : "-"), tgt), CLR_KEY, 10, false);
-         if(g_l2_on && CountL(side, 1) > 0)
-         {
-            double t1  = 0.0;
-            double tp1 = SideTpPrice(side, t1, 1);
-            RowAdd(t, c, f, sp, n,
-                   StringFormat("一层止盈线 %.2f（%s %.0f 点，二层开期间冻结）",
-                                tp1, (side == SIDE_BUY ? "+" : "-"), t1), CLR_DIM, 10, false);
-         }
-         RowAdd(t, c, f, sp, n,
-                StringFormat("手数上限 %.2f · 还可加 %.2f", cap, MathMax(0.0, cap - SideLots(side))),
-                CLR_KEY, 10, false);
       }
 
       if(side == SIDE_BUY) RowAdd(t, c, f, sp, n, "", PanelFg, 6, true);
    }
 
-   // 动态止盈状态行（点下方按钮按侧切换）
-   if(g_trail_side[0] || g_trail_side[1])
-      RowAdd(t, c, f, sp, n,
-             StringFormat("动态止盈｜多%s · 空%s｜单笔 ≥%.0f 点｜回落 %.0f%%/停滞 %d 秒（追踪中 多%d/空%d）",
-                          (g_trail_side[0] ? "开" : "关"), (g_trail_side[1] ? "开" : "关"),
-                          TargetPoints(1) * DynTpArmPercent / 100.0,
-                          DynTpGiveBackPct, DynTpStallSeconds,
-                          TrailTrackedCount(SIDE_BUY), TrailTrackedCount(SIDE_SELL)),
-             CLR_KEY, 10, false);
-   else
-      RowAdd(t, c, f, sp, n, "动态止盈：关（固定公式，点下方按钮开启）", CLR_DIM, 10, false);
+   // v1.174：开关类压成 1 行，明细挂悬停；放行/硬锁/顺势链压进下面的风控行
+   long today = (long)(TimeCurrent() / 86400);
+   string swTip = "", swTxt = "开关  ";
+   {
+      string one = (g_trail_side[0] || g_trail_side[1])
+                 ? StringFormat("动态止盈｜多%s · 空%s｜单笔 ≥%.0f 点｜回落 %.0f%%/停滞 %d 秒（追踪中 多%d/空%d）",
+                                (g_trail_side[0] ? "开" : "关"), (g_trail_side[1] ? "开" : "关"),
+                                TargetPoints(1) * DynTpArmPercent / 100.0,
+                                DynTpGiveBackPct, DynTpStallSeconds,
+                                TrailTrackedCount(SIDE_BUY), TrailTrackedCount(SIDE_SELL))
+                 : "动态止盈：关（固定公式，点下方按钮开启）";
+      swTip += "\n" + one;
+      swTxt += (g_trail_side[0] ? "多止盈 " : "") + (g_trail_side[1] ? "空止盈 " : "");
+      if(!g_trail_side[0] && !g_trail_side[1]) swTxt += "止盈关 ";
+   }
+   {
+      string one = StringFormat("单侧手数上限：多 %.2f / 空 %.2f · 扩距%s（±0.1 按钮调整）",
+                                g_cap_side[0], g_cap_side[1], (g_expand_deep ? "开" : "关"));
+      swTip += "\n" + one;
+      swTxt += StringFormat("上限%.2f/%.2f · 扩距%s · ", g_cap_side[0], g_cap_side[1], (g_expand_deep ? "开" : "关"));
+   }
+   {
+      string one = StringFormat("第二层：%s",
+                                (g_l2_on ? "开（新单进二层·阶梯重爬·独立止盈；关闭即并回一层摊平）"
+                                         : "关（点「第二层」按钮开启）"));
+      swTip += "\n" + one;
+      swTxt += (g_l2_on ? "二层开 · " : "二层关 · ");
+   }
+   {
+      string dtx;
+      int dcnt = DeepCountAll();
+      if(!g_deep_on && dcnt == 0)
+         dtx = "深水补丁：关（点「深水补丁」按钮开启；极端单边逆势轻仓接回调）";
+      else
+      {
+         string pause = "";
+         if(g_deep_stop_day == today) pause = " · 今日已熔断（停开）";
+         else if(DeepFlatPauseSec > 0 && g_deep_flat_since > 0 &&
+                 TimeCurrent() - g_deep_flat_since >= DeepFlatPauseSec)
+            pause = " · 趋势消失暂停开新单";
+         dtx = StringFormat("深水补丁：%s · 多%d/空%d笔（上限%d/侧）· 回撤%.0f美元平 · 起手涨跌%.0f/每%.0f加一笔%s",
+                            (g_deep_on ? "开" : "关(仅管存量)"),
+                            DeepCountSide(SIDE_BUY), DeepCountSide(SIDE_SELL), DeepMaxOrders,
+                            DeepRetraceUSD, DeepStartUSD, DeepStepUSD, pause);
+      }
+      swTip += "\n" + dtx;
+      swTxt += (g_deep_on ? "深水开 · " : "深水关 · ");
+   }
+   swTxt += StringFormat("11单限制%s · 顺势自动%s", (g_freepass_limit_on ? "开" : "关"), (g_tc_auto_on ? "开" : "关"));
+   RowAdd(t, c, f, sp, n, swTxt, CLR_KEY, 10, false, swTip);
 
-   RowAdd(t, c, f, sp, n,
-          StringFormat("单侧手数上限：多 %.2f / 空 %.2f · 扩距%s（±0.1 按钮调整）",
-                       g_cap_side[0], g_cap_side[1], (g_expand_deep ? "开" : "关")),
-          CLR_KEY, 10, false);
+   // v1.174：风控 / 滑点 / 逆势拦截 / 新闻压成 1 行，异常态（暂停/停侧/熔断）单独 1 行
+   string riskTip = "", riskTxt = "风控  ";
+
    if(FreePassMaxCount > 0)
-      RowAdd(t, c, f, sp, n,
-             StringFormat("放行期(≤%d笔)%s：多 %d 笔%s / 空 %d 笔%s",
-                          FreePassMaxCount, (g_freepass_limit_on ? "·[11单限制已开]" : ""),
-                          CountPositions(SIDE_BUY),
-                          (InFreePass(SIDE_BUY) ? "·放行" : "·拦截"),
-                          CountPositions(SIDE_SELL),
-                          (InFreePass(SIDE_SELL) ? "·放行" : "·拦截")),
-             CLR_KEY, 10, false);
+   {
+      string one = StringFormat("放行期(≤%d笔)%s：多 %d 笔%s / 空 %d 笔%s",
+                                FreePassMaxCount, (g_freepass_limit_on ? "·[11单限制已开]" : ""),
+                                CountPositions(SIDE_BUY), (InFreePass(SIDE_BUY) ? "·放行" : "·拦截"),
+                                CountPositions(SIDE_SELL), (InFreePass(SIDE_SELL) ? "·放行" : "·拦截"));
+      riskTip += "\n" + one;
+      riskTxt += StringFormat("放行多%d/空%d · ", CountPositions(SIDE_BUY), CountPositions(SIDE_SELL));
+   }
+
    if(AdverseLocked(SIDE_BUY) || AdverseLocked(SIDE_SELL))
    {
       string ls = "";
       if(AdverseLocked(SIDE_BUY))  ls += StringFormat("多侧剩 %d 分 ", (int)MathCeil((g_adv_lock_until[0]-TimeCurrent())/60.0));
       if(AdverseLocked(SIDE_SELL)) ls += StringFormat("空侧剩 %d 分 ", (int)MathCeil((g_adv_lock_until[1]-TimeCurrent())/60.0));
-      // 最短锁定期未满：显示「最短锁定还需 Ns」，此时分数回落也不解锁
       int lside = AdverseLocked(SIDE_SELL) ? 1 : 0;
       bool minhold_pending = (AdverseLockMinHoldSec > 0 && g_adv_lock_from[lside] > 0 &&
                               (int)(TimeCurrent() - g_adv_lock_from[lside]) < AdverseLockMinHoldSec);
@@ -5667,72 +5734,39 @@ void PanelUpdate(const bool force = false)
          if(mleft < 0) mleft = 0;
          ls += StringFormat(" · 最短锁定还需 %ds", mleft);
       }
-      // 显示时机回到 v1.156：只有分数回落、真正开始计平静才显示；未进入平静不提前提示（用户嫌太早）
       if(AdverseLockReleaseSec > 0 && g_adv_calm_from > 0 && !minhold_pending)
       {
          int left = AdverseLockReleaseSec - (int)(TimeCurrent() - g_adv_calm_from);
          if(left < 0) left = 0;
          ls += StringFormat(" · 提前解锁倒计时 %ds", left);
       }
-      RowAdd(t, c, f, sp, n, "逆势硬锁：" + ls + "（首单/加仓全拦）", CLR_STOP, 10, false);
+      riskTip += "\n逆势硬锁：" + ls + "（首单/加仓全拦）";
+      riskTxt += "硬锁" + ls + " · ";
    }
+
    if(g_tc_active || ChainCountAll() > 0)
-      RowAdd(t, c, f, sp, n,
-             StringFormat("顺势链：%s %d/%d 笔 · 间隔%.0f点 · 已铺%d笔 · 自动%s",
-                          (g_tc_side == SIDE_BUY ? "多" : "空"), ChainCountAll(),
-                          ArraySize(g_tc_lots),                           g_tc_gap, g_tc_step,
-                          (g_tc_auto_on ? "开" : "关")),
-             CLR_UP, 10, false);
-
-   // 深水补丁状态：常显（默认关也让用户看得见），开时显示各侧笔数与下一触发价
    {
-      string dtx;
-      color dc = CLR_DIM;
-      int dcnt = DeepCountAll();
-      if(!g_deep_on && dcnt == 0)
-         dtx = "深水补丁：关（点「深水补丁」按钮开启；极端单边逆势轻仓接回调）";
-      else
-      {
-         string pause = "";
-         long today = (long)(TimeCurrent() / 86400);
-         if(g_deep_stop_day == today) pause = " · 今日已熔断（停开）";
-         else if(DeepFlatPauseSec > 0 && g_deep_flat_since > 0 &&
-                 TimeCurrent() - g_deep_flat_since >= DeepFlatPauseSec)
-            pause = " · 趋势消失暂停开新单";
-         dtx = StringFormat("深水补丁：%s · 多%d/空%d笔（上限%d/侧）· 回撤%.0f美元平 · 起手涨跌%.0f/每%.0f加一笔%s",
-                            (g_deep_on ? "开" : "关(仅管存量)"),
-                            DeepCountSide(SIDE_BUY), DeepCountSide(SIDE_SELL), DeepMaxOrders,
-                            DeepRetraceUSD, DeepStartUSD, DeepStepUSD, pause);
-         dc = (g_deep_stop_day == today) ? CLR_STOP : (g_deep_on ? CLR_WARN : CLR_DIM);
-      }
-      RowAdd(t, c, f, sp, n, dtx, dc, 10, false);
+      string one = StringFormat("顺势链：%s %d/%d 笔 · 间隔%.0f点 · 已铺%d笔 · 自动%s",
+                                (g_tc_side == SIDE_BUY ? "多" : "空"), ChainCountAll(),
+                                ArraySize(g_tc_lots), g_tc_gap, g_tc_step, (g_tc_auto_on ? "开" : "关"));
+      riskTip += "\n" + one;
+      riskTxt += StringFormat("顺势链%s%d/%d笔 · ", (g_tc_side == SIDE_BUY ? "多" : "空"),
+                              ChainCountAll(), ArraySize(g_tc_lots));
    }
 
-   RowAdd(t, c, f, sp, n,
-          StringFormat("第二层：%s",
-                       (g_l2_on ? "开（新单进二层·阶梯重爬·独立止盈；关闭即并回一层摊平）"
-                                : "关（点「第二层」按钮开启）")),
-          (g_l2_on ? CLR_WARN : CLR_DIM), 10, false);
    if(g_l2_on && L2UseHaltDir)
    {
       double _atr = BufValue(g_h_atr15_f, 0, 0);
       double _disp = (_atr > 0.0 ? (iClose(_Symbol, PERIOD_M5, 0) - iClose(_Symbol, PERIOD_M5, L2DirBars)) / _atr : 0.0);
       int _ld = L2LiveDir();
-      if(_ld > 0)
-         RowAdd(t, c, f, sp, n, StringFormat("第二层单边预警：实时·单边上涨（M5动量 %+.2f×ATR）→ 只开多单", _disp), CLR_UP, 10, false);
-      else if(_ld < 0)
-         RowAdd(t, c, f, sp, n, StringFormat("第二层单边预警：实时·单边下跌（M5动量 %+.2f×ATR）→ 只开空单", _disp), CLR_DOWN, 10, false);
-      else
-         RowAdd(t, c, f, sp, n, StringFormat("第二层单边预警：无单边（M5动量 %+.2f×ATR，阈值 %.1f）→ 双向可开", _disp, L2DirDispAtr), CLR_KEY, 10, false);
+      string one;
+      if(_ld > 0)      one = StringFormat("第二层单边预警：实时·单边上涨（M5动量 %+.2f×ATR）→ 只开多单", _disp);
+      else if(_ld < 0) one = StringFormat("第二层单边预警：实时·单边下跌（M5动量 %+.2f×ATR）→ 只开空单", _disp);
+      else             one = StringFormat("第二层单边预警：无单边（M5动量 %+.2f×ATR，阈值 %.1f）→ 双向可开", _disp, L2DirDispAtr);
+      riskTip += "\n" + one;
+      if(_ld != 0) riskTxt += StringFormat("二层预警单边%s · ", (_ld > 0 ? "涨" : "跌"));
    }
-   if(g_paused)
-      RowAdd(t, c, f, sp, n, "已暂停开单（持仓仍按止盈线管理）", CLR_WARN, 10, false);
-   if(g_side_off[0])
-      RowAdd(t, c, f, sp, n, "已手动停多单开单（点「停多单」解除）", CLR_WARN, 10, false);
-   if(g_side_off[1])
-      RowAdd(t, c, f, sp, n, "已手动停空单开单（点「停空单」解除）", CLR_WARN, 10, false);
 
-   // v1.163 滑点检测 + 新闻状态；v1.164 新闻状态常显 + 预警 + 逆势拦截行
    if(EnableSlipDiag || SlipPausePoints > 0)
    {
       string stx = StringFormat("滑点检测：%s · 阈值%d点停%d秒 · 最近%+.1f 均值%+.1f 最大%+.1f（%d笔）",
@@ -5741,58 +5775,54 @@ void PanelUpdate(const bool force = false)
                                 g_slip_max, g_slip_cnt);
       if(g_slip_pause_until > TimeCurrent())
          stx += StringFormat(" · ⏸暂停剩%d秒", (int)(g_slip_pause_until - TimeCurrent()));
-      RowAdd(t, c, f, sp, n, stx,
-             (g_slip_pause_until > TimeCurrent() ? CLR_STOP : CLR_KEY), 10, false);
+      riskTip += "\n" + stx;
+      riskTxt += StringFormat("滑点最大%+.1f点%s · ", g_slip_max,
+                              (g_slip_pause_until > TimeCurrent()
+                               ? StringFormat("⏸剩%d秒", (int)(g_slip_pause_until - TimeCurrent())) : ""));
    }
-   // 逆势下单拦截：把「当前方向 + 逆势侧 + 是否真拦」说清楚，避免只看报警不知道有没有拦
+
+   // 逆势下单拦截：原文进悬停，短行只留“哪一侧被拦/放行”
    {
       int dir = (g_adv_lock_dir != 0) ? g_adv_lock_dir :
                 ((g_tsm_dir != 0) ? g_tsm_dir : g_rev_conf_dir);
+      int    adv = (dir > 0) ? SIDE_SELL : SIDE_BUY;
+      string an  = (adv == SIDE_BUY ? "多" : "空");
       string atx;
-      color  aclr = CLR_DIM;
       if(dir == 0)
          atx = "逆势下单拦截：待机（方向未明确，暂无逆势侧）";
-      else
+      else if(AdverseLocked(adv))
       {
-         int    adv = (dir > 0) ? SIDE_SELL : SIDE_BUY;
-         string an  = (adv == SIDE_BUY ? "多" : "空");
-         if(AdverseLocked(adv))
-         {
-            int left = (int)(g_adv_lock_until[adv] - TimeCurrent());
-            if(left < 0) left = 0;
-            atx = StringFormat("逆势下单拦截：⛔%s单 · 硬锁剩%d秒（首单/加仓全拦）", an, left);
-            aclr = CLR_STOP;
-         }
-         else if(CtBanActive(adv))
-         {
-            atx = StringFormat("逆势下单拦截：⛔%s单 · 禁令生效（%d笔；%s）", an, CountPositions(adv),
-                               (g_ctban_on ? "手动开禁令" : "超11笔自动开"));
-            aclr = CLR_STOP;
-         }
-         else
-         {
-            atx = StringFormat("逆势下单拦截：%s单放行（%d笔；%s）", an, CountPositions(adv),
-                               (InFreePass(adv) ? "≤11笔放行" : "回调转向确认解锁"));
-            aclr = CLR_KEY;
-         }
+         int left = (int)(g_adv_lock_until[adv] - TimeCurrent());
+         if(left < 0) left = 0;
+         atx = StringFormat("逆势下单拦截：⛔%s单 · 硬锁剩%d秒（首单/加仓全拦）", an, left);
       }
-      RowAdd(t, c, f, sp, n, atx, aclr, 10, false);
+      else if(CtBanActive(adv))
+         atx = StringFormat("逆势下单拦截：⛔%s单 · 禁令生效（%d笔；%s）", an, CountPositions(adv),
+                            (g_ctban_on ? "手动开禁令" : "超11笔自动开"));
+      else
+         atx = StringFormat("逆势下单拦截：%s单放行（%d笔；%s）", an, CountPositions(adv),
+                            (InFreePass(adv) ? "≤11笔放行" : "回调转向确认解锁"));
+      riskTip += "\n" + atx;
+      if(dir == 0)                  riskTxt += "逆势待机 · ";
+      else if(AdverseLocked(adv))   riskTxt += "⛔" + an + "硬锁 · ";
+      else if(CtBanActive(adv))     riskTxt += "⛔" + an + "禁令 · ";
+      else                          riskTxt += an + "放行 · ";
    }
 
-   // 新闻状态始终显示：关=明确告诉用户关；开=预警/窗口内/下一事件三态
+   // 新闻：关/无数据/窗口内/预警/下一事件，原文进悬停
    {
-      string ntx;
-      color  nclr = CLR_DIM;
+      string ntx, nshort;
       if(!EnableNewsFilter)
       {
          ntx = StringFormat("新闻过滤：关（重要性≥%d，%s，前%d/后%d分；预警关）",
                             NewsImportance, NewsCurrencies, NewsBeforeMin, NewsAfterMin);
+         nshort = "关";
       }
       else if(g_news_next <= 0)
       {
          ntx = StringFormat("新闻过滤：开 · 无日历数据/暂无达标事件 → 不拦截（重要性≥%d，%s）",
                             NewsImportance, NewsCurrencies);
-         nclr = CLR_WARN;
+         nshort = "无数据";
       }
       else
       {
@@ -5803,23 +5833,55 @@ void PanelUpdate(const bool force = false)
          {
             ntx = StringFormat("新闻过滤：⛔%s %s 窗口内 → 暂停开新仓（前%d/后%d分）",
                                when, g_news_title, NewsBeforeMin, NewsAfterMin);
-            nclr = CLR_STOP;
+            nshort = "窗口内停开";
          }
          else if(NewsWarnMin > 0 && mins <= NewsWarnMin && mins > NewsBeforeMin)
          {
             ntx = StringFormat("新闻预警：%s %s 还有 %d 分钟（前%d/后%d分停）",
                                when, g_news_title, mins, NewsBeforeMin, NewsAfterMin);
-            nclr = CLR_WARN;
+            nshort = StringFormat("预警%d分", mins);
          }
          else
          {
             if(mins < 0) mins = 0;
             ntx = StringFormat("新闻过滤：开 · 下一个 %s %s（%d分钟后，前%d/后%d分停）",
                                when, g_news_title, mins, NewsBeforeMin, NewsAfterMin);
-            nclr = CLR_KEY;
+            nshort = StringFormat("下个%d分后", mins);
          }
       }
-      RowAdd(t, c, f, sp, n, ntx, nclr, 10, false);
+      riskTip += "\n" + ntx;
+      riskTxt += "新闻" + nshort + " · ";
+   }
+
+   if(StringLen(riskTxt) > 3 && StringSubstr(riskTxt, StringLen(riskTxt) - 3) == " · ")
+      riskTxt = StringSubstr(riskTxt, 0, StringLen(riskTxt) - 3);
+   RowAdd(t, c, f, sp, n, riskTxt,
+          (g_slip_pause_until > TimeCurrent() || g_news_hit ? CLR_STOP : CLR_KEY), 10, false, riskTip);
+
+   // 异常态单独一行，确保暂停/停侧/熔断不会被埋在长行里
+   {
+      string alarmTxt = "", alarmTip = "";
+      if(g_paused)
+      {
+         alarmTxt += "暂停开单 · ";
+         alarmTip += "\n已暂停开单（持仓仍按止盈线管理）";
+      }
+      if(g_side_off[0])
+      {
+         alarmTxt += "停多单 · ";
+         alarmTip += "\n已手动停多单开单（点「停多单」解除）";
+      }
+      if(g_side_off[1])
+      {
+         alarmTxt += "停空单 · ";
+         alarmTip += "\n已手动停空单开单（点「停空单」解除）";
+      }
+      if(alarmTxt != "")
+      {
+         if(StringLen(alarmTxt) > 3 && StringSubstr(alarmTxt, StringLen(alarmTxt) - 3) == " · ")
+            alarmTxt = StringSubstr(alarmTxt, 0, StringLen(alarmTxt) - 3);
+         RowAdd(t, c, f, sp, n, "⛔ " + alarmTxt, CLR_WARN, 10, false, alarmTip);
+      }
    }
 
    // ---------------- 用真实像素测量排版 ----------------
@@ -5837,16 +5899,17 @@ void PanelUpdate(const bool force = false)
       textw = MathMax(textw, TextW(t[i], f[i]));
    }
 
-   // 按钮行：按最宽文案算等宽按钮，一行 3 个，放不下的换到下一行
-   string btxt[29] = {"暂停开单", "平多单", "平空单", "全部平仓",
+   // 按钮宽度按全部文案取最大值，切页时面板宽度不跳动
+   string btxt[30] = {"暂停开单", "平多单", "平空单", "全部平仓",
                       (TrailAny() ? "动态止盈·开" : "动态止盈·关"), "解除停单", "停多单", "停空单",
                       "动态止盈·多单", "动态止盈·空单", "多上限+0.1", "多上限-0.1", "空上限+0.1", "空上限-0.1",
                       "恢复守卫", "扩距·开", "逆势禁令·开", "第二层·开", "趋势预警·开", "趋势状态机·开", "大单边·开", "慢趋势·开", "健康度·开", "衰竭·开",
                       "补仓1笔", (g_freepass_limit_on ? "11单限制·开" : "11单限制·关"),
                       "止盈摊平", (g_tc_auto_on ? "顺势自动·开" : "顺势自动·关"),
-                      (g_deep_on ? "深水补丁·开" : "深水补丁·关")};
+                      (g_deep_on ? "深水补丁·开" : "深水补丁·关"),
+                      (g_panel_page == 0 ? "更多设置" : "返回常用")};
    int blw = 0;
-   for(int i = 0; i < 29; i++) blw = MathMax(blw, TextW(btxt[i], 10));
+   for(int i = 0; i < 30; i++) blw = MathMax(blw, TextW(btxt[i], 10));
    int btn_total = 2 * (blw + 26) + 8;   // 右上角按钮列：两列
 
    int cw  = (int)ChartGetInteger(0, CHART_WIDTH_IN_PIXELS);
@@ -5874,7 +5937,8 @@ void PanelUpdate(const bool force = false)
 
       int rows_h = 0;
       for(int i = 0; i < n; i++) rows_h += rh[i];
-      int btn_h = 15 * 28 + 4;                      // 右上角按钮列高：15 行 × 28（含深水补丁按钮）
+      int btn_rows = (g_panel_page == 0 ? 7 : 9);   // v1.174：常用 7 行 / 更多 9 行
+      int btn_h = btn_rows * 28 + 4;                // 右上角按钮列高随页变化
       w = textw + btn_total + pad * 3;              // 左信息栏 + 右按钮列
       h = pad + 10 + 26 + MathMax(rows_h, btn_h) + pad;
 
@@ -5907,7 +5971,9 @@ void PanelUpdate(const bool force = false)
       }
       else
       {
-         UI_Label("GP_R" + IntegerToString(i), x + pad, cy, t[i], c[i], f[i]);
+         string rname = "GP_R" + IntegerToString(i);
+         UI_Label(rname, x + pad, cy, t[i], c[i], f[i]);
+         ObjectSetString(0, rname, OBJPROP_TOOLTIP, g_row_tip[i]);   // v1.174：短行悬停看完整明细
          ObjectDelete(0, "GP_SP" + IntegerToString(i));
       }
       cy += rh[i];
@@ -5931,7 +5997,7 @@ void PanelUpdate(const bool force = false)
       if(mh > 0 && mh < 60) s_meas_h = mh;   // 单行不可能超过 60px，异常值直接丢弃
    }
 
-   // ---------------- 按钮：面板右上角，两列竖排（信息栏留左侧） ----------------
+   // ---------------- 按钮：面板右上角，两列竖排（v1.174 常用/更多分页） ----------------
    int bw = blw + 26;
    if(bw < 96) bw = 96;
    int bx_r = x + w - pad - bw;               // 右列
@@ -5939,57 +6005,76 @@ void PanelUpdate(const bool force = false)
    int bh  = 26;
    int vst = 28;                              // 行距 28
    int by  = y + pad + 10 + 26;               // 标题行下方开始
-   UI_Button("GP_BN1",  bx_l, by,          bw, bh, g_paused ? "继续开单" : "暂停开单", C'42,48,60', PanelFg);
-   UI_Button("GP_BN2",  bx_r, by,          bw, bh, "平多单", C'60,36,40', CLR_UP);
-   UI_Button("GP_BN3",  bx_l, by+vst,      bw, bh, "平空单", C'30,52,42', CLR_DOWN);
-   UI_Button("GP_BN4",  bx_r, by+vst,      bw, bh, "全部平仓", C'48,44,34', CLR_WARN);
-   UI_Button("GP_BN5",  bx_l, by+2*vst,    bw, bh, (TrailAny() ? "动态止盈·开" : "动态止盈·关"),
-             TrailAny() ? C'70,52,26' : C'42,48,60', TrailAny() ? CLR_WARN : CLR_DIM);
-   UI_Button("GP_BN6",  bx_r, by+2*vst,    bw, bh, "解除停单",
-             HaltActive() ? C'66,30,26' : C'42,48,60', HaltActive() ? CLR_STOP : CLR_DIM);
-   UI_Button("GP_BN7",  bx_l, by+3*vst,    bw, bh, "停多单",
-             g_side_off[0] ? C'66,30,26' : C'42,48,60', g_side_off[0] ? CLR_STOP : CLR_DIM);
-   UI_Button("GP_BN8",  bx_r, by+3*vst,    bw, bh, "停空单",
-             g_side_off[1] ? C'66,30,26' : C'42,48,60', g_side_off[1] ? CLR_STOP : CLR_DIM);
-   UI_Button("GP_BN16", bx_l, by+4*vst,    bw, bh, "恢复守卫",
-             TimeCurrent() < g_halt_manual ? C'70,52,26' : C'42,48,60',
-             TimeCurrent() < g_halt_manual ? CLR_WARN : CLR_DIM);
-   UI_Button("GP_BN15", bx_r, by+4*vst,    bw, bh, (g_expand_deep ? "扩距·开" : "扩距·关"),
-             g_expand_deep ? C'70,52,26' : C'42,48,60', g_expand_deep ? CLR_WARN : CLR_DIM);
-   UI_Button("GP_BN9",  bx_l, by+5*vst,    bw, bh, "动态止盈·多单",
-             g_trail_side[0] ? C'70,52,26' : C'42,48,60', g_trail_side[0] ? CLR_WARN : CLR_DIM);
-   UI_Button("GP_BN10", bx_r, by+5*vst,    bw, bh, "动态止盈·空单",
-             g_trail_side[1] ? C'70,52,26' : C'42,48,60', g_trail_side[1] ? CLR_WARN : CLR_DIM);
-   bool ctban_eff = CtBanActive(SIDE_BUY) || CtBanActive(SIDE_SELL);   // 手动开 或 任一侧超11笔自动启用
-   string ctban_txt = g_ctban_on ? "逆势禁令·开" : (ctban_eff ? "逆势禁令·自动" : "逆势禁令·关");
-   UI_Button("GP_BN17", bx_l, by+6*vst,    bw, bh, ctban_txt,
-             ctban_eff ? C'42,48,60' : C'70,52,26', ctban_eff ? CLR_DIM : CLR_WARN);
-   UI_Button("GP_BN18", bx_r, by+6*vst,    bw, bh, (g_l2_on ? "第二层·开" : "第二层·关"),
-             g_l2_on ? C'70,52,26' : C'42,48,60', g_l2_on ? CLR_WARN : CLR_DIM);
-   UI_Button("GP_BN19", bx_l, by+9*vst,    bw, bh, (g_tw_on ? "趋势预警·开" : "趋势预警·关"),
-             g_tw_on ? C'42,48,60' : C'70,52,26', g_tw_on ? CLR_DIM : CLR_WARN);
-   UI_Button("GP_BN20", bx_r, by+9*vst,    bw, bh, (g_tsm_on ? "趋势状态机·开" : "趋势状态机·关"),
-             g_tsm_on ? C'42,48,60' : C'70,52,26', g_tsm_on ? CLR_DIM : CLR_WARN);
-   UI_Button("GP_BN21", bx_l, by+10*vst,   bw, bh, (g_big_on ? "大单边·开" : "大单边·关"),
-             g_big_on ? C'42,48,60' : C'70,52,26', g_big_on ? CLR_DIM : CLR_WARN);
-   UI_Button("GP_BN22", bx_r, by+10*vst,   bw, bh, (g_slow_on ? "慢趋势·开" : "慢趋势·关"),
-             g_slow_on ? C'42,48,60' : C'70,52,26', g_slow_on ? CLR_DIM : CLR_WARN);
-   UI_Button("GP_BN23", bx_l, by+11*vst,   bw, bh, (g_th_on ? "健康度·开" : "健康度·关"),
-             g_th_on ? C'42,48,60' : C'70,52,26', g_th_on ? CLR_DIM : CLR_WARN);
-   UI_Button("GP_BN24", bx_r, by+11*vst,   bw, bh, (g_ex_on ? "衰竭·开" : "衰竭·关"),
-             g_ex_on ? C'42,48,60' : C'70,52,26', g_ex_on ? CLR_DIM : CLR_WARN);
-   UI_Button("GP_BN11", bx_l, by+7*vst,    bw, bh, "多上限+0.1", C'42,48,60', PanelFg);
-   UI_Button("GP_BN12", bx_r, by+7*vst,    bw, bh, "多上限-0.1", C'42,48,60', PanelFg);
-   UI_Button("GP_BN13", bx_l, by+8*vst,    bw, bh, "空上限+0.1", C'42,48,60', PanelFg);
-   UI_Button("GP_BN14", bx_r, by+8*vst,    bw, bh, "空上限-0.1", C'42,48,60', PanelFg);
-   UI_Button("GP_BN25", bx_l, by+12*vst,   bw, bh, "补仓1笔", C'58,44,26', CLR_WARN);
-   UI_Button("GP_BN26", bx_r, by+12*vst,   bw, bh, (g_freepass_limit_on ? "11单限制·开" : "11单限制·关"),
-             g_freepass_limit_on ? C'42,48,60' : C'70,52,26', g_freepass_limit_on ? CLR_DIM : CLR_WARN);
-   UI_Button("GP_BN27", bx_l, by+13*vst,   bw, bh, "止盈摊平", C'58,44,26', CLR_WARN);
-   UI_Button("GP_BN28", bx_r, by+13*vst,   bw, bh, (g_tc_auto_on ? "顺势自动·开" : "顺势自动·关"),
-             g_tc_auto_on ? C'42,48,60' : C'70,52,26', g_tc_auto_on ? CLR_DIM : CLR_WARN);
-   UI_Button("GP_BN29", bx_l, by+14*vst,   bw, bh, (g_deep_on ? "深水补丁·开" : "深水补丁·关"),
-             g_deep_on ? C'42,48,60' : C'48,36,36', g_deep_on ? CLR_DIM : CLR_WARN);
+
+   // 切页时清掉上一页残留按钮；折叠态已清过，这里重复删无害
+   static int s_last_btn_page = -1;
+   if(s_last_btn_page != g_panel_page)
+   {
+      for(int bi = 1; bi <= 30; bi++) ObjectDelete(0, "GP_BN" + IntegerToString(bi));
+      s_last_btn_page = g_panel_page;
+   }
+
+   if(g_panel_page == 0)
+   {
+      // 常用页：高频操作 7 行，最后一格进入「更多设置」
+      UI_Button("GP_BN1",  bx_l, by,        bw, bh, g_paused ? "继续开单" : "暂停开单", C'42,48,60', PanelFg);
+      UI_Button("GP_BN2",  bx_r, by,        bw, bh, "平多单", C'60,36,40', CLR_UP);
+      UI_Button("GP_BN3",  bx_l, by+vst,    bw, bh, "平空单", C'30,52,42', CLR_DOWN);
+      UI_Button("GP_BN4",  bx_r, by+vst,    bw, bh, "全部平仓", C'48,44,34', CLR_WARN);
+      UI_Button("GP_BN6",  bx_l, by+2*vst,  bw, bh, "解除停单",
+                HaltActive() ? C'66,30,26' : C'42,48,60', HaltActive() ? CLR_STOP : CLR_DIM);
+      UI_Button("GP_BN16", bx_r, by+2*vst,  bw, bh, "恢复守卫",
+                TimeCurrent() < g_halt_manual ? C'70,52,26' : C'42,48,60',
+                TimeCurrent() < g_halt_manual ? CLR_WARN : CLR_DIM);
+      UI_Button("GP_BN7",  bx_l, by+3*vst,  bw, bh, "停多单",
+                g_side_off[0] ? C'66,30,26' : C'42,48,60', g_side_off[0] ? CLR_STOP : CLR_DIM);
+      UI_Button("GP_BN8",  bx_r, by+3*vst,  bw, bh, "停空单",
+                g_side_off[1] ? C'66,30,26' : C'42,48,60', g_side_off[1] ? CLR_STOP : CLR_DIM);
+      UI_Button("GP_BN5",  bx_l, by+4*vst,  bw, bh, (TrailAny() ? "动态止盈·开" : "动态止盈·关"),
+                TrailAny() ? C'70,52,26' : C'42,48,60', TrailAny() ? CLR_WARN : CLR_DIM);
+      UI_Button("GP_BN25", bx_r, by+4*vst,  bw, bh, "补仓1笔", C'58,44,26', CLR_WARN);
+      UI_Button("GP_BN26", bx_l, by+5*vst,  bw, bh, (g_freepass_limit_on ? "11单限制·开" : "11单限制·关"),
+                g_freepass_limit_on ? C'42,48,60' : C'70,52,26', g_freepass_limit_on ? CLR_DIM : CLR_WARN);
+      UI_Button("GP_BN28", bx_r, by+5*vst,  bw, bh, (g_tc_auto_on ? "顺势自动·开" : "顺势自动·关"),
+                g_tc_auto_on ? C'42,48,60' : C'70,52,26', g_tc_auto_on ? CLR_DIM : CLR_WARN);
+      UI_Button("GP_BN29", bx_l, by+6*vst,  bw, bh, (g_deep_on ? "深水补丁·开" : "深水补丁·关"),
+                g_deep_on ? C'42,48,60' : C'48,36,36', g_deep_on ? CLR_DIM : CLR_WARN);
+      UI_Button("GP_BN30", bx_r, by+6*vst,  bw, bh, "更多设置", C'42,48,60', PanelFg);
+   }
+   else
+   {
+      // 更多页：趋势闸门 / 手数上限 / 摊平 / 扩距，最后一格返回
+      UI_Button("GP_BN9",  bx_l, by,        bw, bh, "动态止盈·多单",
+                g_trail_side[0] ? C'70,52,26' : C'42,48,60', g_trail_side[0] ? CLR_WARN : CLR_DIM);
+      UI_Button("GP_BN10", bx_r, by,        bw, bh, "动态止盈·空单",
+                g_trail_side[1] ? C'70,52,26' : C'42,48,60', g_trail_side[1] ? CLR_WARN : CLR_DIM);
+      UI_Button("GP_BN11", bx_l, by+vst,    bw, bh, "多上限+0.1", C'42,48,60', PanelFg);
+      UI_Button("GP_BN12", bx_r, by+vst,    bw, bh, "多上限-0.1", C'42,48,60', PanelFg);
+      UI_Button("GP_BN13", bx_l, by+2*vst,  bw, bh, "空上限+0.1", C'42,48,60', PanelFg);
+      UI_Button("GP_BN14", bx_r, by+2*vst,  bw, bh, "空上限-0.1", C'42,48,60', PanelFg);
+      bool ctban_eff = CtBanActive(SIDE_BUY) || CtBanActive(SIDE_SELL);
+      string ctban_txt = g_ctban_on ? "逆势禁令·开" : (ctban_eff ? "逆势禁令·自动" : "逆势禁令·关");
+      UI_Button("GP_BN17", bx_l, by+3*vst,  bw, bh, ctban_txt,
+                ctban_eff ? C'42,48,60' : C'70,52,26', ctban_eff ? CLR_DIM : CLR_WARN);
+      UI_Button("GP_BN18", bx_r, by+3*vst,  bw, bh, (g_l2_on ? "第二层·开" : "第二层·关"),
+                g_l2_on ? C'70,52,26' : C'42,48,60', g_l2_on ? CLR_WARN : CLR_DIM);
+      UI_Button("GP_BN19", bx_l, by+4*vst,  bw, bh, (g_tw_on ? "趋势预警·开" : "趋势预警·关"),
+                g_tw_on ? C'42,48,60' : C'70,52,26', g_tw_on ? CLR_DIM : CLR_WARN);
+      UI_Button("GP_BN20", bx_r, by+4*vst,  bw, bh, (g_tsm_on ? "趋势状态机·开" : "趋势状态机·关"),
+                g_tsm_on ? C'42,48,60' : C'70,52,26', g_tsm_on ? CLR_DIM : CLR_WARN);
+      UI_Button("GP_BN21", bx_l, by+5*vst,  bw, bh, (g_big_on ? "大单边·开" : "大单边·关"),
+                g_big_on ? C'42,48,60' : C'70,52,26', g_big_on ? CLR_DIM : CLR_WARN);
+      UI_Button("GP_BN22", bx_r, by+5*vst,  bw, bh, (g_slow_on ? "慢趋势·开" : "慢趋势·关"),
+                g_slow_on ? C'42,48,60' : C'70,52,26', g_slow_on ? CLR_DIM : CLR_WARN);
+      UI_Button("GP_BN23", bx_l, by+6*vst,  bw, bh, (g_th_on ? "健康度·开" : "健康度·关"),
+                g_th_on ? C'42,48,60' : C'70,52,26', g_th_on ? CLR_DIM : CLR_WARN);
+      UI_Button("GP_BN24", bx_r, by+6*vst,  bw, bh, (g_ex_on ? "衰竭·开" : "衰竭·关"),
+                g_ex_on ? C'42,48,60' : C'70,52,26', g_ex_on ? CLR_DIM : CLR_WARN);
+      UI_Button("GP_BN15", bx_l, by+7*vst,  bw, bh, (g_expand_deep ? "扩距·开" : "扩距·关"),
+                g_expand_deep ? C'70,52,26' : C'42,48,60', g_expand_deep ? CLR_WARN : CLR_DIM);
+      UI_Button("GP_BN27", bx_r, by+7*vst,  bw, bh, "止盈摊平", C'58,44,26', CLR_WARN);
+      UI_Button("GP_BN30", bx_l, by+8*vst,  bw, bh, "返回常用", C'42,48,60', PanelFg);
+   }
 
 // 收起按钮：面板右上角（标题行右端），与折叠态共用 GP_FOLD 对象
    ObjectDelete(0, "GP_FOLD_R");      // 清掉折叠态残留的标签
@@ -6252,6 +6337,12 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
    {
       g_panel_fold = !g_panel_fold;
       PrintFormat("【面板】%s", (g_panel_fold ? "收起面板" : "展开面板"));
+   }
+   else if(sparam == "GP_BN30")
+   {
+      // v1.174：常用/更多分页切换。重挂 EA 后默认回到常用页，避免高级按钮长期占高度。
+      g_panel_page = (g_panel_page == 0 ? 1 : 0);
+      PrintFormat("【面板】切换到%s按钮页", (g_panel_page == 0 ? "常用" : "更多"));
    }
    else if(sparam == "GP_BN1")
    {

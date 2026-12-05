@@ -5709,7 +5709,8 @@ void PanelUpdate(const bool force = false)
          }
       }
 
-      if(side == SIDE_BUY) RowAdd(t, c, f, sp, n, "", PanelFg, 6, true);
+      // v1.179：多、空两侧下方各封一条分隔线（原来只在多单后加，空单下方缺一条）
+      RowAdd(t, c, f, sp, n, "", PanelFg, 6, true);
    }
 
    // v1.174：开关类压成 1 行，明细挂悬停；放行/硬锁/顺势链压进下面的风控行

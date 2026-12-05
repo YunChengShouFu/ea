@@ -5917,10 +5917,18 @@ void PanelUpdate(const bool force = false)
    // 上一帧实测的「真实行高」：TextGetSize 与渲染偶尔有偏差，用它兜住，保证不压字。
    static int s_meas_h = 0;
 
-   // v1.176：左栏宽度固定，按钮横坐标不再随左侧内容长短漂移。
-   // 用一条参考行量出固定宽度（随字号缩放）；个别超长行末尾省略号，完整内容进悬停。
-   int textw = TextW("黄金网格 Pro v1.11 | 余额 999999 净值 999999 | 浮盈 -9999.99", PanelFontSize);
-   if(textw < 240) textw = 240;
+   // v1.177：左栏宽度固定为「最长模板行」实测宽度——既不省略内容、按钮横坐标也不漂移。
+   // 按钮改一竖后省出的横向空间全部让给左栏，常见长行都能完整显示。
+   string twRef[4] = {
+      "黄金网格 Pro v1.11 | 点差 99999 | 余额 999999999 净值 999999999 | 浮盈 -99999.99",
+      "新闻过滤：⛔2026-12-05 14:00 美国非农就业人数（30分钟后，前15/后15分停）",
+      "逆势下单拦截：⛔多单 · 硬锁剩1200秒（首单/加仓全拦）",
+      "深水补丁：开(仅管存量) · 多8/空8笔(上限8/侧) · 回撤50美元平 · 起手涨跌100/每50加一笔"
+   };
+   int textw = 0;
+   for(int ri = 0; ri < 4; ri++) textw = MathMax(textw, TextW(twRef[ri], PanelFontSize));
+   textw += 16;
+   if(textw < 320) textw = 320;
 
    // 按钮宽度按全部文案取最大值，切页时面板宽度不跳动
    string btxt[30] = {"暂停开单", "平多单", "平空单", "全部平仓",
@@ -5933,7 +5941,7 @@ void PanelUpdate(const bool force = false)
                       (g_panel_page == 0 ? "更多设置" : "返回常用")};
    int blw = 0;
    for(int i = 0; i < 30; i++) blw = MathMax(blw, TextW(btxt[i], 10));
-   int btn_total = 2 * (blw + 26) + 8;   // 右上角按钮列：两列
+   int btn_total = blw + 26;             // v1.177：按钮改一竖单列，横向只占一列
 
    int cw  = (int)ChartGetInteger(0, CHART_WIDTH_IN_PIXELS);
    int chh = (int)ChartGetInteger(0, CHART_HEIGHT_IN_PIXELS);
@@ -5960,8 +5968,8 @@ void PanelUpdate(const bool force = false)
 
       int rows_h = 0;
       for(int i = 0; i < n; i++) rows_h += rh[i];
-      int btn_rows = (g_panel_page == 0 ? 7 : 9);   // v1.174：常用 7 行 / 更多 9 行
-      int btn_h = btn_rows * 28 + 4;                // 右上角按钮列高随页变化
+      int btn_rows = (g_panel_page == 0 ? 14 : 18); // v1.177：一竖单列，常用 14 行 / 更多 18 行
+      int btn_h = btn_rows * 28 + 4;                // 右侧按钮列高随页变化
       // v1.176：横向留白固定为 45（不再用随档位变化的 pad），保证按钮横坐标恒定
       w = textw + btn_total + 45;                   // 左信息栏 + 右按钮列
       h = pad + 10 + 26 + MathMax(rows_h, btn_h) + pad;
@@ -5996,8 +6004,8 @@ void PanelUpdate(const bool force = false)
       else
       {
          string rname = "GP_R" + IntegerToString(i);
-         UI_Label(rname, x + pad, cy, Ellipsize(t[i], f[i], textw), c[i], f[i]);
-         // v1.176：固定左栏后，超长行显示省略号；悬停优先看压缩前的完整明细，没有则看本行原文
+         UI_Label(rname, x + pad, cy, t[i], c[i], f[i]);
+         // v1.177：完整显示不省略；悬停仍保留压缩前的完整明细
          string tip = (g_row_tip[i] != "" ? g_row_tip[i] : t[i]);
          ObjectSetString(0, rname, OBJPROP_TOOLTIP, tip);
          ObjectDelete(0, "GP_SP" + IntegerToString(i));
@@ -6023,11 +6031,10 @@ void PanelUpdate(const bool force = false)
       if(mh > 0 && mh < 60) s_meas_h = mh;   // 单行不可能超过 60px，异常值直接丢弃
    }
 
-   // ---------------- 按钮：面板右上角，两列竖排（v1.174 常用/更多分页） ----------------
+   // ---------------- 按钮：面板右侧一竖单列（v1.177 常用/更多分页） ----------------
    int bw = blw + 26;
    if(bw < 96) bw = 96;
-   int bx_r = x + w - pad - bw;               // 右列
-   int bx_l = bx_r - bw - 8;                  // 左列
+   int bx  = x + w - pad - bw;                // 单列：统一贴右边缘，横坐标固定
    int bh  = 26;
    int vst = 28;                              // 行距 28
    int by  = y + pad + 10 + 26;               // 标题行下方开始
@@ -6042,64 +6049,64 @@ void PanelUpdate(const bool force = false)
 
    if(g_panel_page == 0)
    {
-      // 常用页：高频操作 7 行，最后一格进入「更多设置」
-      UI_Button("GP_BN1",  bx_l, by,        bw, bh, g_paused ? "继续开单" : "暂停开单", C'42,48,60', PanelFg);
-      UI_Button("GP_BN2",  bx_r, by,        bw, bh, "平多单", C'60,36,40', CLR_UP);
-      UI_Button("GP_BN3",  bx_l, by+vst,    bw, bh, "平空单", C'30,52,42', CLR_DOWN);
-      UI_Button("GP_BN4",  bx_r, by+vst,    bw, bh, "全部平仓", C'48,44,34', CLR_WARN);
-      UI_Button("GP_BN6",  bx_l, by+2*vst,  bw, bh, "解除停单",
+      // 常用页：高频操作 14 个，最后一格进入「更多设置」
+      UI_Button("GP_BN1",  bx, by,          bw, bh, g_paused ? "继续开单" : "暂停开单", C'42,48,60', PanelFg);
+      UI_Button("GP_BN2",  bx, by+vst,      bw, bh, "平多单", C'60,36,40', CLR_UP);
+      UI_Button("GP_BN3",  bx, by+2*vst,    bw, bh, "平空单", C'30,52,42', CLR_DOWN);
+      UI_Button("GP_BN4",  bx, by+3*vst,    bw, bh, "全部平仓", C'48,44,34', CLR_WARN);
+      UI_Button("GP_BN6",  bx, by+4*vst,    bw, bh, "解除停单",
                 HaltActive() ? C'66,30,26' : C'42,48,60', HaltActive() ? CLR_STOP : CLR_DIM);
-      UI_Button("GP_BN16", bx_r, by+2*vst,  bw, bh, "恢复守卫",
+      UI_Button("GP_BN16", bx, by+5*vst,    bw, bh, "恢复守卫",
                 TimeCurrent() < g_halt_manual ? C'70,52,26' : C'42,48,60',
                 TimeCurrent() < g_halt_manual ? CLR_WARN : CLR_DIM);
-      UI_Button("GP_BN7",  bx_l, by+3*vst,  bw, bh, "停多单",
+      UI_Button("GP_BN7",  bx, by+6*vst,    bw, bh, "停多单",
                 g_side_off[0] ? C'66,30,26' : C'42,48,60', g_side_off[0] ? CLR_STOP : CLR_DIM);
-      UI_Button("GP_BN8",  bx_r, by+3*vst,  bw, bh, "停空单",
+      UI_Button("GP_BN8",  bx, by+7*vst,    bw, bh, "停空单",
                 g_side_off[1] ? C'66,30,26' : C'42,48,60', g_side_off[1] ? CLR_STOP : CLR_DIM);
-      UI_Button("GP_BN5",  bx_l, by+4*vst,  bw, bh, (TrailAny() ? "动态止盈·开" : "动态止盈·关"),
+      UI_Button("GP_BN5",  bx, by+8*vst,    bw, bh, (TrailAny() ? "动态止盈·开" : "动态止盈·关"),
                 TrailAny() ? C'70,52,26' : C'42,48,60', TrailAny() ? CLR_WARN : CLR_DIM);
-      UI_Button("GP_BN25", bx_r, by+4*vst,  bw, bh, "补仓1笔", C'58,44,26', CLR_WARN);
-      UI_Button("GP_BN26", bx_l, by+5*vst,  bw, bh, (g_freepass_limit_on ? "11单限制·开" : "11单限制·关"),
+      UI_Button("GP_BN25", bx, by+9*vst,    bw, bh, "补仓1笔", C'58,44,26', CLR_WARN);
+      UI_Button("GP_BN26", bx, by+10*vst,   bw, bh, (g_freepass_limit_on ? "11单限制·开" : "11单限制·关"),
                 g_freepass_limit_on ? C'42,48,60' : C'70,52,26', g_freepass_limit_on ? CLR_DIM : CLR_WARN);
-      UI_Button("GP_BN28", bx_r, by+5*vst,  bw, bh, (g_tc_auto_on ? "顺势自动·开" : "顺势自动·关"),
+      UI_Button("GP_BN28", bx, by+11*vst,   bw, bh, (g_tc_auto_on ? "顺势自动·开" : "顺势自动·关"),
                 g_tc_auto_on ? C'42,48,60' : C'70,52,26', g_tc_auto_on ? CLR_DIM : CLR_WARN);
-      UI_Button("GP_BN29", bx_l, by+6*vst,  bw, bh, (g_deep_on ? "深水补丁·开" : "深水补丁·关"),
+      UI_Button("GP_BN29", bx, by+12*vst,   bw, bh, (g_deep_on ? "深水补丁·开" : "深水补丁·关"),
                 g_deep_on ? C'42,48,60' : C'48,36,36', g_deep_on ? CLR_DIM : CLR_WARN);
-      UI_Button("GP_BN30", bx_r, by+6*vst,  bw, bh, "更多设置", C'42,48,60', PanelFg);
+      UI_Button("GP_BN30", bx, by+13*vst,   bw, bh, "更多设置", C'42,48,60', PanelFg);
    }
    else
    {
       // 更多页：趋势闸门 / 手数上限 / 摊平 / 扩距，最后一格返回
-      UI_Button("GP_BN9",  bx_l, by,        bw, bh, "动态止盈·多单",
+      UI_Button("GP_BN9",  bx, by,          bw, bh, "动态止盈·多单",
                 g_trail_side[0] ? C'70,52,26' : C'42,48,60', g_trail_side[0] ? CLR_WARN : CLR_DIM);
-      UI_Button("GP_BN10", bx_r, by,        bw, bh, "动态止盈·空单",
+      UI_Button("GP_BN10", bx, by+vst,      bw, bh, "动态止盈·空单",
                 g_trail_side[1] ? C'70,52,26' : C'42,48,60', g_trail_side[1] ? CLR_WARN : CLR_DIM);
-      UI_Button("GP_BN11", bx_l, by+vst,    bw, bh, "多上限+0.1", C'42,48,60', PanelFg);
-      UI_Button("GP_BN12", bx_r, by+vst,    bw, bh, "多上限-0.1", C'42,48,60', PanelFg);
-      UI_Button("GP_BN13", bx_l, by+2*vst,  bw, bh, "空上限+0.1", C'42,48,60', PanelFg);
-      UI_Button("GP_BN14", bx_r, by+2*vst,  bw, bh, "空上限-0.1", C'42,48,60', PanelFg);
+      UI_Button("GP_BN11", bx, by+2*vst,    bw, bh, "多上限+0.1", C'42,48,60', PanelFg);
+      UI_Button("GP_BN12", bx, by+3*vst,    bw, bh, "多上限-0.1", C'42,48,60', PanelFg);
+      UI_Button("GP_BN13", bx, by+4*vst,    bw, bh, "空上限+0.1", C'42,48,60', PanelFg);
+      UI_Button("GP_BN14", bx, by+5*vst,    bw, bh, "空上限-0.1", C'42,48,60', PanelFg);
       bool ctban_eff = CtBanActive(SIDE_BUY) || CtBanActive(SIDE_SELL);
       string ctban_txt = g_ctban_on ? "逆势禁令·开" : (ctban_eff ? "逆势禁令·自动" : "逆势禁令·关");
-      UI_Button("GP_BN17", bx_l, by+3*vst,  bw, bh, ctban_txt,
+      UI_Button("GP_BN17", bx, by+6*vst,    bw, bh, ctban_txt,
                 ctban_eff ? C'42,48,60' : C'70,52,26', ctban_eff ? CLR_DIM : CLR_WARN);
-      UI_Button("GP_BN18", bx_r, by+3*vst,  bw, bh, (g_l2_on ? "第二层·开" : "第二层·关"),
+      UI_Button("GP_BN18", bx, by+7*vst,    bw, bh, (g_l2_on ? "第二层·开" : "第二层·关"),
                 g_l2_on ? C'70,52,26' : C'42,48,60', g_l2_on ? CLR_WARN : CLR_DIM);
-      UI_Button("GP_BN19", bx_l, by+4*vst,  bw, bh, (g_tw_on ? "趋势预警·开" : "趋势预警·关"),
+      UI_Button("GP_BN19", bx, by+8*vst,    bw, bh, (g_tw_on ? "趋势预警·开" : "趋势预警·关"),
                 g_tw_on ? C'42,48,60' : C'70,52,26', g_tw_on ? CLR_DIM : CLR_WARN);
-      UI_Button("GP_BN20", bx_r, by+4*vst,  bw, bh, (g_tsm_on ? "趋势状态机·开" : "趋势状态机·关"),
+      UI_Button("GP_BN20", bx, by+9*vst,    bw, bh, (g_tsm_on ? "趋势状态机·开" : "趋势状态机·关"),
                 g_tsm_on ? C'42,48,60' : C'70,52,26', g_tsm_on ? CLR_DIM : CLR_WARN);
-      UI_Button("GP_BN21", bx_l, by+5*vst,  bw, bh, (g_big_on ? "大单边·开" : "大单边·关"),
+      UI_Button("GP_BN21", bx, by+10*vst,   bw, bh, (g_big_on ? "大单边·开" : "大单边·关"),
                 g_big_on ? C'42,48,60' : C'70,52,26', g_big_on ? CLR_DIM : CLR_WARN);
-      UI_Button("GP_BN22", bx_r, by+5*vst,  bw, bh, (g_slow_on ? "慢趋势·开" : "慢趋势·关"),
+      UI_Button("GP_BN22", bx, by+11*vst,   bw, bh, (g_slow_on ? "慢趋势·开" : "慢趋势·关"),
                 g_slow_on ? C'42,48,60' : C'70,52,26', g_slow_on ? CLR_DIM : CLR_WARN);
-      UI_Button("GP_BN23", bx_l, by+6*vst,  bw, bh, (g_th_on ? "健康度·开" : "健康度·关"),
+      UI_Button("GP_BN23", bx, by+12*vst,   bw, bh, (g_th_on ? "健康度·开" : "健康度·关"),
                 g_th_on ? C'42,48,60' : C'70,52,26', g_th_on ? CLR_DIM : CLR_WARN);
-      UI_Button("GP_BN24", bx_r, by+6*vst,  bw, bh, (g_ex_on ? "衰竭·开" : "衰竭·关"),
+      UI_Button("GP_BN24", bx, by+13*vst,   bw, bh, (g_ex_on ? "衰竭·开" : "衰竭·关"),
                 g_ex_on ? C'42,48,60' : C'70,52,26', g_ex_on ? CLR_DIM : CLR_WARN);
-      UI_Button("GP_BN15", bx_l, by+7*vst,  bw, bh, (g_expand_deep ? "扩距·开" : "扩距·关"),
+      UI_Button("GP_BN15", bx, by+14*vst,   bw, bh, (g_expand_deep ? "扩距·开" : "扩距·关"),
                 g_expand_deep ? C'70,52,26' : C'42,48,60', g_expand_deep ? CLR_WARN : CLR_DIM);
-      UI_Button("GP_BN27", bx_r, by+7*vst,  bw, bh, "止盈摊平", C'58,44,26', CLR_WARN);
-      UI_Button("GP_BN30", bx_l, by+8*vst,  bw, bh, "返回常用", C'42,48,60', PanelFg);
+      UI_Button("GP_BN27", bx, by+15*vst,   bw, bh, "止盈摊平", C'58,44,26', CLR_WARN);
+      UI_Button("GP_BN30", bx, by+16*vst,   bw, bh, "返回常用", C'42,48,60', PanelFg);
    }
 
 // 收起按钮：面板右上角（标题行右端），与折叠态共用 GP_FOLD 对象

@@ -342,6 +342,7 @@ datetime g_deep_flat_since   = 0;     // 大单边方向消失的起算时刻（
 long     g_deep_stop_day  = 0;        // 硬止损熔断当天（TimeCurrent 按日取整），当天不再启动任何深水单
 bool     g_panel_fold = false;        // 面板折叠状态（收起成一条标题栏，点「展开」还原）
 int      g_panel_page = 0;            // 面板按钮页：0=常用，1=更多（v1.174 降高度）
+bool     g_detail_on  = false;        // v1.178：开关/风控详情抽屉（默认收起，点标题行「详情」展开）
 bool     g_guard_on   = true;         // 面板可切守卫
 datetime g_guard_log_t[2];            // 每个方向最近一次「守卫拦单」日志时刻（限频用）
 datetime g_guard_beat_t = 0;          // 守卫心跳日志时刻（每 5 分钟一次，便于和另一套EA对比）
@@ -5288,6 +5289,25 @@ void RowAdd(string &t[], color &c[], int &f[], bool &sp[], int &n,
    n++;
 }
 
+// v1.178：把用 \n 拼接的多条明细拆成独立行直接显示（替代悬停）。
+// 空行跳过；每行原样作为一行文本，颜色/字号统一。
+void RowAddLines(string &t[], color &c[], int &f[], bool &sp[], int &n,
+                 const string multi, const color clr, const int size)
+{
+   if(multi == "") return;
+   string parts[];
+   int k = StringSplit(multi, '\n', parts);
+   for(int i = 0; i < k; i++)
+   {
+      string one = parts[i];
+      // StringSplit 后可能带 \r（Windows 换行），去掉尾部回车
+      while(StringLen(one) > 0 && StringGetCharacter(one, StringLen(one) - 1) == '\r')
+         one = StringSubstr(one, 0, StringLen(one) - 1);
+      if(one == "") continue;
+      RowAdd(t, c, f, sp, n, one, clr, size, false);
+   }
+}
+
 //------------------------------------------------------------------
 // 面板辅助：该侧加仓当前被哪道闸拦着（与 ManageSide 加仓路径同口径）。
 // 返回空串 = 当前状态可以加仓；非空 = 拦截原因，显示在触发价行后面。
@@ -5418,6 +5438,7 @@ void PanelUpdate(const bool force = false)
          ObjectDelete(0, "GP_SP" + IntegerToString(i));
       }
       for(int i = 1; i <= 30; i++) ObjectDelete(0, "GP_BN" + IntegerToString(i));
+      ObjectDelete(0, "GP_DETAIL");   // v1.178：折叠态清掉详情抽屉按钮
 
       // 精简趋势状态：折叠后一眼看到单边方向，配色与展开面板一致（涨红跌绿）
       string ftxt;
@@ -5594,6 +5615,13 @@ void PanelUpdate(const bool force = false)
       blockTxt = StringSubstr(blockTxt, 0, StringLen(blockTxt) - 3);
 
    RowAdd(t, c, f, sp, n, trendTxt, gclr, 10, false, trendTip);
+   // v1.178：趋势判据全部直接铺开（首行 gtxt 已显示，去掉避免重复），不再靠悬停
+   {
+      string tdetail = trendTip;
+      int p = StringFind(tdetail, "\n");
+      if(p >= 0) tdetail = StringSubstr(tdetail, p + 1);
+      RowAddLines(t, c, f, sp, n, tdetail, CLR_DIM, 9);
+   }
    if(blockTxt != "") RowAdd(t, c, f, sp, n, "拦截  " + blockTxt, CLR_STOP, 10, false, blockTip);
    if(catchTxt != "") RowAdd(t, c, f, sp, n, catchTxt, C'255,205,60', 10, false, catchTxt);
    RowAdd(t, c, f, sp, n, "", PanelFg, 6, true);
@@ -5660,7 +5688,8 @@ void PanelUpdate(const bool force = false)
             line2Tip += StringFormat("\n一层止盈线 %.2f（%s %.0f 点，二层开期间冻结）",
                                      tp1, (side == SIDE_BUY ? "+" : "-"), t1);
          }
-         RowAdd(t, c, f, sp, n, line2, CLR_KEY, 10, false, line2Tip);
+         // v1.178：把悬停里的最后单点数/止盈线/上限/一层止盈线铺成独立行，直接可见
+         RowAddLines(t, c, f, sp, n, line2Tip, CLR_KEY, 10);
 
          // 补仓进度（三层单）：有进度才占行，★=已补 ☆=剩余
          int cu_used = MathMax(0, CatchUpMaxOrders - g_catch_left[side]);
@@ -5732,7 +5761,11 @@ void PanelUpdate(const bool force = false)
       swTxt += (g_deep_on ? "深水开 · " : "深水关 · ");
    }
    swTxt += StringFormat("11单限制%s · 顺势自动%s", (g_freepass_limit_on ? "开" : "关"), (g_tc_auto_on ? "开" : "关"));
-   RowAdd(t, c, f, sp, n, swTxt, CLR_KEY, 10, false, swTip);
+   // v1.178：开关明细进抽屉——收起只显示一行摘要，展开铺开全部
+   if(g_detail_on)
+      RowAddLines(t, c, f, sp, n, swTip, CLR_KEY, 9);
+   else
+      RowAdd(t, c, f, sp, n, swTxt, CLR_KEY, 10, false, swTip);
 
    // v1.174：风控 / 滑点 / 逆势拦截 / 新闻压成 1 行，异常态（暂停/停侧/熔断）单独 1 行
    string riskTip = "", riskTxt = "风控  ";
@@ -5882,8 +5915,13 @@ void PanelUpdate(const bool force = false)
 
    if(StringLen(riskTxt) > 3 && StringSubstr(riskTxt, StringLen(riskTxt) - 3) == " · ")
       riskTxt = StringSubstr(riskTxt, 0, StringLen(riskTxt) - 3);
-   RowAdd(t, c, f, sp, n, riskTxt,
-          (g_slip_pause_until > TimeCurrent() || g_news_hit ? CLR_STOP : CLR_KEY), 10, false, riskTip);
+   // v1.178：风控明细同样进抽屉；异常态（硬锁/滑点暂停/新闻窗口）收起时也要醒目
+   if(g_detail_on)
+      RowAddLines(t, c, f, sp, n, riskTip,
+                  (g_slip_pause_until > TimeCurrent() || g_news_hit ? CLR_STOP : CLR_KEY), 9);
+   else
+      RowAdd(t, c, f, sp, n, riskTxt,
+             (g_slip_pause_until > TimeCurrent() || g_news_hit ? CLR_STOP : CLR_KEY), 10, false, riskTip);
 
    // 异常态单独一行，确保暂停/停侧/熔断不会被埋在长行里
    {
@@ -6111,6 +6149,9 @@ void PanelUpdate(const bool force = false)
 
 // 收起按钮：面板右上角（标题行右端），与折叠态共用 GP_FOLD 对象
    ObjectDelete(0, "GP_FOLD_R");      // 清掉折叠态残留的标签
+   // v1.178：详情抽屉开关，放在「收起」左侧，不占右侧按钮列、面板高度不变
+   UI_Button("GP_DETAIL", x + w - pad - 96, y + pad - 3, 48, 24,
+             (g_detail_on ? "详情▾" : "详情▸"), C'42,48,60', PanelFg);
    UI_Button("GP_FOLD", x + w - pad - 44, y + pad - 3, 40, 24, "收起", C'42,48,60', PanelFg);
 }
 
@@ -6370,6 +6411,12 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
    {
       g_panel_fold = !g_panel_fold;
       PrintFormat("【面板】%s", (g_panel_fold ? "收起面板" : "展开面板"));
+   }
+   else if(sparam == "GP_DETAIL")
+   {
+      // v1.178：开关/风控详情抽屉切换
+      g_detail_on = !g_detail_on;
+      PrintFormat("【面板】详情%s", (g_detail_on ? "展开" : "收起"));
    }
    else if(sparam == "GP_BN30")
    {

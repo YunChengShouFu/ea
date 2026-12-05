@@ -4,7 +4,7 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.172"
+#property version   "1.173"
 #property description "双向网格：参考EA引擎（38档手数阶梯 + 100/150点间隔 + 统一止盈线 + 即时重开）+ 大单边预测停单"
 
 #include <Trade\Trade.mqh>
@@ -337,10 +337,9 @@ double   g_deep_next[2]   = {0, 0};   // 各侧下一笔触发价（不利方向
 int      g_deep_cnt[2]    = {0, 0};   // 各侧已开深水笔数
 double   g_deep_peak[2]   = {0, 0};   // 各侧浮盈阶段记录的极值价（多侧最高Bid/空侧最低Ask），回撤止盈用
 bool     g_deep_was_profit[2] = {false, false}; // 该侧深水单是否曾进入整体浮盈（回撤止盈只认浮盈后回落）
+bool     g_deep_exit_tick[2]  = {false, false}; // 本 tick 刚止盈平仓的侧：当 tick 不再起手，防"平掉立刻又开"
 datetime g_deep_flat_since   = 0;     // 大单边方向消失的起算时刻（持续 DeepFlatPauseSec 秒才暂停开新单）
-int      g_deep_dir       = 0;        // 起手时认定的单边方向 +1 涨/-1 跌（决定逆势侧；0=未启动）
 long     g_deep_stop_day  = 0;        // 硬止损熔断当天（TimeCurrent 按日取整），当天不再启动任何深水单
-datetime g_deep_log_t     = 0;        // 深水补丁日志限频
 bool     g_panel_fold = false;        // 面板折叠状态（收起成一条标题栏，点「展开」还原）
 bool     g_guard_on   = true;         // 面板可切守卫
 datetime g_guard_log_t[2];            // 每个方向最近一次「守卫拦单」日志时刻（限频用）
@@ -1366,6 +1365,7 @@ double NextLot(const int side, const int count, const int layer = 0)
    {
       ulong t = PositionGetTicket(i);
       if(t == 0 || !IsMine(t)) continue;
+      if(IsChainTicket(t) || IsDeepTicket(t)) continue;   // 链单/深水单不占网格手数阶梯档位
       if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
       if(!PosInLayer(t, layer)) continue;              // 分层：二层开时只按二层持仓找档
       if(IsCatchUpPosition()) continue;                  // ★ 补仓单不计档
@@ -1755,6 +1755,44 @@ double DeepLots(const int side)
    return v;
 }
 
+// 该侧最后一笔深水单开仓价（重挂后据此重建锚点/下一触发价）
+double DeepLastOpenPrice(const int side)
+{
+   datetime newest = 0;
+   ulong    best   = 0;
+   double   open   = 0.0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong t = PositionGetTicket(i);
+      if(t == 0 || !IsMine(t) || !IsDeepTicket(t)) continue;
+      if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
+      datetime tm = (datetime)PositionGetInteger(POSITION_TIME);
+      if(tm > newest || (tm == newest && t > best))
+      {
+         newest = tm; best = t;
+         open = PositionGetDouble(POSITION_PRICE_OPEN);
+      }
+   }
+   return open;
+}
+
+// 该侧深水单均价（价格口径，美元）。均价止盈用它算价格距离，绕开美分/美元单位问题。
+double DeepAvgPrice(const int side)
+{
+   double lots = 0.0, sum = 0.0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong t = PositionGetTicket(i);
+      if(t == 0 || !IsMine(t) || !IsDeepTicket(t)) continue;
+      if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
+      double v = PositionGetDouble(POSITION_VOLUME);
+      lots += v;
+      sum  += PositionGetDouble(POSITION_PRICE_OPEN) * v;
+   }
+   if(lots <= 0.0) return 0.0;
+   return sum / lots;
+}
+
 // 开一笔深水单：无网格TP（出场由本模块统一管），备注★深，过滑点/新闻闸 + 保证金
 bool OpenDeepLot(const int side, const double lots, const int seq)
 {
@@ -1812,7 +1850,6 @@ int CloseDeepAll(const string reason, const int only_side = -1)
          g_deep_peak[s] = 0.0;
          g_deep_was_profit[s] = false;
       }
-      if(only_side < 0) g_deep_dir = 0;
    }
    return closed;
 }
@@ -2170,12 +2207,11 @@ void ManageDeepPatch()
                      bal - eq, bal, DeepStopPct);
          CloseDeepAll("硬止损当日熔断");
          g_deep_stop_day = day;
-         g_deep_dir = 0;
          return;
       }
    }
-   // 熔断当天：只做出场（上面已无深水单可平），不开新单
-   if(g_deep_stop_day == day) return;
+   // 熔断当天：出场照常（防平仓失败残留的单无人管理），只在下面开仓处拦截
+   bool fused_today = (g_deep_stop_day == day);
 
    // ---- 趋势方向（BigTrendScore 实时方向）与「消失持续确认」----
    int dir = 0;
@@ -2192,17 +2228,33 @@ void ManageDeepPatch()
    // ---- ② 每侧出场 ----
    for(int s = 0; s < 2; s++)
    {
+      g_deep_exit_tick[s] = false;                 // 每 tick 先清，平仓时才置位
       int cnt = DeepCountSide(s);
       g_deep_cnt[s] = cnt;
       if(cnt <= 0)
       {
          g_deep_was_profit[s] = false;
          g_deep_peak[s] = 0.0;
+         g_deep_anchor[s] = 0.0;
+         g_deep_next[s] = 0.0;
          continue;
+      }
+      // 重挂恢复：有存量深水单但锚点丢失 → 从最后一笔深水价重建锚点与下一触发价，
+      // 避免把已有深水单当"首次起手"、在原地按 DeepStartUSD 重复加仓。
+      if(g_deep_anchor[s] <= 0.0)
+      {
+         double last_deep = DeepLastOpenPrice(s);
+         if(last_deep > 0.0)
+         {
+            double step_sign = (s == SIDE_BUY) ? -1.0 : 1.0;
+            g_deep_anchor[s] = last_deep;                       // 锚点=最后一笔深水价 → need=Step
+            g_deep_next[s]   = last_deep + step_sign * DeepStepUSD;  // 下一笔在最后一笔±Step
+            PrintFormat("【深水补丁】重挂恢复：%s侧已有 %d 笔存量，锚点重建 %.*f，下一触发 %.*f",
+                        (s == SIDE_BUY ? "多" : "空"), cnt, _Digits, g_deep_anchor[s], _Digits, g_deep_next[s]);
+         }
       }
       double lots = DeepLots(s);
       double money = DeepProfitMoney(s);
-      double per_lot_money = (lots > 0.0 ? money / lots : 0.0);
 
       // 该侧有利方向的价格极值：多单取最高Bid，空单取最低Ask（初始为0，首帧建立）
       double px = (s == SIDE_BUY) ? bid : ask;
@@ -2218,11 +2270,20 @@ void ManageDeepPatch()
 
       bool exit = false;
       string why = "";
-      // 均价止盈（可选）：每手浮盈达标
-      if(DeepAvgTpUSD > 0.0 && per_lot_money >= DeepAvgTpUSD)
+      // 均价止盈（可选）：价格从深水均价朝有利方向走够 DeepAvgTpUSD 美元。
+      // 用价格距离而非 POSITION_PROFIT —— 后者是账户货币（美分账户会差100倍）。
+      if(DeepAvgTpUSD > 0.0)
       {
-         exit = true;
-         why = StringFormat("均价止盈（每手浮盈 %.2f≥%.2f美元）", per_lot_money, DeepAvgTpUSD);
+         double davg = DeepAvgPrice(s);
+         if(davg > 0.0)
+         {
+            double fav = (s == SIDE_BUY) ? (bid - davg) : (davg - ask);   // 有利方向价格距离（美元）
+            if(fav >= DeepAvgTpUSD)
+            {
+               exit = true;
+               why = StringFormat("均价止盈（价格距均价 %.2f≥%.2f美元）", fav, DeepAvgTpUSD);
+            }
+         }
       }
       // 回撤止盈：只在曾浮盈后，从有利极值回撤够 DeepRetraceUSD
       if(!exit && DeepRetraceUSD > 0.0 && g_deep_was_profit[s] && g_deep_peak[s] > 0.0)
@@ -2240,21 +2301,25 @@ void ManageDeepPatch()
          PrintFormat("【深水补丁】%s侧 %d 笔 %.2f 手，%s → 整批平",
                      (s == SIDE_BUY ? "多" : "空"), cnt, lots, why);
          CloseDeepAll(why, s);
+         g_deep_exit_tick[s] = true;               // 本 tick 不再起手，防平掉立刻又开
       }
    }
 
-   // ---- ③ 开新单：功能关 / 暂停去重 / 方向闸，任一命中都不开 ----
+   // ---- ③ 开新单：功能关 / 方向闸 ----
+   // 趋势消失 pause_new 只暂停「加仓」，不拦「首次起手」：
+   // 起手靠纯价格（涨跌 DeepStartUSD）触发，本身就是极端单边确认；黄金趋势判据偏弱，
+   // 拿它拦起手会让补丁形同虚设。趋势判据只用于「单边缓和后不再继续加深仓位」。
    if(!g_deep_on) return;
+   if(fused_today) return;                         // 今日硬止损熔断：不再开新深水单
    if(pause_new)
    {
       static datetime last_pause = 0;
       if(now - last_pause >= 60)
       {
          last_pause = now;
-         PrintFormat("【深水补丁】大单边方向消失已持续 %d 秒 → 暂停开新深水单（已有单照常出场）",
+         PrintFormat("【深水补丁】大单边方向消失已持续 %d 秒 → 暂停深水单加仓（首次起手仍按价格触发，已有单照常出场）",
                      (int)(now - g_deep_flat_since));
       }
-      return;
    }
    if(DeepMinScore > 0)
    {
@@ -2267,32 +2332,37 @@ void ManageDeepPatch()
    double lots = NormalizeLots(DeepLot);
    if(lots <= 0.0) return;
 
-   // 逐侧起手/加仓：锚点=该侧最后一笔网格单开仓价
+   // 逐侧起手/加仓：锚点=该侧最后一笔网格单开仓价，起手后固定不再变
    for(int s = 0; s < 2; s++)
    {
+      if(g_deep_exit_tick[s]) continue;            // 本 tick 刚止盈平仓 → 等下一 tick 再判断，防反复平开
       if(DeepMaxOrders > 0 && g_deep_cnt[s] >= DeepMaxOrders) continue;
-      double anchor = LastOrderOpenPrice(s, 0);   // 网格最后一单（已排除★深/★顺）
-      if(anchor <= 0.0) continue;                 // 该侧无网格单 → 不接（补丁依附网格深水区）
 
-      // 触发方向：多侧价格下跌逆行（ask 更低）；空侧价格上涨逆行（bid 更高）
+      // 首次起手（或重挂后锚点丢失）：取网格最后一单价作锚点。之后沿用 g_deep_anchor[s]，
+      // 不再每 tick 重取——否则网格中途加单会让锚点漂移、触发价错位。
+      bool first_start = (g_deep_cnt[s] == 0 || g_deep_anchor[s] <= 0.0);
+      // 趋势消失只暂停加仓，不拦首次起手
+      if(pause_new && !first_start) continue;
+
+      if(first_start)
+      {
+         double anchor0 = LastOrderOpenPrice(s, 0);   // 网格最后一单（已排除★深/★顺）
+         if(anchor0 <= 0.0) continue;                 // 该侧无网格单 → 不接（补丁依附网格深水区）
+         g_deep_anchor[s] = anchor0;
+         g_deep_next[s]   = 0.0;
+      }
+      double anchor = g_deep_anchor[s];               // 固定锚点：need/trigger/adverse 全用它
+
+      // 触发距离：起手=DeepStartUSD，加仓=下一触发价与锚点的距离
+      double need = (g_deep_next[s] > 0.0)
+                    ? MathAbs(g_deep_next[s] - anchor) : DeepStartUSD;
+      if(need <= 0.0) need = DeepStartUSD;
+
+      // 逆行量：多侧价格下跌（anchor-ask），空侧价格上涨（bid-anchor）
       double adverse = (s == SIDE_BUY) ? (anchor - ask) : (bid - anchor);
-      double need;
+      if(adverse < need) continue;                    // 还没走到触发价
 
-      if(g_deep_cnt[s] == 0 || g_deep_next[s] <= 0.0)
-      {
-         // 起手：从锚点逆行 DeepStartUSD
-         g_deep_anchor[s] = anchor;
-         g_deep_next[s] = anchor + ((s == SIDE_BUY) ? (-DeepStartUSD) : (DeepStartUSD));
-         need = DeepStartUSD;
-      }
-      else
-      {
-         need = g_deep_next[s] - g_deep_anchor[s];
-         if(need < 0.0) need = -need;
-      }
-
-      if(adverse < need) continue;               // 还没走到触发价
-      // 用实际价格触发价再确认一次，避免锚点抖动
+      // 触发价再确认一次（用固定锚点算），避免价格瞬间插针
       double trigger = (s == SIDE_BUY) ? (anchor - need) : (anchor + need);
       if(s == SIDE_BUY  && ask > trigger) continue;
       if(s == SIDE_SELL && bid < trigger) continue;
@@ -2301,9 +2371,8 @@ void ManageDeepPatch()
       if(OpenDeepLot(s, lots, seq))
       {
          g_deep_cnt[s] = seq;
-         g_deep_next[s] = g_deep_anchor[s] + ((s == SIDE_BUY)
+         g_deep_next[s] = anchor + ((s == SIDE_BUY)
                             ? (-(need + DeepStepUSD)) : (need + DeepStepUSD));
-         g_deep_dir = (s == SIDE_BUY) ? -1 : 1;   // 逆势侧=多 → 单边跌(-1)；逆势侧=空 → 单边涨(+1)
       }
    }
 }
@@ -4199,6 +4268,7 @@ bool CloseWorstPosition(const int side, const string reason)
    {
       ulong t = PositionGetTicket(i);
       if(t == 0 || !IsMine(t)) continue;
+      if(IsDeepTicket(t)) continue;                       // 深水单独立出场，不参与逆势减仓
       if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
       double p = PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
       if(worst == 0 || p < worst_p) { worst = t; worst_p = p; }
@@ -6012,7 +6082,6 @@ int OnInit()
    g_deep_on     = EnableDeepPatch;      // 深水补丁：取参数初值（默认关），面板按钮可切
    g_deep_stop_day = 0;
    g_deep_flat_since = 0;
-   g_deep_dir = 0;
    for(int s = 0; s < 2; s++)
    {
       g_deep_anchor[s] = 0.0; g_deep_next[s] = 0.0; g_deep_cnt[s] = 0;
@@ -6161,6 +6230,7 @@ void OnTimer()
    ManageBigTrendHalt();
    TrackHaltRelease();
    ManageOrderTrail();       // 没 tick 时停滞落袋也要走
+   ManageDeepPatch();        // 深水补丁出场（回撤止盈/硬止损）没 tick 时也要走；开仓受算法交易总闸约束
    UpdateTpLines();          // 算法交易关着时也要能清线/跟价
    UpdateNewsState();        // 没 tick 时也要推进新闻预警
    PanelUpdate();
@@ -6411,9 +6481,8 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
       g_deep_on = !g_deep_on;
       if(g_deep_on)
       {
-         // 开启时清掉旧的锚点/暂停状态，从当前持仓重新起算（已有深水单不动）
+         // 开启时清掉暂停状态，从当前持仓重新起算（已有深水单不动）
          g_deep_flat_since = 0;
-         g_deep_dir = 0;
          long today = (long)(TimeCurrent() / 86400);
          if(g_deep_stop_day == today) Print("【面板】深水补丁已开启（今日曾硬止损熔断，当天仍不会开新单，明日自动恢复）");
          else PrintFormat("【面板】深水补丁已开启：涨跌%.0f美元起手，每%.0f美元加1笔×%.2f手，单侧≤%d笔，回撤%.0f美元/硬止损%.0f%%",

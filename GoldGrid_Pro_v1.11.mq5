@@ -318,7 +318,6 @@ double   g_slip_last = 0.0;            // 最近一笔实际滑点（点，正=�
 double   g_slip_max  = 0.0;            // 本次运行最大不利滑点（点）
 int      g_slip_cnt  = 0;              // 已记录的成交笔数
 double   g_slip_sum  = 0.0;            // 滑点累计（用于算均值）
-datetime g_slip_log_t = 0;             // 滑点日志限频
 // === 经济新闻过滤（缓存日历，取不到数据自动降级不拦） ===
 datetime g_news_next    = 0;           // 下一个重要事件的公布时刻（服务器时间）
 string   g_news_title   = "";          // 下一个重要事件名（用于面板/日志）
@@ -3567,65 +3566,6 @@ bool GuardBlocksAdd(const int side)
    return false;
 }
 
-bool GuardBlocksFirst(const int side)
-{
-   if(AdverseLocked(side))              // 逆势硬锁：首单也拦
-   {
-      if(TimeCurrent() - g_adv_lock_log >= 30)
-      {
-         g_adv_lock_log = TimeCurrent();
-         PrintFormat("【逆势硬锁】拦%s首单：剩 %d 分钟", (side == SIDE_BUY ? "多" : "空"),
-                     (int)MathCeil((g_adv_lock_until[side] - TimeCurrent()) / 60.0));
-      }
-      return true;
-   }
-   if(InFreePass(side)) return false;   // 放行期：该侧未超 11 笔，首单拦截放行
-   if(!EnableBigTrendGuard || !g_guard_on || !g_big_on) return false;
-   if(TimeCurrent() < g_halt_manual) return false;   // 手动解除保护期内：分数层拦截全部放行
-   if(g_lock_until[side] > TimeCurrent()) return true;
-
-   // 峰值回撤转向：刚从高点回落时，逆势侧首单也别开
-   if(EnableReversal && g_rev_dir != 0 && DirOf(side) != g_rev_dir)
-   {
-      if(TimeCurrent() - g_rev_log_t >= 20)
-      {
-         g_rev_log_t = TimeCurrent();
-         PrintFormat("【回撤转向】停%s首单：现价从%s回撤 %.1f×ATR（现价 %.2f）",
-                     (side == SIDE_BUY ? "多单" : "空单"),
-                     (g_rev_dir < 0 ? "高点" : "低点"),
-                     MathMax(g_rev_dn, g_rev_up), Bid());
-      }
-      return true;
-   }
-
-   // 秒级急冲：首单也拦逆势方向，避免单边刚起头就逆着开第一单
-   if(FastBurstAgainst(side, FastBurstAtrMult))
-   {
-      if(TimeCurrent() - g_burst_log_t[side] >= 20)
-      {
-         g_burst_log_t[side] = TimeCurrent();
-         PrintFormat("【秒级预判】拦%s首单：近 %d 秒急%s %.1f×ATR（现价 %.2f）",
-                     (side == SIDE_BUY ? "多单" : "空单"), FastBurstSec,
-                     (g_burst_dir > 0 ? "涨" : "跌"), MathAbs(g_burst), Bid());
-      }
-      return true;
-   }
-
-   int dir = 0;
-   int sc  = BigTrendScore(dir);
-   if(dir != 0 && DirOf(side) != dir && sc >= GuardBlockFirstScore)
-   {
-      if(TimeCurrent() - g_guard_log_t[side] >= 60)
-      {
-         g_guard_log_t[side] = TimeCurrent();
-         PrintFormat("【守卫】停%s首单：单边%s %d/10 分（%s）",
-                     (side == SIDE_BUY ? "多单" : "空单"),
-                     (dir > 0 ? "上涨" : "下跌"), sc, FeatText());
-      }
-      return true;
-   }
-   return false;
-}
 
 //------------------------------------------------------------------
 // 急停快线：不看总分，直接判「是不是已经在直冲」。fd 输出触发方向
@@ -5393,23 +5333,6 @@ int TextH(const string s, const int size)
    return (int)h;
 }
 
-// v1.176：按像素宽度截断文字，末尾加省略号。固定左栏宽度后，个别超长行用它收尾，
-// 完整内容仍由 g_row_tip / 原文挂到悬停，不丢信息。
-string Ellipsize(const string s, const int size, const int maxw)
-{
-   if(maxw <= 0) return s;
-   if(TextW(s, size) <= maxw) return s;
-   int slen = StringLen(s);
-   int lo = 0, hi = slen, best = 0;
-   while(lo <= hi)
-   {
-      int mid = (lo + hi) / 2;
-      if(mid >= slen) { hi = mid - 1; continue; }
-      if(TextW(StringSubstr(s, 0, mid) + "…", size) <= maxw) { best = mid; lo = mid + 1; }
-      else hi = mid - 1;
-   }
-   return (best > 0 ? StringSubstr(s, 0, best) : "") + "…";
-}
 
 
 // 面板行缓冲：先攒行，最后统一排版

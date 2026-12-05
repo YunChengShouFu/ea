@@ -4,7 +4,7 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.170"
+#property version   "1.171"
 #property description "双向网格：参考EA引擎（38档手数阶梯 + 100/150点间隔 + 统一止盈线 + 即时重开）+ 大单边预测停单"
 
 #include <Trade\Trade.mqh>
@@ -36,8 +36,8 @@ input double GapAtrCap           = 2.0;          // 加仓间隔的ATR倍数上�
 
 input group "===== 手数阶梯（对齐参考EA 38档） ====="
 input string CustomLotsList     = "0.01,0.01,0.01,0.01,0.01,0.01,0.02,0.02,0.02,0.02,0.05,0.05,0.06,0.06,0.07,0.07,0.08,0.08,0.09,0.1,0.15,0.19,0.23,0.26,0.29,0.3,0.35,0.4,0.5,0.6,0.7,0.8,0.9,1.0,1.0,1.0,1.0,1.0"; // 逐笔手数列表（第1笔取第1个）
-input double MaxLotsPerSide     = 0.5;           // 单边累计手数上限（到顶即停加）
-input double MaxOrderLots       = 0.1;           // 单笔手数上限
+input double MaxLotsPerSide     = 1.0;           // 单边累计手数上限（到顶即停加）
+input double MaxOrderLots       = 0.2;           // 单笔手数上限
 
 input group "===== 加仓间隔 ====="
 input int    StageSwitchCount   = 15;            // 前 N 笔用间隔①，第 N+1 笔起用间隔②

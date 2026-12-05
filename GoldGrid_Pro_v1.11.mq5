@@ -4,7 +4,7 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.171"
+#property version   "1.172"
 #property description "双向网格：参考EA引擎（38档手数阶梯 + 100/150点间隔 + 统一止盈线 + 即时重开）+ 大单边预测停单"
 
 #include <Trade\Trade.mqh>
@@ -100,6 +100,17 @@ input int    TrendTrailStopPoints  = 200;         // 顺势链回撤保护：价
 input bool   TrendChainAuto        = true;        // 顺势链自动模式启动默认值（默认自动开）；运行时可用面板「顺势自动」按钮随时切换
 input int    TrendChainMaxOrders   = 8;           // 顺势链最多铺几笔（手数序列用完也提前结束；0=不限）
 input int    TrendChainMinScore    = 6;           // 顺势链启动最低大单边分数（6=实时升分后只停逆势首单+加仓档；7=要等到双向停单才起链）
+// --- 深水区回调补丁：极端单边（涨跌≥100美元）时用极轻仓、极大间隔逆势接单，赌均值回归；独立通道，不碰网格/顺势链 ---
+input bool   EnableDeepPatch       = false;       // 深水回调补丁总开关（默认关；需用时面板「深水补丁」按钮开启）
+input double DeepStartUSD          = 100.0;       // 起手门槛：价格从该侧最后一笔网格单逆行多少美元，开第1笔（默认100美元）
+input double DeepStepUSD           = 50.0;        // 加仓间隔：之后每再逆行多少美元加1笔（默认50美元）
+input double DeepLot               = 0.1;         // 深水单固定手数（默认0.1手；不跟网格阶梯，不受单边手数上限约束）
+input int    DeepMaxOrders         = 8;           // 单侧最多几笔深水单（0=不限；默认8笔=0.8手，防无限马丁）
+input double DeepAvgTpUSD          = 0.0;         // 均价止盈：深水单每手浮盈达多少美元 → 整批平（默认0=关，主用下面的回撤止盈）
+input double DeepRetraceUSD        = 50.0;        // 回撤止盈：浮盈后从该侧极值回撤多少美元 → 整批平（0=关）
+input double DeepStopPct           = 20.0;        // 硬止损：账户总浮亏≥余额该百分比 → 全平深水单并当日熔断（0=关）
+input int    DeepMinScore          = 0;           // 起手需大单边评分≥该值（0=不要求，纯价格驱动；默认0因黄金判据偏弱）
+input int    DeepFlatPauseSec      = 120;         // 趋势方向消失持续该秒数→暂停开新深水单（已有单照常管理；0=不暂停）
 // --- 补仓智能门控：单边结束后不再「一解除就无脑补」，必须三关全过才真补 ---
 input bool   EnableCatchUpSmart   = true;        // 补仓智能门控（推荐开：避免单边一结束就盲目补仓）
 input double CatchUpGapAtr        = 0.6;         // 关1 真缺口：停单极值偏离逆势最后一笔 ≥该倍数×ATR（没跳过档位就不补）
@@ -319,6 +330,17 @@ double   g_tc_extreme   = 0.0;        // 链内极值（顺势方向最远价）
 double   g_tc_lots[];                 // 本链手数序列（降序），启动时生成
 bool     g_tc_auto_on   = true;       // 自动模式运行时开关（OnInit 取 TrendChainAuto 初值，面板按钮可切）
 int      g_tc_auto_dir  = 0;          // 自动模式已为哪个方向起过链（+1/-1），方向反转或归零才重置
+// === 深水区回调补丁状态（独立第三通道） ===
+bool     g_deep_on       = false;     // 运行时开关（OnInit 取 EnableDeepPatch，默认关；面板按钮可切）
+double   g_deep_anchor[2] = {0, 0};   // 各侧锚点价：初次起手时该侧最后一笔网格单开仓价
+double   g_deep_next[2]   = {0, 0};   // 各侧下一笔触发价（不利方向；美元口径直接比价格）
+int      g_deep_cnt[2]    = {0, 0};   // 各侧已开深水笔数
+double   g_deep_peak[2]   = {0, 0};   // 各侧浮盈阶段记录的极值价（多侧最高Bid/空侧最低Ask），回撤止盈用
+bool     g_deep_was_profit[2] = {false, false}; // 该侧深水单是否曾进入整体浮盈（回撤止盈只认浮盈后回落）
+datetime g_deep_flat_since   = 0;     // 大单边方向消失的起算时刻（持续 DeepFlatPauseSec 秒才暂停开新单）
+int      g_deep_dir       = 0;        // 起手时认定的单边方向 +1 涨/-1 跌（决定逆势侧；0=未启动）
+long     g_deep_stop_day  = 0;        // 硬止损熔断当天（TimeCurrent 按日取整），当天不再启动任何深水单
+datetime g_deep_log_t     = 0;        // 深水补丁日志限频
 bool     g_panel_fold = false;        // 面板折叠状态（收起成一条标题栏，点「展开」还原）
 bool     g_guard_on   = true;         // 面板可切守卫
 datetime g_guard_log_t[2];            // 每个方向最近一次「守卫拦单」日志时刻（限频用）
@@ -507,7 +529,15 @@ bool IsChainTicket(const ulong ticket)
    return (StringFind(PositionGetString(POSITION_COMMENT), "★顺") >= 0);
 }
 
-// 统计网格持仓时排除链单（传 exclude_chain=false 可拿到含链单的全部笔数）
+// 深水补丁单：备注带「★深」标记。与网格/顺势链完全独立——不占网格阶梯、
+// 不进统一止盈线、不进网格手数上限，只受自己的回撤止盈/硬止损约束。
+bool IsDeepTicket(const ulong ticket)
+{
+   if(!PositionSelectByTicket(ticket)) return false;
+   return (StringFind(PositionGetString(POSITION_COMMENT), "★深") >= 0);
+}
+
+// 统计网格持仓时排除链单 + 深水单（传 include_special=true 可拿到含特殊单的全部笔数）
 int CountPositions(const int side, const bool exclude_chain = true)
 {
    int n = 0;
@@ -515,7 +545,7 @@ int CountPositions(const int side, const bool exclude_chain = true)
    {
       ulong t = PositionGetTicket(i);
       if(t == 0 || !IsMine(t)) continue;
-      if(exclude_chain && IsChainTicket(t)) continue;
+      if(exclude_chain && (IsChainTicket(t) || IsDeepTicket(t))) continue;
       if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
       n++;
    }
@@ -579,6 +609,7 @@ double SideLots(const int side)
    {
       ulong t = PositionGetTicket(i);
       if(t == 0 || !IsMine(t)) continue;
+      if(IsChainTicket(t) || IsDeepTicket(t)) continue;   // 链单/深水单不占网格手数上限
       if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
       v += PositionGetDouble(POSITION_VOLUME);
    }
@@ -592,6 +623,7 @@ double SideProfitMoney(const int side)
    {
       ulong t = PositionGetTicket(i);
       if(t == 0 || !IsMine(t)) continue;
+      if(IsChainTicket(t) || IsDeepTicket(t)) continue;   // 链单/深水单不进网格浮亏口径
       if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
       p += PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
    }
@@ -610,6 +642,7 @@ double SideAvgPrice(const int side)
    {
       ulong t = PositionGetTicket(i);
       if(t == 0 || !IsMine(t)) continue;
+      if(IsChainTicket(t) || IsDeepTicket(t)) continue;   // 链单/深水单不进网格均价
       if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
       double v = PositionGetDouble(POSITION_VOLUME);
       lots += v;
@@ -654,7 +687,7 @@ int CountL(const int side, const int layer)
    {
       ulong t = PositionGetTicket(i);
       if(t == 0 || !IsMine(t)) continue;
-      if(IsChainTicket(t)) continue;               // 链单不占网格阶梯
+      if(IsChainTicket(t) || IsDeepTicket(t)) continue;   // 链单/深水单不占网格阶梯
       if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
       if(!PosInLayer(t, layer)) continue;
       n++;
@@ -669,7 +702,7 @@ double AvgL(const int side, const int layer)
    {
       ulong t = PositionGetTicket(i);
       if(t == 0 || !IsMine(t)) continue;
-      if(IsChainTicket(t)) continue;               // 链单不进网格均价
+      if(IsChainTicket(t) || IsDeepTicket(t)) continue;   // 链单/深水单不进网格均价
       if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
       if(!PosInLayer(t, layer)) continue;
       double v = PositionGetDouble(POSITION_VOLUME);
@@ -687,6 +720,7 @@ double LotsL(const int side, const int layer)
    {
       ulong t = PositionGetTicket(i);
       if(t == 0 || !IsMine(t)) continue;
+      if(IsChainTicket(t) || IsDeepTicket(t)) continue;   // 链单/深水单不占网格手数
       if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
       if(!PosInLayer(t, layer)) continue;
       lots += PositionGetDouble(POSITION_VOLUME);
@@ -713,6 +747,7 @@ double LastOrderLossPoints(const int side, const int layer = 0)
    {
       ulong t = PositionGetTicket(i);
       if(t == 0 || !IsMine(t)) continue;
+      if(IsChainTicket(t) || IsDeepTicket(t)) continue;   // 只看网格最后一单
       if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
       if(!PosInLayer(t, layer)) continue;
       datetime tm = (datetime)PositionGetInteger(POSITION_TIME);
@@ -738,6 +773,7 @@ double LastOrderOpenPrice(const int side, const int layer = 0)
    {
       ulong t = PositionGetTicket(i);
       if(t == 0 || !IsMine(t)) continue;
+      if(IsChainTicket(t) || IsDeepTicket(t)) continue;   // 只看网格最后一单（深水锚点也用它）
       if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
       if(!PosInLayer(t, layer)) continue;
       datetime tm = (datetime)PositionGetInteger(POSITION_TIME);
@@ -903,7 +939,7 @@ int ManageOrderTrail()
       if(tk == 0 || !PositionSelectByTicket(tk)) continue;
       if(PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
       if(!ManageAllMagics && (ulong)PositionGetInteger(POSITION_MAGIC) != (ulong)MagicNumber) continue;
-      if(IsChainTicket(tk)) continue;              // 链单走自己的逐单TP+回撤保护，不参与动态止盈
+      if(IsChainTicket(tk) || IsDeepTicket(tk)) continue;  // 链单/深水单走自己的出场，不参与动态止盈
 
       ENUM_POSITION_TYPE type = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
       int    side = (type == POSITION_TYPE_BUY ? SIDE_BUY : SIDE_SELL);
@@ -973,6 +1009,7 @@ int CloseLayer(const int side, const int layer, const string reason)
    {
       ulong t = PositionGetTicket(i);
       if(t == 0 || !IsMine(t)) continue;
+      if(IsDeepTicket(t)) continue;                       // 深水单独立出场，不被网格层平仓带走
       if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
       if(!PosInLayer(t, layer)) continue;
       profit += PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
@@ -1121,7 +1158,7 @@ void UpdateLayerTP(const int side, const int layer)
    {
       ulong t = PositionGetTicket(i);
       if(t == 0 || !IsMine(t)) continue;
-      if(IsChainTicket(t)) continue;                    // 链单有自己的逐单TP，不被统一止盈线覆盖
+      if(IsChainTicket(t) || IsDeepTicket(t)) continue;  // 链单/深水单有自己的出场，不被统一止盈线覆盖
       if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
       if(!PosInLayer(t, layer)) continue;
       double cur = PositionGetDouble(POSITION_TP);
@@ -1155,7 +1192,7 @@ void UpdatePerOrderTP(const int side, const int layer)
    {
       ulong t = PositionGetTicket(i);
       if(t == 0 || !IsMine(t)) continue;
-      if(IsChainTicket(t)) continue;                    // 链单有自己的逐单TP，不参与网格逐单止盈
+      if(IsChainTicket(t) || IsDeepTicket(t)) continue;  // 链单/深水单有自己的逐单TP，不参与网格逐单止盈
       if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
       if(!PosInLayer(t, layer)) continue;
       int n = ArraySize(tks);
@@ -1259,6 +1296,7 @@ void FlattenAllTP()
       {
          ulong t = PositionGetTicket(i);
          if(t == 0 || !IsMine(t)) continue;
+         if(IsDeepTicket(t)) continue;                       // 深水单独立出场，不摊平到网格止盈线
          if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
          if(MathAbs(PositionGetDouble(POSITION_TP) - tp) <= _Point * 0.5) { changed++; continue; }
          if(!trade.PositionModify(t, 0.0, tp))
@@ -1668,6 +1706,118 @@ void ManualCatchUp()
 }
 
 //==================================================================
+// 深水区回调补丁（独立第三通道）
+//   涨跌≥DeepStartUSD 时，往逆势侧开极轻仓（0.1手）、极大间隔（50美元）的接单，
+//   赌极端单边后的均值回归。与网格/顺势链完全隔离：不占网格阶梯/手数上限/均价/止盈线。
+//   出场：① 均价止盈（每手浮盈≥DeepAvgTpUSD）② 回撤止盈（浮盈后从极值回撤 DeepRetraceUSD）
+//        ③ 硬止损（账户总浮亏≥余额×DeepStopPct%，全平深水单+当日熔断）
+//   默认关：需用时面板「深水补丁」按钮开启。
+//==================================================================
+int DeepCountSide(const int side)
+{
+   int n = 0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong t = PositionGetTicket(i);
+      if(t == 0 || !IsMine(t) || !IsDeepTicket(t)) continue;
+      if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
+      n++;
+   }
+   return n;
+}
+
+int DeepCountAll() { return DeepCountSide(SIDE_BUY) + DeepCountSide(SIDE_SELL); }
+
+// 该侧深水单浮盈金额（含 swap）
+double DeepProfitMoney(const int side)
+{
+   double p = 0.0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong t = PositionGetTicket(i);
+      if(t == 0 || !IsMine(t) || !IsDeepTicket(t)) continue;
+      if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
+      p += PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
+   }
+   return p;
+}
+
+double DeepLots(const int side)
+{
+   double v = 0.0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong t = PositionGetTicket(i);
+      if(t == 0 || !IsMine(t) || !IsDeepTicket(t)) continue;
+      if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
+      v += PositionGetDouble(POSITION_VOLUME);
+   }
+   return v;
+}
+
+// 开一笔深水单：无网格TP（出场由本模块统一管），备注★深，过滑点/新闻闸 + 保证金
+bool OpenDeepLot(const int side, const double lots, const int seq)
+{
+   if(SlipPauseBlocks()) return false;
+   if(NewsBlocksOpen())  return false;
+   if(!MarginOK(side, lots)) return false;
+   string tag = StringFormat("★深%s%d★", (side == SIDE_BUY ? "多" : "空"), seq);
+   string cmt = OrderComment + "|" + tag;
+   bool ok = false;
+   double req_price = (side == SIDE_BUY) ? Ask() : Bid();
+   if(side == SIDE_BUY) ok = trade.Buy(lots, _Symbol, 0.0, 0.0, 0.0, cmt);
+   else                 ok = trade.Sell(lots, _Symbol, 0.0, 0.0, 0.0, cmt);
+   if(ok)
+   {
+      RecordSlippage(side, req_price, "深水补丁");
+      PrintFormat("【深水补丁】第%d笔 %s %.2f 手 @%.*f（%s）", seq,
+                  (side == SIDE_BUY ? "开多" : "开空"), lots, _Digits, req_price, cmt);
+   }
+   else
+   {
+      static datetime last_fail = 0;
+      if(TimeCurrent() - last_fail >= 10)
+      {
+         last_fail = TimeCurrent();
+         PrintFormat("【深水补丁】第%d笔下单失败 ret=%d %s", seq,
+                     trade.ResultRetcode(), trade.ResultRetcodeDescription());
+      }
+   }
+   return ok;
+}
+
+// 平掉深水单：only_side=-1 平两侧，否则只平指定侧
+int CloseDeepAll(const string reason, const int only_side = -1)
+{
+   int closed = 0;
+   double profit = 0.0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong t = PositionGetTicket(i);
+      if(t == 0 || !IsMine(t) || !IsDeepTicket(t)) continue;
+      int s = ((int)PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY) ? SIDE_BUY : SIDE_SELL;
+      if(only_side >= 0 && s != only_side) continue;
+      profit += PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
+      if(trade.PositionClose(t)) closed++;
+   }
+   if(closed > 0)
+   {
+      PrintFormat("【深水补丁·%s】平掉 %d 笔深水单，盈亏 %.2f", reason, closed, profit);
+      for(int s = 0; s < 2; s++)
+      {
+         if(only_side >= 0 && s != only_side) continue;
+         g_deep_cnt[s] = 0;
+         g_deep_next[s] = 0.0;
+         g_deep_anchor[s] = 0.0;
+         g_deep_peak[s] = 0.0;
+         g_deep_was_profit[s] = false;
+      }
+      if(only_side < 0) g_deep_dir = 0;
+   }
+   return closed;
+}
+
+//==================================================================
 // 顺势链：从「逆势最后手数」起，沿手数阶梯往回退，铺一条递减手数的顺势单链
 //   逆势侧 = 浮亏金额更深的一侧（被套侧）；顺势侧 = 另一侧。
 //   手数序列 = g_lots 中所有 ≤ 起点手数的档位，降序去重（0.05→0.02→0.01）。
@@ -1685,7 +1835,7 @@ double AdverseLastLot(const int side)
    for(int i = PositionsTotal() - 1; i >= 0; i--)
    {
       ulong t = PositionGetTicket(i);
-      if(t == 0 || !IsMine(t) || IsChainTicket(t)) continue;
+      if(t == 0 || !IsMine(t) || IsChainTicket(t) || IsDeepTicket(t)) continue;
       if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
       datetime tm = (datetime)PositionGetInteger(POSITION_TIME);
       if(tm >= best_tm)
@@ -1992,6 +2142,172 @@ void ManageTrendChain()
    g_tc_next_px = (g_tc_side == SIDE_BUY) ? bid : ask;
 }
 
+//==================================================================
+// 深水补丁主逻辑（每 tick）：
+//   ① 账户级硬止损（最高优先）：总浮亏≥余额×DeepStopPct% → 全平深水单 + 当日熔断
+//   ② 每侧出场：均价止盈 / 回撤止盈（只认浮盈后回落）
+//   ③ 每侧起手/加仓：价格从锚点逆行够 DeepStartUSD 起手，之后每 DeepStepUSD 加一笔
+//      锚点 = 该侧最后一笔网格单开仓价；趋势方向消失持续确认 → 暂停开新单（已有单照常出场）
+//==================================================================
+void ManageDeepPatch()
+{
+   // 没有深水单且功能关闭 → 完全不做事（默认态，零开销）
+   if(!g_deep_on && DeepCountAll() == 0) return;
+
+   datetime now = TimeCurrent();
+   double bid = Bid(), ask = Ask();
+   if(bid <= 0.0 || ask <= 0.0) return;
+   long day = (long)(now / 86400);
+
+   // ---- ① 账户级硬止损：全平深水单 + 当日熔断 ----
+   if(DeepStopPct > 0.0 && DeepCountAll() > 0)
+   {
+      double bal = AccountInfoDouble(ACCOUNT_BALANCE);
+      double eq  = AccountInfoDouble(ACCOUNT_EQUITY);
+      if(bal > 0.0 && eq <= bal * (1.0 - DeepStopPct / 100.0))
+      {
+         PrintFormat("【深水补丁·硬止损】账户浮亏 %.0f≥余额 %.0f×%.0f%% → 全平深水单，今日熔断",
+                     bal - eq, bal, DeepStopPct);
+         CloseDeepAll("硬止损当日熔断");
+         g_deep_stop_day = day;
+         g_deep_dir = 0;
+         return;
+      }
+   }
+   // 熔断当天：只做出场（上面已无深水单可平），不开新单
+   if(g_deep_stop_day == day) return;
+
+   // ---- 趋势方向（BigTrendScore 实时方向）与「消失持续确认」----
+   int dir = 0;
+   BigTrendScore(dir);
+   bool dir_gone = (dir == 0);
+   if(dir_gone)
+   {
+      if(g_deep_flat_since == 0) g_deep_flat_since = now;
+   }
+   else g_deep_flat_since = 0;
+   bool pause_new = (DeepFlatPauseSec > 0 && g_deep_flat_since > 0 &&
+                     now - g_deep_flat_since >= DeepFlatPauseSec);
+
+   // ---- ② 每侧出场 ----
+   for(int s = 0; s < 2; s++)
+   {
+      int cnt = DeepCountSide(s);
+      g_deep_cnt[s] = cnt;
+      if(cnt <= 0)
+      {
+         g_deep_was_profit[s] = false;
+         g_deep_peak[s] = 0.0;
+         continue;
+      }
+      double lots = DeepLots(s);
+      double money = DeepProfitMoney(s);
+      double per_lot_money = (lots > 0.0 ? money / lots : 0.0);
+
+      // 该侧有利方向的价格极值：多单取最高Bid，空单取最低Ask（初始为0，首帧建立）
+      double px = (s == SIDE_BUY) ? bid : ask;
+      if(s == SIDE_BUY)
+      {
+         if(g_deep_peak[s] <= 0.0 || px > g_deep_peak[s]) g_deep_peak[s] = px;
+      }
+      else
+      {
+         if(g_deep_peak[s] <= 0.0 || px < g_deep_peak[s]) g_deep_peak[s] = px;
+      }
+      if(money > 0.0) g_deep_was_profit[s] = true;
+
+      bool exit = false;
+      string why = "";
+      // 均价止盈（可选）：每手浮盈达标
+      if(DeepAvgTpUSD > 0.0 && per_lot_money >= DeepAvgTpUSD)
+      {
+         exit = true;
+         why = StringFormat("均价止盈（每手浮盈 %.2f≥%.2f美元）", per_lot_money, DeepAvgTpUSD);
+      }
+      // 回撤止盈：只在曾浮盈后，从有利极值回撤够 DeepRetraceUSD
+      if(!exit && DeepRetraceUSD > 0.0 && g_deep_was_profit[s] && g_deep_peak[s] > 0.0)
+      {
+         double retrace = (s == SIDE_BUY) ? (g_deep_peak[s] - bid) : (ask - g_deep_peak[s]);
+         if(retrace >= DeepRetraceUSD)
+         {
+            exit = true;
+            why = StringFormat("回撤止盈（极值 %.*f 回撤 %.2f≥%.2f美元）",
+                               _Digits, g_deep_peak[s], retrace, DeepRetraceUSD);
+         }
+      }
+      if(exit)
+      {
+         PrintFormat("【深水补丁】%s侧 %d 笔 %.2f 手，%s → 整批平",
+                     (s == SIDE_BUY ? "多" : "空"), cnt, lots, why);
+         CloseDeepAll(why, s);
+      }
+   }
+
+   // ---- ③ 开新单：功能关 / 暂停去重 / 方向闸，任一命中都不开 ----
+   if(!g_deep_on) return;
+   if(pause_new)
+   {
+      static datetime last_pause = 0;
+      if(now - last_pause >= 60)
+      {
+         last_pause = now;
+         PrintFormat("【深水补丁】大单边方向消失已持续 %d 秒 → 暂停开新深水单（已有单照常出场）",
+                     (int)(now - g_deep_flat_since));
+      }
+      return;
+   }
+   if(DeepMinScore > 0)
+   {
+      int d2 = 0;
+      int sc = BigTrendScore(d2);
+      if(d2 == 0 || sc < DeepMinScore) return;
+   }
+   if(!TerminalInfoInteger(TERMINAL_TRADE_ALLOWED)) return;
+
+   double lots = NormalizeLots(DeepLot);
+   if(lots <= 0.0) return;
+
+   // 逐侧起手/加仓：锚点=该侧最后一笔网格单开仓价
+   for(int s = 0; s < 2; s++)
+   {
+      if(DeepMaxOrders > 0 && g_deep_cnt[s] >= DeepMaxOrders) continue;
+      double anchor = LastOrderOpenPrice(s, 0);   // 网格最后一单（已排除★深/★顺）
+      if(anchor <= 0.0) continue;                 // 该侧无网格单 → 不接（补丁依附网格深水区）
+
+      // 触发方向：多侧价格下跌逆行（ask 更低）；空侧价格上涨逆行（bid 更高）
+      double adverse = (s == SIDE_BUY) ? (anchor - ask) : (bid - anchor);
+      double need;
+
+      if(g_deep_cnt[s] == 0 || g_deep_next[s] <= 0.0)
+      {
+         // 起手：从锚点逆行 DeepStartUSD
+         g_deep_anchor[s] = anchor;
+         g_deep_next[s] = anchor + ((s == SIDE_BUY) ? (-DeepStartUSD) : (DeepStartUSD));
+         need = DeepStartUSD;
+      }
+      else
+      {
+         need = g_deep_next[s] - g_deep_anchor[s];
+         if(need < 0.0) need = -need;
+      }
+
+      if(adverse < need) continue;               // 还没走到触发价
+      // 用实际价格触发价再确认一次，避免锚点抖动
+      double trigger = (s == SIDE_BUY) ? (anchor - need) : (anchor + need);
+      if(s == SIDE_BUY  && ask > trigger) continue;
+      if(s == SIDE_SELL && bid < trigger) continue;
+
+      int seq = g_deep_cnt[s] + 1;
+      if(OpenDeepLot(s, lots, seq))
+      {
+         g_deep_cnt[s] = seq;
+         g_deep_next[s] = g_deep_anchor[s] + ((s == SIDE_BUY)
+                            ? (-(need + DeepStepUSD)) : (need + DeepStepUSD));
+         g_deep_dir = (s == SIDE_BUY) ? -1 : 1;   // 逆势侧=多 → 单边跌(-1)；逆势侧=空 → 单边涨(+1)
+      }
+   }
+}
+
 bool CloseSide(const int side, const string reason)
 {
    int    closed = 0;
@@ -2001,6 +2317,7 @@ bool CloseSide(const int side, const string reason)
    {
       ulong t = PositionGetTicket(i);
       if(t == 0 || !IsMine(t)) continue;
+      if(IsDeepTicket(t)) continue;                       // 深水单独立出场，网格平仓/手动平仓不带走它
       if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
       profit += PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
       lots   += PositionGetDouble(POSITION_VOLUME);
@@ -4999,7 +5316,7 @@ void PanelUpdate(const bool force = false)
          ObjectDelete(0, "GP_R"  + IntegerToString(i));
          ObjectDelete(0, "GP_SP" + IntegerToString(i));
       }
-      for(int i = 1; i <= 18; i++) ObjectDelete(0, "GP_BN" + IntegerToString(i));
+      for(int i = 1; i <= 29; i++) ObjectDelete(0, "GP_BN" + IntegerToString(i));
 
       // 精简趋势状态：折叠后一眼看到单边方向，配色与展开面板一致（涨红跌绿）
       string ftxt;
@@ -5297,6 +5614,30 @@ void PanelUpdate(const bool force = false)
                           (g_tc_auto_on ? "开" : "关")),
              CLR_UP, 10, false);
 
+   // 深水补丁状态：常显（默认关也让用户看得见），开时显示各侧笔数与下一触发价
+   {
+      string dtx;
+      color dc = CLR_DIM;
+      int dcnt = DeepCountAll();
+      if(!g_deep_on && dcnt == 0)
+         dtx = "深水补丁：关（点「深水补丁」按钮开启；极端单边逆势轻仓接回调）";
+      else
+      {
+         string pause = "";
+         long today = (long)(TimeCurrent() / 86400);
+         if(g_deep_stop_day == today) pause = " · 今日已熔断（停开）";
+         else if(DeepFlatPauseSec > 0 && g_deep_flat_since > 0 &&
+                 TimeCurrent() - g_deep_flat_since >= DeepFlatPauseSec)
+            pause = " · 趋势消失暂停开新单";
+         dtx = StringFormat("深水补丁：%s · 多%d/空%d笔（上限%d/侧）· 回撤%.0f美元平 · 起手涨跌%.0f/每%.0f加一笔%s",
+                            (g_deep_on ? "开" : "关(仅管存量)"),
+                            DeepCountSide(SIDE_BUY), DeepCountSide(SIDE_SELL), DeepMaxOrders,
+                            DeepRetraceUSD, DeepStartUSD, DeepStepUSD, pause);
+         dc = (g_deep_stop_day == today) ? CLR_STOP : (g_deep_on ? CLR_WARN : CLR_DIM);
+      }
+      RowAdd(t, c, f, sp, n, dtx, dc, 10, false);
+   }
+
    RowAdd(t, c, f, sp, n,
           StringFormat("第二层：%s",
                        (g_l2_on ? "开（新单进二层·阶梯重爬·独立止盈；关闭即并回一层摊平）"
@@ -5427,14 +5768,15 @@ void PanelUpdate(const bool force = false)
    }
 
    // 按钮行：按最宽文案算等宽按钮，一行 3 个，放不下的换到下一行
-   string btxt[28] = {"暂停开单", "平多单", "平空单", "全部平仓",
+   string btxt[29] = {"暂停开单", "平多单", "平空单", "全部平仓",
                       (TrailAny() ? "动态止盈·开" : "动态止盈·关"), "解除停单", "停多单", "停空单",
                       "动态止盈·多单", "动态止盈·空单", "多上限+0.1", "多上限-0.1", "空上限+0.1", "空上限-0.1",
                       "恢复守卫", "扩距·开", "逆势禁令·开", "第二层·开", "趋势预警·开", "趋势状态机·开", "大单边·开", "慢趋势·开", "健康度·开", "衰竭·开",
                       "补仓1笔", (g_freepass_limit_on ? "11单限制·开" : "11单限制·关"),
-                      "止盈摊平", (g_tc_auto_on ? "顺势自动·开" : "顺势自动·关")};
+                      "止盈摊平", (g_tc_auto_on ? "顺势自动·开" : "顺势自动·关"),
+                      (g_deep_on ? "深水补丁·开" : "深水补丁·关")};
    int blw = 0;
-   for(int i = 0; i < 28; i++) blw = MathMax(blw, TextW(btxt[i], 10));
+   for(int i = 0; i < 29; i++) blw = MathMax(blw, TextW(btxt[i], 10));
    int btn_total = 2 * (blw + 26) + 8;   // 右上角按钮列：两列
 
    int cw  = (int)ChartGetInteger(0, CHART_WIDTH_IN_PIXELS);
@@ -5462,7 +5804,7 @@ void PanelUpdate(const bool force = false)
 
       int rows_h = 0;
       for(int i = 0; i < n; i++) rows_h += rh[i];
-      int btn_h = 14 * 28 + 4;                      // 右上角按钮列高：14 行 × 28
+      int btn_h = 15 * 28 + 4;                      // 右上角按钮列高：15 行 × 28（含深水补丁按钮）
       w = textw + btn_total + pad * 3;              // 左信息栏 + 右按钮列
       h = pad + 10 + 26 + MathMax(rows_h, btn_h) + pad;
 
@@ -5576,6 +5918,8 @@ void PanelUpdate(const bool force = false)
    UI_Button("GP_BN27", bx_l, by+13*vst,   bw, bh, "止盈摊平", C'58,44,26', CLR_WARN);
    UI_Button("GP_BN28", bx_r, by+13*vst,   bw, bh, (g_tc_auto_on ? "顺势自动·开" : "顺势自动·关"),
              g_tc_auto_on ? C'42,48,60' : C'70,52,26', g_tc_auto_on ? CLR_DIM : CLR_WARN);
+   UI_Button("GP_BN29", bx_l, by+14*vst,   bw, bh, (g_deep_on ? "深水补丁·开" : "深水补丁·关"),
+             g_deep_on ? C'42,48,60' : C'48,36,36', g_deep_on ? CLR_DIM : CLR_WARN);
 
 // 收起按钮：面板右上角（标题行右端），与折叠态共用 GP_FOLD 对象
    ObjectDelete(0, "GP_FOLD_R");      // 清掉折叠态残留的标签
@@ -5665,6 +6009,18 @@ int OnInit()
    PrintFormat("手数序列（前14笔）：%s", ladd);
    g_expand_deep = ExpandSpacingWhenDeep;
    g_tc_auto_on  = TrendChainAuto;       // 顺势链自动模式：取参数初值，之后走面板按钮
+   g_deep_on     = EnableDeepPatch;      // 深水补丁：取参数初值（默认关），面板按钮可切
+   g_deep_stop_day = 0;
+   g_deep_flat_since = 0;
+   g_deep_dir = 0;
+   for(int s = 0; s < 2; s++)
+   {
+      g_deep_anchor[s] = 0.0; g_deep_next[s] = 0.0; g_deep_cnt[s] = 0;
+      g_deep_peak[s] = 0.0; g_deep_was_profit[s] = false;
+   }
+   PrintFormat("深水补丁：%s（面板「深水补丁」按钮切换）· 起手涨跌%.0f美元/每%.0f美元加1笔×%.2f手 · 单侧≤%d笔 · 回撤止盈%.0f美元 · 硬止损余额%.0f%%当日熔断",
+               (EnableDeepPatch ? "开" : "关"), DeepStartUSD, DeepStepUSD, DeepLot,
+               DeepMaxOrders, DeepRetraceUSD, DeepStopPct);
    g_cap_side[0] = MaxLotsPerSide;
    g_cap_side[1] = MaxLotsPerSide;
    PrintFormat("单边上限 %.2f 手（面板 ±0.1 按钮可按侧调整），单边最多 %d 笔", MaxLotsPerSide, MaxPositionsPerSide);
@@ -5776,6 +6132,7 @@ void OnTick()
    ManageSide(SIDE_BUY);
    ManageSide(SIDE_SELL);
    ManageTrendChain();       // 顺势链：自动模式启动 + 回撤保护 + 按间隔铺下一笔
+   ManageDeepPatch();        // 深水补丁：极端单边逆势轻仓接回调（默认关，面板按钮开启）
    ManageOrderTrail();       // 动态止盈·追踪档：逐单记峰值、回落/停滞落袋
    UpdateTpLines();          // 多/空止盈线跟均价走
    UpdateNewsState();        // 新闻状态/预警：面板与开仓闸共用同一份最新状态
@@ -6047,6 +6404,25 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
       if(!g_tc_auto_on) g_tc_auto_dir = 0;
       PrintFormat("【面板】顺势链自动模式 %s：%s", (g_tc_auto_on ? "开启" : "关闭"),
                   (g_tc_auto_on ? "单边方向明确且分数≥6时自动起一条顺势链（不必等7分双向停；同方向只起一次）" : "顺势链已停用（手动启动按钮已移除，需要请打开自动模式）"));
+   }
+
+   else if(sparam == "GP_BN29")
+   {
+      g_deep_on = !g_deep_on;
+      if(g_deep_on)
+      {
+         // 开启时清掉旧的锚点/暂停状态，从当前持仓重新起算（已有深水单不动）
+         g_deep_flat_since = 0;
+         g_deep_dir = 0;
+         long today = (long)(TimeCurrent() / 86400);
+         if(g_deep_stop_day == today) Print("【面板】深水补丁已开启（今日曾硬止损熔断，当天仍不会开新单，明日自动恢复）");
+         else PrintFormat("【面板】深水补丁已开启：涨跌%.0f美元起手，每%.0f美元加1笔×%.2f手，单侧≤%d笔，回撤%.0f美元/硬止损%.0f%%",
+                          DeepStartUSD, DeepStepUSD, DeepLot, DeepMaxOrders, DeepRetraceUSD, DeepStopPct);
+      }
+      else
+      {
+         Print("【面板】深水补丁已关闭：不再开新深水单，已有深水单仍按自己的出场规则管理（回撤止盈/硬止损）");
+      }
    }
 
    else if(sparam == "GP_BN11" || sparam == "GP_BN12" || sparam == "GP_BN13" || sparam == "GP_BN14")

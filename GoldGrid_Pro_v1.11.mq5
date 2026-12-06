@@ -273,7 +273,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.198"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.199"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -321,6 +321,7 @@ bool     g_ex_on      = true;          // 趋势衰竭开关（面板按钮）�
 bool     g_l2_on      = false;         // 第二层开关（面板按钮）：开=新单进二层独立网格/独立止盈；关=二层并回一层摊平
 bool     g_freepass_limit_on = false;  // 12单限制开关（面板按钮）：默认关=≤12单放行不受趋势限制；开=≤12单也要过趋势闸门
 bool     g_haltpri_on = true;          // 单边优先开关（面板按钮）：默认开=大单边急停压过12单放行，禁逆势开仓
+bool     g_detail_folded = true;       // v1.199 明细折叠（面板按钮 GP_BN35）：默认折叠=隐藏开关/风控两段明细；点按钮展开。只折文字不折按钮
 // === 滑点检测 + 超阈暂停 ===
 datetime g_slip_pause_until = 0;       // 滑点超阈后的开仓暂停截止时刻（只停开新仓）
 double   g_slip_last = 0.0;            // 最近一笔实际滑点（点，正=对己不利）
@@ -5996,6 +5997,9 @@ void PanelUpdate(const bool force = false)
    }
    swTxt += StringFormat("12单限制%s · 单边优先%s · 顺势自动%s", (g_freepass_limit_on ? "开" : "关"),
                          (g_haltpri_on ? "开" : "关"), (g_tc_auto_on ? "开" : "关"));
+   // v1.199 明细折叠：记下开关段起点。折叠时把 n 回退到这里 → 开关段+风控段文字全不画；
+   // 异常态行（暂停/停侧/熔断）与下方按钮区在其后攒行，不受影响。只折文字，不折按钮。
+   int detail_start_n = n;
    // v1.182：开关明细全部直接铺开（取消抽屉），摘要行做分组标题
    RowAdd(t, c, f, sp, n, swTxt, CLR_KEY, 10, false, swTip);
    RowAddLines(t, c, f, sp, n, swTip, CLR_DIM, 9);
@@ -6155,6 +6159,9 @@ void PanelUpdate(const bool force = false)
           (g_slip_pause_until > TimeCurrent() || g_news_hit ? CLR_STOP : CLR_KEY), 10, false, riskTip);
    RowAddLines(t, c, f, sp, n, riskTip, CLR_DIM, 9);
 
+   // v1.199 明细折叠：折叠时 n 回退到开关段起点 → 这两段文字整段不显示，按钮区照常绘制。
+   if(g_detail_folded) n = detail_start_n;
+
    // 异常态单独一行，确保暂停/停侧/熔断不会被埋在长行里
    {
       string alarmTxt = "", alarmTip = "";
@@ -6190,7 +6197,7 @@ void PanelUpdate(const bool force = false)
    // v1.177：左栏宽度固定为「最长模板行」实测宽度——既不省略内容、按钮横坐标也不漂移。
    // 按钮改一竖后省出的横向空间全部让给左栏，常见长行都能完整显示。
    string twRef[4] = {
-      "黄金网格 Pro v1.198 | 点差 99999 | 余额 999999999 净值 999999999 | 浮盈 -99999.99",
+      "黄金网格 Pro v1.199 | 点差 99999 | 余额 999999999 净值 999999999 | 浮盈 -99999.99",
       "新闻过滤：⛔2026-12-05 14:00 美国非农就业人数（30分钟后，前15/后15分停）",
       "逆势下单拦截：⛔多单 · 硬锁剩1200秒（首单/加仓全拦）",
       "深水补丁：开(仅管存量) · 多8/空8笔(上限8/侧) · 回撤50美元平 · 起手涨跌100/每50加一笔"
@@ -6202,7 +6209,7 @@ void PanelUpdate(const bool force = false)
 
    // v1.182：按钮全部显示、移到信息区下方横排。宽度由信息区决定，不再为右侧按钮列留空间。
    // 按钮宽取所有文案最大宽度，保证一行内等宽、不裁字
-   string btxt[33] = {"暂停开单", "平多单", "平空单", "全部平仓",
+   string btxt[35] = {"暂停开单", "平多单", "平空单", "全部平仓",
                       (TrailAny() ? "动态止盈·开" : "动态止盈·关"), "解除停单", "停多单", "停空单",
                       "动态止盈·多单", "动态止盈·空单", "多上限+0.1", "多上限-0.1", "空上限+0.1", "空上限-0.1",
                       "恢复守卫", (g_expand_deep ? "扩距·开" : "扩距·关"), "逆势禁令·开", "第二层·开", "趋势预警·开", "趋势状态机·开", "大单边·开", "慢趋势·开", "健康度·开", "衰竭·开",
@@ -6211,9 +6218,10 @@ void PanelUpdate(const bool force = false)
                       (g_deep_on ? "深水补丁·开" : "深水补丁·关"),
                       "多单追单对冲", "空单追单对冲",
                       (g_hedge_auto[SIDE_BUY]  ? "多单追单对冲自动·开" : "多单追单对冲自动·关"),
-                      (g_hedge_auto[SIDE_SELL] ? "空单追单对冲自动·开" : "空单追单对冲自动·关")};
+                      (g_hedge_auto[SIDE_SELL] ? "空单追单对冲自动·开" : "空单追单对冲自动·关"),
+                      (g_detail_folded ? "明细·展开" : "明细·收起"), ""};
    int blw = 0;
-   for(int i = 0; i < 33; i++) blw = MathMax(blw, TextW(btxt[i], 10));
+   for(int i = 0; i < 35; i++) blw = MathMax(blw, TextW(btxt[i], 10));
    int btn_bw = blw + 20;                 // 单个按钮宽度
    if(btn_bw < 92) btn_bw = 92;
 
@@ -6251,7 +6259,7 @@ void PanelUpdate(const bool force = false)
       int btn_cols = (inner + 6) / (btn_bw + 6);        // 每行能放的按钮数（含 6px 间隙）
       if(btn_cols < 1) btn_cols = 1;
       if(btn_cols > 6) btn_cols = 6;                    // 最多 6 列，避免面板过宽
-      int btn_rows = (29 + btn_cols - 1) / btn_cols;    // 29 个按钮共几行
+      int btn_rows = (35 + btn_cols - 1) / btn_cols;    // 35 个按钮共几行
       int btn_area_h = 8 + btn_rows * 28;               // 按钮区高（上方留 8px 间隙）
       h = pad + 10 + 26 + rows_h + btn_area_h + pad;
 
@@ -6321,9 +6329,9 @@ void PanelUpdate(const bool force = false)
    if(btn_cols > 6) btn_cols = 6;
    int by  = cy + 8;                                   // 信息区最后一行下方 8px 开始
 
-   // 34 个按钮按网格绘制；UI_Button 内部统一配色，颜色参数被忽略
-   int    bnum[34] = {1,2,3,4,6,16,7,8,5,25,26,30,28,29,9,10,11,12,13,14,17,18,19,20,21,22,23,24,15,27,31,32,33,34};
-   string btxt2[34] = {g_paused ? "继续开单" : "暂停开单", "平多单", "平空单", "全部平仓",
+   // 35 个按钮按网格绘制；UI_Button 内部统一配色，颜色参数被忽略
+   int    bnum[35] = {1,2,3,4,6,16,7,8,5,25,26,30,28,29,9,10,11,12,13,14,17,18,19,20,21,22,23,24,15,27,31,32,33,34,35};
+   string btxt2[35] = {g_paused ? "继续开单" : "暂停开单", "平多单", "平空单", "全部平仓",
                        "解除停单", "恢复守卫", "停多单", "停空单",
                        (TrailAny() ? "动态止盈·开" : "动态止盈·关"), "补仓1笔",
                        (g_freepass_limit_on ? "12单限制·开" : "12单限制·关"),
@@ -6336,8 +6344,9 @@ void PanelUpdate(const bool force = false)
                        "大单边·开", "慢趋势·开", "健康度·开", "衰竭·开", (g_expand_deep ? "扩距·开" : "扩距·关"), "止盈摊平",
                        "多单追单对冲", "空单追单对冲",
                        (g_hedge_auto[SIDE_BUY]  ? "多单追单对冲自动·开" : "多单追单对冲自动·关"),
-                       (g_hedge_auto[SIDE_SELL] ? "空单追单对冲自动·开" : "空单追单对冲自动·关")};
-   for(int i = 0; i < 34; i++)
+                       (g_hedge_auto[SIDE_SELL] ? "空单追单对冲自动·开" : "空单追单对冲自动·关"),
+                       (g_detail_folded ? "明细·展开" : "明细·收起")};
+   for(int i = 0; i < 35; i++)
    {
       int col = i % btn_cols;
       int row = i / btn_cols;
@@ -6883,6 +6892,13 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
    {
       g_hedge_auto[SIDE_SELL] = !g_hedge_auto[SIDE_SELL];
       PrintFormat("【面板】%s空单自动对冲（每 tick 检查，净额≥$0.05）", g_hedge_auto[SIDE_SELL] ? "开启" : "关闭");
+   }
+
+   else if(sparam == "GP_BN35")
+   {
+      // v1.199 明细折叠：只折开关/风控两段文字，按钮区始终保留
+      g_detail_folded = !g_detail_folded;
+      PrintFormat("【面板】状态明细已%s（开关/风控文字，按钮区不受影响）", g_detail_folded ? "折叠收起" : "展开显示");
    }
 
    else if(sparam == "GP_BN11" || sparam == "GP_BN12" || sparam == "GP_BN13" || sparam == "GP_BN14")

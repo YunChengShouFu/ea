@@ -275,7 +275,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.208"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.209"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -5797,12 +5797,13 @@ void PanelUpdate(const bool force = false)
    string headTip = "模式：" + modeTip + "\n点差：" + IntegerToString((int)spread) + " 点"
                     + "\n余额：" + DoubleToString(bal, 0) + "\n净值：" + DoubleToString(eq, 0)
                     + "\n浮动盈亏：" + SignText(fl) + "\n今日已落袋：" + todayTxt + "（平仓汇总×倍率，北京" + IntegerToString(TodayCutHour) + "点切日，含手续费/库存费）";
-   // v1.208：今日数字挪到首行最左边，任何右侧裁切都影响不到它
-   string headLine = "今日 " + todayTxt + " | 黄金网格 Pro " EA_VER
-                     + " | 点差 " + IntegerToString((int)spread)
+   // v1.209：首行恢复原长度（v1.208 把今日塞进首行导致右侧浮盈被图表边界裁掉）
+   string headLine = "黄金网格 Pro " EA_VER " | 点差 " + IntegerToString((int)spread)
                      + " | 余额 " + DoubleToString(bal, 0) + " 净值 " + DoubleToString(eq, 0)
                      + " | 浮盈 " + SignText(fl);
    RowAdd(t, c, f, sp, n, headLine, flc, 10, false, headTip);
+   // v1.209：今日已落袋单独占一行，紧跟首行，用醒目色完整显示（整数分拼接，不依赖浮点格式化）
+   RowAdd(t, c, f, sp, n, "今日已落袋 " + todayTxt, CLR_KEY, 10, false, headTip);
    // v1.180：全单模式不再单独占行显示（用户嫌醒目黄字碍眼）；非全单模式仍显示魔术号
    if(!ManageAllMagics)
       RowAdd(t, c, f, sp, n, "仅本EA · 魔术号 " + IntegerToString(MagicNumber),
@@ -6263,14 +6264,15 @@ void PanelUpdate(const bool force = false)
 
    // v1.177：左栏宽度固定为「最长模板行」实测宽度——既不省略内容、按钮横坐标也不漂移。
    // 按钮改一竖后省出的横向空间全部让给左栏，常见长行都能完整显示。
-   string twRef[4] = {
-      "今日 -99999999.99 | 黄金网格 Pro v1.208 | 点差 99999 | 余额 999999999 净值 999999999 | 浮盈 -99999.99",
+   string twRef[5] = {
+      "黄金网格 Pro v1.209 | 点差 99999 | 余额 999999999 净值 999999999 | 浮盈 -99999.99",
+      "今日已落袋 -99999999.99",
       "新闻过滤：⛔2026-12-05 14:00 美国非农就业人数（30分钟后，前15/后15分停）",
       "逆势下单拦截：⛔多单 · 硬锁剩1200秒（首单/加仓全拦）",
       "深水补丁：开(仅管存量) · 多8/空8笔(上限8/侧) · 回撤50美元平 · 起手涨跌100/每50加一笔"
    };
    int textw = 0;
-   for(int ri = 0; ri < 4; ri++) textw = MathMax(textw, TextW(twRef[ri], PanelFontSize));
+   for(int ri = 0; ri < 5; ri++) textw = MathMax(textw, TextW(twRef[ri], PanelFontSize));
    textw += 16;
    if(textw < 320) textw = 320;
 

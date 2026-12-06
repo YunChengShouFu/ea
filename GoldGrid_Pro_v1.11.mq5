@@ -110,6 +110,10 @@ input int    RushTpPoints          = 100;         // 追势单止盈点数（100
 input int    RushMaxPerDay         = 3;           // 北京时间每天最多几笔（0=不限；按北京时间 00:00 重置，重挂不清零）
 input int    RushDayShiftHours     = 0;           // 北京时间日相对本机日的平移小时（本机已是北京时间→填0；跑在UTC机器→填8）
 input int    RushMinScore          = 6;           // v1.191 追势单评分底线：急停触发时实时评分须≥该值才追（6=只追强单边；0=关闭退回旧行为。注意会挡掉大部分M15快线急停）
+// --- v1.206 今日已落袋（面板首行）口径 ---
+input group "===== 今日已落袋（面板首行） ====="
+input int    TodayCutHour          = 7;            // 切日时刻（北京时间几点，默认7=DPrime 美区0点冬令时口径；夏令时改6）
+input double TodayPnlScale         = 100.0;        // 显示倍率（成交单原始值若为美元→美分填100；若原始已是美分填1）
 // --- 深水区回调补丁：极端单边（涨跌≥100美元）时用极轻仓、极大间隔逆势接单，赌均值回归；独立通道，不碰网格/顺势链 ---
 input bool   EnableDeepPatch       = false;       // 深水回调补丁总开关（默认关；需用时面板「深水补丁」按钮开启）
 input double DeepStartUSD          = 100.0;       // 起手门槛：价格从该侧最后一笔网格单逆行多少美元，开第1笔（默认100美元）
@@ -271,7 +275,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.205"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.206"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -3838,14 +3842,19 @@ int BeijingDay()
 }
 
 //==================================================================
-// v1.205 今日已落袋：改为「今日成交单汇总法」（原 v1.203 余额差法基线不准）。
-//   口径：北京时间今日 0 点起，所有【平仓类成交】的 profit + swap + commission 之和。
-//         = 当日已落袋的净盈亏（含手续费/库存费），不含当前持仓浮盈。
-//   与 DPrime「今日盈亏」口径对齐；不受重挂 EA、出入金影响。
-//   时间戳：deals 的 DEAL_TIME 是服务器时间，用 (TimeLocal-TimeCurrent) 偏移
-//           换回北京时间日再判断，与 BeijingDay() 同口径。
-//   性能：每秒最多重算一次（PanelUpdate 每 tick 都调），避免反复遍历历史。
+// v1.206 今日已落袋：切日时刻 + 显示倍率做成参数（对齐 DPrime）。
+//   口径：以「北京时间 TodayCutHour 点」为日界，所有平仓成交的
+//         profit + swap + commission 之和 × TodayPnlScale。
+//   - TodayCutHour=7 对齐 DPrime 美区 0 点(冬令时)口径；夏令时改 6。
+//   - TodayPnlScale=100 把成交单原始值放大成美分；若原始已是美分填 1。
+//   - 不受重挂 EA、出入金影响；每秒最多重算一次。
 //==================================================================
+int TodayCutDay(const datetime bj_time)
+{
+   // 北京时间时间戳往前推 TodayCutHour 小时再取日号 → 日界落在当天那个钟点
+   return (int)(((long)bj_time - (long)TodayCutHour * 3600) / 86400);
+}
+
 double TodayRealizedPnL()
 {
    static datetime last_calc  = 0;
@@ -3854,11 +3863,12 @@ double TodayRealizedPnL()
    if(now_srv != 0 && now_srv - last_calc < 1) return cached_pnl;   // 每秒算一次
    last_calc = (last_calc == 0 ? now_srv : now_srv);
 
-   // 服务器时间 → 北京时间日：加上 (本机-服务器) 偏移再取日号
+   // 服务器时间 → 北京时间：加 (本机-服务器) 偏移 + 时区平移
    long   offset = (long)TimeLocal() - (long)TimeCurrent();
-   int    day    = BeijingDay();
+   long   bjnow  = (long)now_srv + offset + (long)RushDayShiftHours * 3600;
+   int    day    = TodayCutDay((datetime)bjnow);
 
-   // 取最近 2 天历史（服务器时间口径），逐笔再按北京时间日过滤，覆盖跨日边界
+   // 取最近 2 天历史（服务器时间口径），逐笔再按北京时间日界过滤，覆盖跨日边界
    datetime from = (datetime)((long)now_srv - 2 * 86400);
    datetime to   = (datetime)((long)now_srv + 60);
    if(!HistorySelect(from, to)) { cached_pnl = 0.0; return cached_pnl; }
@@ -3872,9 +3882,10 @@ double TodayRealizedPnL()
       // 只统计交易类成交（BUY/SELL），排除入金 BALANCE / 赠金 CREDIT
       long dtype = HistoryDealGetInteger(ticket, DEAL_TYPE);
       if(dtype != DEAL_TYPE_BUY && dtype != DEAL_TYPE_SELL) continue;
-      // 北京时间日过滤
+      // 北京时间日界过滤（TodayCutHour 点切日）
       datetime dt = (datetime)HistoryDealGetInteger(ticket, DEAL_TIME);
-      int d = (int)(((long)dt + offset + (long)RushDayShiftHours * 3600) / 86400);
+      long   bjt  = (long)dt + offset + (long)RushDayShiftHours * 3600;
+      int d = TodayCutDay((datetime)bjt);
       if(d != day) continue;
       double p = HistoryDealGetDouble(ticket, DEAL_PROFIT);
       double s = HistoryDealGetDouble(ticket, DEAL_SWAP);
@@ -3883,6 +3894,7 @@ double TodayRealizedPnL()
       if(MathIsValidNumber(s)) sum += s;
       if(MathIsValidNumber(c)) sum += c;
    }
+   sum *= TodayPnlScale;
    cached_pnl = (MathIsValidNumber(sum) ? sum : 0.0);
    return cached_pnl;
 }
@@ -5755,11 +5767,11 @@ void PanelUpdate(const bool force = false)
 
    // v1.174：基础信息压成 2 行，完整明细挂悬停，避免为 5 个短行各留一行高度
    string modeTip = ManageAllMagics ? "全单模式：手动单也管" : ("仅本EA单 · 魔术号 " + IntegerToString(MagicNumber));
-   double todayPnl = TodayRealizedPnL();     // v1.205 今日已落袋（今日成交单汇总，北京时间日归零）
+   double todayPnl = TodayRealizedPnL();     // v1.206 今日已落袋（成交单汇总×倍率，TodayCutHour 切日）
    string todayTxt = (MathIsValidNumber(todayPnl) ? SignText(todayPnl) : "+0.00");
    string headTip = "模式：" + modeTip + "\n点差：" + IntegerToString((int)spread) + " 点"
                     + "\n余额：" + DoubleToString(bal, 0) + "\n净值：" + DoubleToString(eq, 0)
-                    + "\n浮动盈亏：" + SignText(fl) + "\n今日已落袋：" + todayTxt + "（今日平仓单汇总，含手续费/库存费）";
+                    + "\n浮动盈亏：" + SignText(fl) + "\n今日已落袋：" + todayTxt + "（平仓汇总×倍率，北京" + IntegerToString(TodayCutHour) + "点切日，含手续费/库存费）";
    // v1.204：字符串拼接，避免 StringFormat 遇到异常数值静默输出空串导致「今日」后空白
    string headLine = "黄金网格 Pro " EA_VER " | 点差 " + IntegerToString((int)spread)
                      + " | 余额 " + DoubleToString(bal, 0) + " 净值 " + DoubleToString(eq, 0)
@@ -6226,7 +6238,7 @@ void PanelUpdate(const bool force = false)
    // v1.177：左栏宽度固定为「最长模板行」实测宽度——既不省略内容、按钮横坐标也不漂移。
    // 按钮改一竖后省出的横向空间全部让给左栏，常见长行都能完整显示。
    string twRef[4] = {
-      "黄金网格 Pro v1.205 | 点差 99999 | 余额 999999999 净值 999999999 | 浮盈 -99999.99 | 今日 -99999.99",
+      "黄金网格 Pro v1.206 | 点差 99999 | 余额 999999999 净值 999999999 | 浮盈 -99999.99 | 今日 -99999.99",
       "新闻过滤：⛔2026-12-05 14:00 美国非农就业人数（30分钟后，前15/后15分停）",
       "逆势下单拦截：⛔多单 · 硬锁剩1200秒（首单/加仓全拦）",
       "深水补丁：开(仅管存量) · 多8/空8笔(上限8/侧) · 回撤50美元平 · 起手涨跌100/每50加一笔"

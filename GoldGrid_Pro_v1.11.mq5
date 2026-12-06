@@ -273,7 +273,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.195"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.196"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -1477,16 +1477,17 @@ bool HedgePairClose(const int side, const double min_net = 0.0)
 
 //==================================================================
 // v1.194 自动对冲：每次 tick 调用。默认关，面板按钮切换开/关。
-//   撞车跳过：急停/平静确认期(g_halt_until) 或 逆势硬锁(AdverseLocked) 期间不动手，
-//   避免和 EA 自己的停单/平仓逻辑抢同一批仓位；下一 tick 恢复检查。
+//   撞车跳过：只在真急停/平静确认期(g_halt_until)期间不动手，下一 tick 恢复检查。
+//   v1.196：移除逆势硬锁(AdverseLocked)闸——硬锁是拦开单的，不该挡对冲平仓；
+//   否则「多单多→硬锁→不准对冲→多单更多」死锁，净额再正也平不掉。
 //   门槛：净额 ≥ 0.05（账户货币，美分账户=5美分）才动手，在 HedgePairClose 内判断。
 //   不设冷却（用户拍板：纯每次 tick，符合条件就连续解，直到凑不够 $0.05）。
 //==================================================================
 void AutoHedgeTick()
 {
    if(!g_hedge_auto[SIDE_BUY] && !g_hedge_auto[SIDE_SELL]) return;
-   if(g_halt_until > TimeCurrent()) return;                       // 急停/平静期
-   if(AdverseLocked(SIDE_BUY) || AdverseLocked(SIDE_SELL)) return; // 逆势硬锁
+   if(g_halt_until > TimeCurrent()) return;                       // 真急停/平静期才跳过
+   // v1.196：不再因逆势硬锁跳过（硬锁只拦开单；拦对冲会造成死锁）
 
    if(g_hedge_auto[SIDE_BUY])  HedgePairClose(SIDE_BUY,  0.05);
    if(g_hedge_auto[SIDE_SELL]) HedgePairClose(SIDE_SELL, 0.05);
@@ -6189,7 +6190,7 @@ void PanelUpdate(const bool force = false)
    // v1.177：左栏宽度固定为「最长模板行」实测宽度——既不省略内容、按钮横坐标也不漂移。
    // 按钮改一竖后省出的横向空间全部让给左栏，常见长行都能完整显示。
    string twRef[4] = {
-      "黄金网格 Pro v1.195 | 点差 99999 | 余额 999999999 净值 999999999 | 浮盈 -99999.99",
+      "黄金网格 Pro v1.196 | 点差 99999 | 余额 999999999 净值 999999999 | 浮盈 -99999.99",
       "新闻过滤：⛔2026-12-05 14:00 美国非农就业人数（30分钟后，前15/后15分停）",
       "逆势下单拦截：⛔多单 · 硬锁剩1200秒（首单/加仓全拦）",
       "深水补丁：开(仅管存量) · 多8/空8笔(上限8/侧) · 回撤50美元平 · 起手涨跌100/每50加一笔"

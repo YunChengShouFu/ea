@@ -275,7 +275,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.207"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.208"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -3893,13 +3893,13 @@ double TodayRealizedPnL()
       double p = HistoryDealGetDouble(ticket, DEAL_PROFIT);
       double s = HistoryDealGetDouble(ticket, DEAL_SWAP);
       double c = HistoryDealGetDouble(ticket, DEAL_COMMISSION);
-      if(MathIsValidNumber(p) && MathAbs(p) < 1.0e12) sum += p;
-      if(MathIsValidNumber(s) && MathAbs(s) < 1.0e12) sum += s;
-      if(MathIsValidNumber(c) && MathAbs(c) < 1.0e12) sum += c;
+      if(p == p && MathAbs(p) < 1.0e12) sum += p;   // v1.208：x==x 自检 NaN，比 MathIsValidNumber 更可靠
+      if(s == s && MathAbs(s) < 1.0e12) sum += s;
+      if(c == c && MathAbs(c) < 1.0e12) sum += c;
    }
    sum *= TodayPnlScale;
    // 最终兜底：非有限数 / 天文数字一律归零，绝不让坏值流到面板字符串
-   if(!MathIsValidNumber(sum) || MathAbs(sum) > 1.0e12)
+   if(sum != sum || MathAbs(sum) > 1.0e12)
    {
       static bool warned = false;
       if(!warned)
@@ -5781,19 +5781,27 @@ void PanelUpdate(const bool force = false)
 
    // v1.174：基础信息压成 2 行，完整明细挂悬停，避免为 5 个短行各留一行高度
    string modeTip = ManageAllMagics ? "全单模式：手动单也管" : ("仅本EA单 · 魔术号 " + IntegerToString(MagicNumber));
-   // v1.207：今日已落袋（成交单汇总×倍率，TodayCutHour 切日）。
-   //         不再用 StringFormat("%+.*f")——异常 double 会输出残缺串（「今日 +」后面空白）。
-   //         改用 DoubleToString + 纯拼接，坏值一律先钳成 0。
+   // v1.208：今日已落袋（成交单汇总×倍率，TodayCutHour 切日）。
+   //   实测 v1.207 在两个终端表现不同（一个显示「-27」正常、一个显示「+」后空白），
+   //   说明 DoubleToString/StringFormat 遇到特殊 double 会静默返回空串/残缺串。
+   //   这里彻底不依赖浮点格式化：先 x==x 自检 NaN + 钳位，再用整数分手工拼两位小数。
    double todayPnl = TodayRealizedPnL();
-   if(!MathIsValidNumber(todayPnl) || MathAbs(todayPnl) > 1.0e12) todayPnl = 0.0;
-   string todayTxt = (todayPnl >= 0.0 ? "+" : "") + DoubleToString(todayPnl, 2);
+   if(todayPnl != todayPnl || MathAbs(todayPnl) > 1.0e12) todayPnl = 0.0;
+   long   todayCent = (long)MathRound(todayPnl * 100.0);       // 转成整数分，杜绝格式化
+   bool   todayNeg  = (todayCent < 0);
+   if(todayNeg) todayCent = -todayCent;
+   long   ti = todayCent / 100;                                // 整数部分
+   int    td = (int)(todayCent % 100);                         // 小数部分 0..99
+   string todayTxt = (todayNeg ? "-" : "+") + IntegerToString(ti)
+                     + "." + (td < 10 ? "0" : "") + IntegerToString(td);
    string headTip = "模式：" + modeTip + "\n点差：" + IntegerToString((int)spread) + " 点"
                     + "\n余额：" + DoubleToString(bal, 0) + "\n净值：" + DoubleToString(eq, 0)
                     + "\n浮动盈亏：" + SignText(fl) + "\n今日已落袋：" + todayTxt + "（平仓汇总×倍率，北京" + IntegerToString(TodayCutHour) + "点切日，含手续费/库存费）";
-   // v1.204：字符串拼接，避免 StringFormat 遇到异常数值静默输出空串导致「今日」后空白
-   string headLine = "黄金网格 Pro " EA_VER " | 点差 " + IntegerToString((int)spread)
+   // v1.208：今日数字挪到首行最左边，任何右侧裁切都影响不到它
+   string headLine = "今日 " + todayTxt + " | 黄金网格 Pro " EA_VER
+                     + " | 点差 " + IntegerToString((int)spread)
                      + " | 余额 " + DoubleToString(bal, 0) + " 净值 " + DoubleToString(eq, 0)
-                     + " | 浮盈 " + SignText(fl) + " | 今日 " + todayTxt;
+                     + " | 浮盈 " + SignText(fl);
    RowAdd(t, c, f, sp, n, headLine, flc, 10, false, headTip);
    // v1.180：全单模式不再单独占行显示（用户嫌醒目黄字碍眼）；非全单模式仍显示魔术号
    if(!ManageAllMagics)
@@ -6256,7 +6264,7 @@ void PanelUpdate(const bool force = false)
    // v1.177：左栏宽度固定为「最长模板行」实测宽度——既不省略内容、按钮横坐标也不漂移。
    // 按钮改一竖后省出的横向空间全部让给左栏，常见长行都能完整显示。
    string twRef[4] = {
-      "黄金网格 Pro v1.207 | 点差 99999 | 余额 999999999 净值 999999999 | 浮盈 -99999.99 | 今日 -99999.99",
+      "今日 -99999999.99 | 黄金网格 Pro v1.208 | 点差 99999 | 余额 999999999 净值 999999999 | 浮盈 -99999.99",
       "新闻过滤：⛔2026-12-05 14:00 美国非农就业人数（30分钟后，前15/后15分停）",
       "逆势下单拦截：⛔多单 · 硬锁剩1200秒（首单/加仓全拦）",
       "深水补丁：开(仅管存量) · 多8/空8笔(上限8/侧) · 回撤50美元平 · 起手涨跌100/每50加一笔"

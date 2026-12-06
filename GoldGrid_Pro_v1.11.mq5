@@ -20,9 +20,7 @@ input string OrderComment       = "GoldGridPro"; // 订单注释
 input int    SlippagePoints     = 30;            // 允许滑点（点）
 input int    MaxPositionsPerSide = 40;           // 单边最大笔数
 input int    L2MaxCount          = 0;            // 第二层：单边笔数上限（0=不限）
-input bool   L2UseHaltDir        = true;         // 第二层：实时单边预测方向闸（M5动量：涨只开多/跌只开空）
-input int    L2DirBars           = 6;            // 第二层预测：M5 净位移回看根数
-input double L2DirDispAtr        = 0.5;          // 第二层预测：净位移阈值（×M15 ATR）
+// v1.201：二层独立的 M5 动量预测(L2UseHaltDir/L2DirBars/L2DirDispAtr)已删除——二层改走一层全套趋势闸
 input double L2GapPoints         = 100.0;        // 第二层：固定加仓间隔（点）
 input int    FastStopMinScore    = 50;           // M15直冲急停：最低总分 0-100（50=5/10，0=不校验）
 // --- 实时强信号升分：收盘判据滞后时，把回撤转向/慢趋势/秒级急冲的幅度折算进大单边评分 ---
@@ -273,7 +271,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.200"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.201"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -371,33 +369,7 @@ datetime g_halt_until = 0;            // 全局停单截止时间（分数持续
 datetime g_halt_from  = 0;            // 本轮停单最后一次「高分」时刻
 int      g_halt_dir   = 0;            // 触发方向 +1 涨 / -1 跌
 
-// 二层实时单边预测：M5 净位移 + EMA21 斜率同向 → 有方向；每 tick 重算，方向翻转立即生效。
-// 独立于大单边急停的粘性状态（急停方向要等回撤+平静确认才清零，不适合做实时预测）。
-int L2LiveDir()
-{
-   if(!g_l2_on || !L2UseHaltDir) return 0;
-   double atr = BufValue(g_h_atr15_f, 0, 0);
-   if(atr <= 0.0) return 0;
-   double e1 = BufValue(g_h_ema21_m5, 0, 1);
-   double e3 = BufValue(g_h_ema21_m5, 0, 3);
-   if(e1 <= 0.0 || e3 <= 0.0) return 0;
-   double c0 = iClose(_Symbol, PERIOD_M5, 0);
-   double cN = iClose(_Symbol, PERIOD_M5, L2DirBars);
-   if(c0 <= 0.0 || cN <= 0.0) return 0;
-   double net   = c0 - cN;          // 最近 L2DirBars 根 M5 净位移
-   double slope = e1 - e3;          // M5 EMA21 近 3 根斜率
-   if(net > 0.0 && slope > 0.0 && net >= L2DirDispAtr * atr)  return  1;
-   if(net < 0.0 && slope < 0.0 && -net >= L2DirDispAtr * atr) return -1;
-   return 0;
-}
-
-// 二层单边预测方向闸：预测上涨只开多/下跌只开空（首单/加仓一起拦），震荡双向照常
-bool L2DirBlocked(const int side)
-{
-   int d = L2LiveDir();
-   if(d == 0) return false;
-   return (side == SIDE_BUY && d < 0) || (side == SIDE_SELL && d > 0);
-}
+// v1.201：二层独立的 M5 动量预测(L2LiveDir/L2DirBlocked)已删除——二层改走一层全套趋势闸与大单边逻辑。
 int      g_halt_score = 0;            // 触发时的分数（面板显示用）
 int      g_halt_kind  = 0;            // 0=分数停单 1=M15 直冲急停 2=多空冲突急停
 int      g_halt_feat  = 0;            // 冲突急停触发时的单向判据数
@@ -5169,13 +5141,14 @@ bool CanOpenNew(const int side, const bool l2first = false)
       }
       return false;
    }
-   if(!l2first && HaltBlocksSide(side)) return false;   // 大单边急停：二层不适用      // 大单边：只停逆势侧，顺势照常
-   if(!l2first && SlowTrendAgainst(side)) return false;    // 慢趋势：累计位移大、效率高 → 不逆势（首单/加仓/补仓一起拦）
-   if(!l2first && TrendHealthAgainst(side)) return false;  // 趋势健康度：结构健康（创新高/回撤浅/斜率不衰）→ 不逆势
-   if(!l2first && ExBlocksFirst(side)) return false;   // 趋势衰竭≥4：解除旧趋势——其首单也停（反转另行确认，不自动反手）
-   if(!l2first && TsmBlocksOldDir(side)) return false;    // 状态机S4：旧趋势方向停止追单，等待新方向确认
-   if(!l2first && TsmTrendCapBlock(side)) return false;   // 状态机S3：顺势侧触顶（最大手数/最大笔数）
-   if(!l2first && TwBlocksFirst(side)) return false;       // 趋势二级预警：禁逆势首单（一级只禁加仓）
+   // v1.201：一层/二层统一走全套趋势闸（去掉 l2first 豁免）；只停逆势侧，顺势照常
+   if(HaltBlocksSide(side)) return false;                 // 大单边急停/逆势硬锁
+   if(SlowTrendAgainst(side)) return false;               // 慢趋势：累计位移大、效率高 → 不逆势
+   if(TrendHealthAgainst(side)) return false;             // 趋势健康度：结构健康 → 不逆势
+   if(ExBlocksFirst(side)) return false;                  // 趋势衰竭≥4：解除旧趋势，首单也停
+   if(TsmBlocksOldDir(side)) return false;                // 状态机S4：旧趋势方向停止追单
+   if(TsmTrendCapBlock(side)) return false;               // 状态机S3：顺势侧触顶
+   if(TwBlocksFirst(side)) return false;                  // 趋势二级预警：禁逆势首单
 
    // 守卫依赖的 H1/H4/M15 历史：不足时先主动请求补数据（CopyRates 会触发终端后台下载），
    // 只有「真不够判断」才拦；介于软硬阈值之间时降级放行（新终端补历史期间也能正常跑）。
@@ -5261,14 +5234,15 @@ string CanOpenDetail(const int side, const bool l2first)
 {
    if(!TerminalInfoInteger(TERMINAL_TRADE_ALLOWED))
       return "算法交易未开（工具栏点绿 / Ctrl+E）";
-   if(!l2first && HaltBlocksSide(side))
+   // v1.201：趋势闸一层/二层统一（去掉 l2first 豁免）；数据/时段/点差底线仍保留二层豁免，与 CanOpenNew 同口径
+   if(HaltBlocksSide(side))
       return StringFormat("大单边停该侧（%s）", (g_halt_dir > 0 ? "单边上涨→停空" : "单边下跌→停多"));
-   if(!l2first && SlowTrendAgainst(side))       return "慢趋势禁逆势";
-   if(!l2first && TrendHealthAgainst(side))     return "趋势健康禁逆势";
-   if(!l2first && ExBlocksFirst(side))          return "趋势衰竭禁该向首单";
-   if(!l2first && TsmBlocksOldDir(side))        return "状态机S4禁追旧向";
-   if(!l2first && TsmTrendCapBlock(side))       return "顺势限额触顶（手数/笔数）";
-   if(!l2first && TwBlocksFirst(side))
+   if(SlowTrendAgainst(side))       return "慢趋势禁逆势";
+   if(TrendHealthAgainst(side))     return "趋势健康禁逆势";
+   if(ExBlocksFirst(side))          return "趋势衰竭禁该向首单";
+   if(TsmBlocksOldDir(side))        return "状态机S4禁追旧向";
+   if(TsmTrendCapBlock(side))       return "顺势限额触顶（手数/笔数）";
+   if(TwBlocksFirst(side))
       return StringFormat("趋势预警二级 %d/%d 指%s（大单边已同向确认）", g_tw_cnt, TwLevel2Count,
                           (g_tw_dir > 0 ? "涨" : "跌"));
    int b15 = Bars(_Symbol, PERIOD_M15), b1 = Bars(_Symbol, PERIOD_H1), b4 = Bars(_Symbol, PERIOD_H4);
@@ -5300,26 +5274,25 @@ void TryOpenFirst(const int side)
    string why = "";
    if(g_side_off[side])                          why = "该侧被「停多单/停空单」按钮停了（面板有红字，再点一次解除）";
    else if(g_paused)                             why = "面板「暂停开单」处于暂停状态";
-   else if(L2DirBlocked(side))                   why = StringFormat("二层实时预测：%s中 → 二层只开顺势侧，逆势侧停开",
-                                                                   (L2LiveDir() > 0 ? "单边上涨" : "单边下跌"));
-   else if(!g_l2_on && TimeCurrent() < g_reopen_after[side]) why = StringFormat("平仓后重开冷却还剩 %d 秒（ReopenDelaySeconds）",
+   // v1.201：删除二层 M5 动量预测诊断；一层/二层统一走全套趋势闸（去掉 g_l2_on 豁免）
+   else if(TimeCurrent() < g_reopen_after[side]) why = StringFormat("平仓后重开冷却还剩 %d 秒（ReopenDelaySeconds）",
                                                                    (int)(g_reopen_after[side] - TimeCurrent()));
-   else if(!g_l2_on && g_lock_until[side] > TimeCurrent())   why = StringFormat("大单边强平封锁还剩 %d 分钟",
+   else if(g_lock_until[side] > TimeCurrent())   why = StringFormat("大单边强平封锁还剩 %d 分钟",
                                                                    (int)MathCeil((g_lock_until[side] - TimeCurrent()) / 60.0));
    // 秒级强急冲（1.2×ATR 门槛，比加仓的 0.8 严格）：单边刚起头时不逆势开第一单
-   else if(!g_l2_on && !InFreePass(side) && FastBurstAgainst(side, FastBurstStopMult))
+   else if(!InFreePass(side) && FastBurstAgainst(side, FastBurstStopMult))
                                                  why = StringFormat("近 %d 秒急%s %.1f×ATR，暂缓逆势首单",
                                                                    FastBurstSec, (g_burst_dir > 0 ? "涨" : "跌"), MathAbs(g_burst));
-   else if(!g_l2_on && SlowTrendAgainst(side))
+   else if(SlowTrendAgainst(side))
                                                  why = StringFormat("慢趋势闸门：近 %d 根 M15 净%s %.1f×ATR → 不逆势开仓",
                                                                    SlowTrendBars, (g_slow_dir > 0 ? "涨" : "跌"), g_slow_disp);
-   else if(!g_l2_on && TrendHealthAgainst(side))
+   else if(TrendHealthAgainst(side))
                                                  why = StringFormat("趋势健康度：%s结构仍健康（%s）→ 不逆势开仓",
                                                                    (g_th_dir > 0 ? "上涨" : "下跌"), g_th_note);
-   else if(!g_l2_on && TwBlocksFirst(side))
+   else if(TwBlocksFirst(side))
                                                  why = StringFormat("趋势预警二级：%d/%d 信号指%s → 禁逆势首单（准备对冲）",
                                                                    g_tw_cnt, TwLevel2Count, (g_tw_dir > 0 ? "涨" : "跌"));
-   else if(!g_l2_on && !InFreePass(side) && EnableChaseGuard && g_burst_dir == DirOf(side) && MathAbs(g_burst) >= ChaseBurstAtr)
+   else if(!InFreePass(side) && EnableChaseGuard && g_burst_dir == DirOf(side) && MathAbs(g_burst) >= ChaseBurstAtr)
                                                  why = StringFormat("近 %d 秒同向已%s %.1f×ATR，追高风险 → 等回撤再开",
                                                                    FastBurstSec, (g_burst_dir > 0 ? "涨" : "跌"), MathAbs(g_burst));
    else if(!CanOpenNew(side, g_l2_on))            why = "CanOpenNew 拦截：" + CanOpenDetail(side, g_l2_on);
@@ -5393,20 +5366,20 @@ void ManageSide(const int side)
    }
 
    // 3) 加仓
+   // v1.201：一层/二层统一走全套趋势闸（去掉 g_l2_on 豁免）；二层结构设定(独立上限/固定间隔/不补仓)保留
    if(g_side_off[side]) return;                 // 手动停开该侧
-   if(!g_l2_on && HaltBlocksSide(side)) return; // 大单边停单：二层不适用（用户要求完全不受限制）
-   if(!CanOpenNew(side, g_l2_on)) return;   // 二层：跳过全部趋势阀门，只守资金/时段/点差底线
+   if(HaltBlocksSide(side)) return;             // 大单边停单/逆势硬锁
+   if(!CanOpenNew(side, g_l2_on)) return;       // 全套趋势闸（首单路径v1.201已统一）
    if(count_all >= MaxPositionsPerSide) return;   // 笔数上限按一+二层合计算
    if(g_l2_on && L2MaxCount > 0 && count >= L2MaxCount) return;   // 二层独立上限：0=不限，靠单边手数上限封顶
-   if(L2DirBlocked(side)) return;               // 二层单边预测：逆势侧停开（顺势照常）
 
    if(g_trim_block[side]) return;               // 浮亏超线：该侧只减不加
-   if(!g_l2_on && TwBlocksAdd(side)) return;    // 趋势一级预警：禁逆势加仓（含补仓）；二层不适用
-   if(!g_l2_on && ExBlocksAdd(side)) return;    // 趋势衰竭≥3：禁加仓（含补仓）；二层不适用
-   bool catch_up = CatchUpReady(side) && !TsmCtBlocked(side) && !g_l2_on;   // 三关全过才用补仓密间隔；S1起逆势补仓停
+   if(TwBlocksAdd(side)) return;                // 趋势一级预警：禁逆势加仓（含补仓）
+   if(ExBlocksAdd(side)) return;                // 趋势衰竭≥3：禁加仓（含补仓）
+   bool catch_up = CatchUpReady(side) && !TsmCtBlocked(side) && !g_l2_on;   // 三关全过才用补仓密间隔；二层仍不补仓
    // 补仓也守逆势禁令：CatchUpRespectGuard=true 时，CatchUpIgnoreScore 不再放行
    bool cu_ignore = (catch_up && CatchUpIgnoreScore && !CatchUpRespectGuard);
-   if(!g_l2_on && !cu_ignore && GuardBlocksAdd(side)) return;   // 分数禁加仓；二层不适用
+   if(!cu_ignore && GuardBlocksAdd(side)) return;   // 分数禁加仓
 
    double interval = g_l2_on ? L2GapPoints
                              : IntervalForSide(side, count) * TsmGapMult(side);   // 二层固定间隔；一层含扩距+状态机限速
@@ -5608,17 +5581,17 @@ string AddBlockReason(const int side, const int cnt)
    if(g_paused) return "已暂停";
    if(!TerminalInfoInteger(TERMINAL_TRADE_ALLOWED)) return "算法交易关";
    if(g_side_off[side]) return "手动停开该侧";
-   // v1.190：显示层区分硬锁与大单边急停（判断条件不变，仅文案更具体）
-   if(!g_l2_on && HaltBlocksSide(side))
+   // v1.201：一层/二层统一走全套趋势闸（去掉 g_l2_on 豁免）；v1.190 文案区分硬锁与急停
+   if(HaltBlocksSide(side))
       return (AdverseLocked(side)
               ? StringFormat("逆势硬锁·剩%d分", MathMax(1, (int)MathCeil((g_adv_lock_until[side] - TimeCurrent()) / 60.0)))
               : "单边停单");
-   if(!g_l2_on && SlowTrendAgainst(side)) return "慢趋势禁逆势";
-   if(!g_l2_on && TrendHealthAgainst(side)) return "趋势健康禁逆势";
-   if(!g_l2_on && ExBlocksFirst(side)) return "趋势衰竭禁单";
-   if(!g_l2_on && TsmBlocksOldDir(side)) return "状态机S4禁追单";
-   if(!g_l2_on && TsmTrendCapBlock(side)) return "顺势限额触顶";
-   if(!g_l2_on && TwBlocksFirst(side)) return "二级预警禁单";
+   if(SlowTrendAgainst(side)) return "慢趋势禁逆势";
+   if(TrendHealthAgainst(side)) return "趋势健康禁逆势";
+   if(ExBlocksFirst(side)) return "趋势衰竭禁单";
+   if(TsmBlocksOldDir(side)) return "状态机S4禁追单";
+   if(TsmTrendCapBlock(side)) return "顺势限额触顶";
+   if(TwBlocksFirst(side)) return "二级预警禁单";
    int b15 = Bars(_Symbol, PERIOD_M15), b1 = Bars(_Symbol, PERIOD_H1), b4 = Bars(_Symbol, PERIOD_H4);
    if(b15 < 60 || b1 < 60 || b4 < 20) return StringFormat("历史数据不足(%d/%d/%d根)", b15, b1, b4);
    if(!InTimeWindow()) return "非交易时段";
@@ -5631,9 +5604,9 @@ string AddBlockReason(const int side, const int cnt)
    if(MaxTotalLossMoney > 0.0 && TotalFloatingMoney() <= -MaxTotalLossMoney) return "总浮亏超限";
    if(CountPositions(side) >= MaxPositionsPerSide) return "笔数已满";
    if(g_trim_block[side]) return "浮亏超线只减不加";
-   if(!g_l2_on && TwBlocksAdd(side)) return "一级预警禁加仓";
-   if(!g_l2_on && ExBlocksAdd(side)) return "趋势衰竭禁加仓";
-   if(!g_l2_on && GuardBlocksAdd(side)) return "分数禁加仓";
+   if(TwBlocksAdd(side)) return "一级预警禁加仓";
+   if(ExBlocksAdd(side)) return "趋势衰竭禁加仓";
+   if(GuardBlocksAdd(side)) return "分数禁加仓";
    return "";
 }
 
@@ -6057,18 +6030,7 @@ void PanelUpdate(const bool force = false)
                               ChainCountAll(), ArraySize(g_tc_lots));
    }
 
-   if(g_l2_on && L2UseHaltDir)
-   {
-      double _atr = BufValue(g_h_atr15_f, 0, 0);
-      double _disp = (_atr > 0.0 ? (iClose(_Symbol, PERIOD_M5, 0) - iClose(_Symbol, PERIOD_M5, L2DirBars)) / _atr : 0.0);
-      int _ld = L2LiveDir();
-      string one;
-      if(_ld > 0)      one = StringFormat("第二层单边预警：实时·单边上涨（M5动量 %+.2f×ATR）→ 只开多单", _disp);
-      else if(_ld < 0) one = StringFormat("第二层单边预警：实时·单边下跌（M5动量 %+.2f×ATR）→ 只开空单", _disp);
-      else             one = StringFormat("第二层单边预警：无单边（M5动量 %+.2f×ATR，阈值 %.1f）→ 双向可开", _disp, L2DirDispAtr);
-      riskTip += "\n" + one;
-      if(_ld != 0) riskTxt += StringFormat("二层预警单边%s · ", (_ld > 0 ? "涨" : "跌"));
-   }
+   // v1.201：二层 M5 动量预测显示已删除（二层改走一层全套趋势闸，见上方 riskTxt/riskTip）
 
    if(EnableSlipDiag || SlipPausePoints > 0)
    {
@@ -6201,7 +6163,7 @@ void PanelUpdate(const bool force = false)
    // v1.177：左栏宽度固定为「最长模板行」实测宽度——既不省略内容、按钮横坐标也不漂移。
    // 按钮改一竖后省出的横向空间全部让给左栏，常见长行都能完整显示。
    string twRef[4] = {
-      "黄金网格 Pro v1.200 | 点差 99999 | 余额 999999999 净值 999999999 | 浮盈 -99999.99",
+      "黄金网格 Pro v1.201 | 点差 99999 | 余额 999999999 净值 999999999 | 浮盈 -99999.99",
       "新闻过滤：⛔2026-12-05 14:00 美国非农就业人数（30分钟后，前15/后15分停）",
       "逆势下单拦截：⛔多单 · 硬锁剩1200秒（首单/加仓全拦）",
       "深水补丁：开(仅管存量) · 多8/空8笔(上限8/侧) · 回撤50美元平 · 起手涨跌100/每50加一笔"

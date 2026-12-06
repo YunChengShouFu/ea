@@ -271,7 +271,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.203"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.204"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -3848,16 +3848,26 @@ double TodayRealizedPnL()
 {
    if(g_today_gv_day == "" || g_today_gv_bal == "") return 0.0;
    double bal = AccountInfoDouble(ACCOUNT_BALANCE);
+   // v1.204：EA 刚加载瞬间 AccountInfoDouble 偶发返回 NaN/EMPTY_VALUE，
+   // 若拿它当基线存进全局变量，之后「余额-基线」永远非正常 → 面板数字空白。
+   if(!MathIsValidNumber(bal) || bal < 0.0) return 0.0;
    int    day = BeijingDay();
    double saved_day = GlobalVariableGet(g_today_gv_day);
-   if((int)saved_day != day)
+   if(!MathIsValidNumber(saved_day) || (int)saved_day != day)
    {
-      // 跨日 或 首次：以当前余额为今日基线
+      // 跨日 或 首次：以当前余额为今日基线（余额已校验合法）
       GlobalVariableSet(g_today_gv_day, (double)day);
       GlobalVariableSet(g_today_gv_bal, bal);
       return 0.0;
    }
-   return bal - GlobalVariableGet(g_today_gv_bal);
+   double base = GlobalVariableGet(g_today_gv_bal);
+   if(!MathIsValidNumber(base))   // 旧基线若曾污染，本次用当前余额重建
+   {
+      GlobalVariableSet(g_today_gv_bal, bal);
+      return 0.0;
+   }
+   double pnl = bal - base;
+   return (MathIsValidNumber(pnl) ? pnl : 0.0);
 }
 
 int RushTodayCount()
@@ -5729,11 +5739,15 @@ void PanelUpdate(const bool force = false)
    // v1.174：基础信息压成 2 行，完整明细挂悬停，避免为 5 个短行各留一行高度
    string modeTip = ManageAllMagics ? "全单模式：手动单也管" : ("仅本EA单 · 魔术号 " + IntegerToString(MagicNumber));
    double todayPnl = TodayRealizedPnL();     // v1.203 今日已落袋（账户余额差，北京时间日归零）
-   string headTip = StringFormat("模式：%s\n点差：%.0f 点\n余额：%.0f\n净值：%.0f\n浮动盈亏：%s\n今日已落袋：%s（账户余额差，含手续费/库存费）",
-                                 modeTip, spread, bal, eq, SignText(fl), SignText(todayPnl));
-   RowAdd(t, c, f, sp, n,
-          StringFormat("黄金网格 Pro " EA_VER " | 点差 %.0f | 余额 %.0f 净值 %.0f | 浮盈 %s | 今日 %s",
-                       spread, bal, eq, SignText(fl), SignText(todayPnl)), flc, 10, false, headTip);
+   string todayTxt = (MathIsValidNumber(todayPnl) ? SignText(todayPnl) : "+0.00");
+   string headTip = "模式：" + modeTip + "\n点差：" + IntegerToString((int)spread) + " 点"
+                    + "\n余额：" + DoubleToString(bal, 0) + "\n净值：" + DoubleToString(eq, 0)
+                    + "\n浮动盈亏：" + SignText(fl) + "\n今日已落袋：" + todayTxt + "（账户余额差，含手续费/库存费）";
+   // v1.204：字符串拼接，避免 StringFormat 遇到异常数值静默输出空串导致「今日」后空白
+   string headLine = "黄金网格 Pro " EA_VER " | 点差 " + IntegerToString((int)spread)
+                     + " | 余额 " + DoubleToString(bal, 0) + " 净值 " + DoubleToString(eq, 0)
+                     + " | 浮盈 " + SignText(fl) + " | 今日 " + todayTxt;
+   RowAdd(t, c, f, sp, n, headLine, flc, 10, false, headTip);
    // v1.180：全单模式不再单独占行显示（用户嫌醒目黄字碍眼）；非全单模式仍显示魔术号
    if(!ManageAllMagics)
       RowAdd(t, c, f, sp, n, "仅本EA · 魔术号 " + IntegerToString(MagicNumber),
@@ -6195,7 +6209,7 @@ void PanelUpdate(const bool force = false)
    // v1.177：左栏宽度固定为「最长模板行」实测宽度——既不省略内容、按钮横坐标也不漂移。
    // 按钮改一竖后省出的横向空间全部让给左栏，常见长行都能完整显示。
    string twRef[4] = {
-      "黄金网格 Pro v1.203 | 点差 99999 | 余额 999999999 净值 999999999 | 浮盈 -99999.99 | 今日 -99999.99",
+      "黄金网格 Pro v1.204 | 点差 99999 | 余额 999999999 净值 999999999 | 浮盈 -99999.99 | 今日 -99999.99",
       "新闻过滤：⛔2026-12-05 14:00 美国非农就业人数（30分钟后，前15/后15分停）",
       "逆势下单拦截：⛔多单 · 硬锁剩1200秒（首单/加仓全拦）",
       "深水补丁：开(仅管存量) · 多8/空8笔(上限8/侧) · 回撤50美元平 · 起手涨跌100/每50加一笔"

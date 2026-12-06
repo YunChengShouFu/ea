@@ -100,6 +100,10 @@ input int    TrendTrailStopPoints  = 200;         // 顺势链回撤保护：价
 input bool   TrendChainAuto        = true;        // 顺势链自动模式启动默认值（默认自动开）；运行时可用面板「顺势自动」按钮随时切换
 input int    TrendChainMaxOrders   = 8;           // 顺势链最多铺几笔（手数序列用完也提前结束；0=不限）
 input int    TrendChainMinScore    = 6;           // 顺势链启动最低大单边分数（6=实时升分后只停逆势首单+加仓档；7=要等到双向停单才起链）
+// --- v1.189 顺势链两项加固：方向确认 + 回撤保护只在浮盈时武装（解决假信号起链后亏损全平） ---
+input int    TrendChainConfirmSec  = 20;          // 起链方向确认：评分≥门槛且方向连续稳定该秒数才起链（0=关闭确认；过滤几分钟内翻转5次的假信号）
+input bool   TrailArmOnlyInProfit  = true;        // 回撤保护只在链整体浮盈时才武装（默认开：浮亏时冻结极值不触发回撤全平，让链有机会等TP）
+input double ChainMaxLossMoney     = 100.0;       // 单链整体浮亏硬上限（账户货币单位：美分账户100=100美分=$1；0=关闭兜底）
 // --- v1.183 大单边急停追势单：急停确认那一刻顺势下一笔轻仓长目标单（独立通道★追，不碰网格/顺势链/深水） ---
 input bool   HaltPriorityOverFreePass = true;     // 单边优先：大单边急停生效时压过11单放行，禁逆势开仓（默认开；面板可切）
 input bool   EnableRushOnHalt      = true;        // 追势单总开关（默认开；大单边急停触发且方向明确时下1笔）
@@ -268,7 +272,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.188"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.189"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -337,6 +341,9 @@ double   g_tc_gap       = 0.0;        // 链间隔（点）= 启动时逆势侧�
 double   g_tc_next_px   = 0.0;        // 下一笔触发价
 double   g_tc_extreme   = 0.0;        // 链内极值（顺势方向最远价）：多单取最高Bid，空单取最低Ask
 double   g_tc_lots[];                 // 本链手数序列（降序），启动时生成
+int      g_tc_sig_dir   = 0;          // v1.189 B：连续稳定的信号方向（+1/-1），翻转即重置计时
+datetime g_tc_sig_since = 0;          // v1.189 B：当前方向信号首次满足的起始时刻（用于确认秒数）
+bool     g_tc_armed     = false;      // v1.189 A：回撤保护是否已武装（链整体浮盈过才置true）
 bool     g_tc_auto_on   = true;       // 自动模式运行时开关（OnInit 取 TrendChainAuto 初值，面板按钮可切）
 int      g_tc_auto_dir  = 0;          // 自动模式已为哪个方向起过链（+1/-1），方向反转或归零才重置
 // v1.183 追势单：北京时间每日计数写进终端全局变量，重挂 EA / 换图表都不清零（同一终端内）
@@ -582,6 +589,20 @@ int ChainCountAll()
       n++;
    }
    return n;
+}
+
+// v1.189 A：链整体浮盈（只统计★顺单，含库存费）——用于回撤保护武装判定与亏损硬上限
+double ChainProfitMoney()
+{
+   double p = 0.0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong t = PositionGetTicket(i);
+      if(t == 0 || !IsMine(t)) continue;
+      if(!IsChainTicket(t)) continue;
+      p += PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
+   }
+   return p;
 }
 
 // v1.184：当前市场上存在的★追单笔数（不分多空）——「一次只能存在一笔」靠实时持仓判断，重挂也不失效
@@ -2018,15 +2039,40 @@ bool TrendChainSignal(int &dir)
 {
    dir = 0;
    int sc = BigTrendScore(dir);
-   if(dir == 0) return false;
-   if(sc < TrendChainMinScore) return false;
-   if(g_stall_rel) return false;                              // 横盘已过趋势三关 → 放行期，不算单边
+   // v1.189 B：任一前置条件不满足都清零确认计时，要求"连续稳定"，不允许断续累积
+   if(dir == 0 || sc < TrendChainMinScore || g_stall_rel)
+   {
+      g_tc_sig_dir   = 0;
+      g_tc_sig_since = 0;
+      if(dir == 0) return false;
+      if(sc < TrendChainMinScore) return false;
+      return false;                                          // g_stall_rel：横盘放行期，不算单边
+   }
    // v1.187：急停生效 / 平静确认期（g_halt_until 未清）一律不新起顺势链。
    //   实测：平静确认期内实时方向几秒内翻转 5 次（涨→跌→涨…），顺势链照实时方向
    //   开出空单，而急停冻结方向是「上涨→停空」——网格拦了空单，链却开了空单，自相矛盾。
    //   这两档期间纯观望，等确认解除、退回震荡后再按新方向起链。
    //   本条件覆盖原「冲突急停方向不明不起链」（kind==2 同样处于 g_halt_until 内）。
-   if(g_halt_until > TimeCurrent()) return false;
+   if(g_halt_until > TimeCurrent())
+   {
+      g_tc_sig_dir   = 0;
+      g_tc_sig_since = 0;
+      return false;
+   }
+
+   // v1.189 B：方向确认——评分≥门槛且方向必须连续稳定 TrendChainConfirmSec 秒才放行。
+   //   实测假信号在几秒内翻转5次，不确认会反复起链→开一笔→回撤全平→再起链的亏损循环。
+   if(TrendChainConfirmSec > 0)
+   {
+      datetime now = TimeCurrent();
+      if(g_tc_sig_dir != dir)
+      {
+         g_tc_sig_dir   = dir;
+         g_tc_sig_since = now;
+      }
+      if(g_tc_sig_since == 0) g_tc_sig_since = now;
+      if(now - g_tc_sig_since < TrendChainConfirmSec) return false;
+   }
    return true;
 }
 
@@ -2114,6 +2160,7 @@ bool StartTrendChain(const int adverse_hint = -1)
    double init_px = (trend == SIDE_BUY) ? Bid() : Ask();
    g_tc_next_px = init_px;
    g_tc_extreme = init_px;
+   g_tc_armed   = false;              // v1.189 A：新链从浮亏起步，回撤保护未武装，等整体浮盈才启用
 
    PrintFormat("【顺势链】启动：%s方向（逆势%s最后一单 %.2f 手），手数序列 %s，间隔 %.0f 点，逐单TP %d 点，回撤保护 %d 点",
                (trend == SIDE_BUY ? "多" : "空"), (adverse == SIDE_BUY ? "多" : "空"), base,
@@ -2136,6 +2183,7 @@ void CloseChainAll(const string reason)
    }
    g_tc_active = false;
    g_tc_step   = 0;
+   g_tc_armed  = false;               // v1.189 A：链清空后回撤保护重新待武装
    if(closed > 0)
       PrintFormat("【顺势链·%s】平掉 %d 笔链单，盈亏 %.2f", reason, closed, profit);
 }
@@ -2177,18 +2225,36 @@ void ManageTrendChain()
    double bid = Bid(), ask = Ask();
    if(bid <= 0.0 || ask <= 0.0) return;
 
-   // 更新链内极值
-   if(g_tc_side == SIDE_BUY) g_tc_extreme = MathMax(g_tc_extreme, bid);
-   else                      g_tc_extreme = (g_tc_extreme <= 0.0 ? ask : MathMin(g_tc_extreme, ask));
+   // v1.189 A：链整体浮盈（只统计★顺单，含库存费）
+   double chain_pl = ChainProfitMoney();
 
-   // 回撤保护：从链内极值回撤够点数 → 全平剩余链单
-   if(TrendTrailStopPoints > 0.0)
+   // v1.189 A：单链浮亏硬上限——方向判错时的最后兜底，防止无限扛单
+   if(ChainMaxLossMoney > 0.0 && chain_pl <= -ChainMaxLossMoney)
+   {
+      PrintFormat("【顺势链】单链亏损上限触发：整体浮亏 %.2f（线 %.2f），全平链单",
+                  chain_pl, ChainMaxLossMoney);
+      CloseChainAll("亏损上限");
+      return;
+   }
+
+   // 更新链内极值 + 回撤保护武装：
+   //   v1.189 A：链整体浮盈过才武装；浮亏时冻结极值、不触发回撤保护。
+   //   原逻辑不看盈亏，价格反弹200点就把亏着的链全平——正是三笔连亏的根因。
+   if(!TrailArmOnlyInProfit || chain_pl > 0.0)
+   {
+      g_tc_armed = true;
+      if(g_tc_side == SIDE_BUY) g_tc_extreme = MathMax(g_tc_extreme, bid);
+      else                      g_tc_extreme = (g_tc_extreme <= 0.0 ? ask : MathMin(g_tc_extreme, ask));
+   }
+
+   // 回撤保护：只在已武装（链曾整体浮盈）且当前仍浮盈时，从极值回撤够点数 → 全平锁利
+   if(TrendTrailStopPoints > 0.0 && g_tc_armed && chain_pl > 0.0)
    {
       double back = (g_tc_side == SIDE_BUY) ? (g_tc_extreme - bid) : (ask - g_tc_extreme);
       if(back / _Point >= (double)TrendTrailStopPoints)
       {
-         PrintFormat("【顺势链】回撤保护触发：极值 %.*f 回撤 %.0f 点（线 %d 点）",
-                     _Digits, g_tc_extreme, back / _Point, TrendTrailStopPoints);
+         PrintFormat("【顺势链】回撤保护触发：极值 %.*f 回撤 %.0f 点（线 %d 点），整体浮盈 %.2f",
+                     _Digits, g_tc_extreme, back / _Point, TrendTrailStopPoints, chain_pl);
          CloseChainAll("回撤保护");
          return;
       }
@@ -5989,7 +6055,7 @@ void PanelUpdate(const bool force = false)
    // v1.177：左栏宽度固定为「最长模板行」实测宽度——既不省略内容、按钮横坐标也不漂移。
    // 按钮改一竖后省出的横向空间全部让给左栏，常见长行都能完整显示。
    string twRef[4] = {
-      "黄金网格 Pro v1.188 | 点差 99999 | 余额 999999999 净值 999999999 | 浮盈 -99999.99",
+      "黄金网格 Pro v1.189 | 点差 99999 | 余额 999999999 净值 999999999 | 浮盈 -99999.99",
       "新闻过滤：⛔2026-12-05 14:00 美国非农就业人数（30分钟后，前15/后15分停）",
       "逆势下单拦截：⛔多单 · 硬锁剩1200秒（首单/加仓全拦）",
       "深水补丁：开(仅管存量) · 多8/空8笔(上限8/侧) · 回撤50美元平 · 起手涨跌100/每50加一笔"

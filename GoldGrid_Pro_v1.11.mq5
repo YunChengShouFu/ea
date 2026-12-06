@@ -101,7 +101,7 @@ input bool   TrendChainAuto        = true;        // 顺势链自动模式启动
 input int    TrendChainMaxOrders   = 8;           // 顺势链最多铺几笔（手数序列用完也提前结束；0=不限）
 input int    TrendChainMinScore    = 6;           // 顺势链启动最低大单边分数（6=实时升分后只停逆势首单+加仓档；7=要等到双向停单才起链）
 // --- v1.189 顺势链两项加固：方向确认 + 回撤保护只在浮盈时武装（解决假信号起链后亏损全平） ---
-input int    TrendChainConfirmSec  = 20;          // 起链方向确认：评分≥门槛且方向连续稳定该秒数才起链（0=关闭确认；过滤几分钟内翻转5次的假信号）
+input int    TrendChainConfirmSec  = 60;          // 起链方向确认：评分≥门槛且方向连续稳定该秒数才起链（0=关闭确认；过滤几分钟内翻转5次的假信号；v1.191 由20秒延长到60秒）
 input bool   TrailArmOnlyInProfit  = true;        // 回撤保护只在链整体浮盈时才武装（默认开：浮亏时冻结极值不触发回撤全平，让链有机会等TP）
 input double ChainMaxLossMoney     = 100.0;       // 单链整体浮亏硬上限（账户货币单位：美分账户100=100美分=$1；0=关闭兜底）
 // --- v1.183 大单边急停追势单：急停确认那一刻顺势下一笔轻仓长目标单（独立通道★追，不碰网格/顺势链/深水） ---
@@ -111,6 +111,7 @@ input double RushLots              = 0.1;         // 追势单固定手数（美
 input int    RushTpPoints          = 100;         // 追势单止盈点数（100点=$1 波动，0.1手盈利=$0.1=10美分；不加止损）
 input int    RushMaxPerDay         = 3;           // 北京时间每天最多几笔（0=不限；按北京时间 00:00 重置，重挂不清零）
 input int    RushDayShiftHours     = 0;           // 北京时间日相对本机日的平移小时（本机已是北京时间→填0；跑在UTC机器→填8）
+input int    RushMinScore          = 6;           // v1.191 追势单评分底线：急停触发时实时评分须≥该值才追（6=只追强单边；0=关闭退回旧行为。注意会挡掉大部分M15快线急停）
 // --- 深水区回调补丁：极端单边（涨跌≥100美元）时用极轻仓、极大间隔逆势接单，赌均值回归；独立通道，不碰网格/顺势链 ---
 input bool   EnableDeepPatch       = false;       // 深水回调补丁总开关（默认关；需用时面板「深水补丁」按钮开启）
 input double DeepStartUSD          = 100.0;       // 起手门槛：价格从该侧最后一笔网格单逆行多少美元，开第1笔（默认100美元）
@@ -272,7 +273,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.190"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.191"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -3810,6 +3811,18 @@ void TryRushOnHalt()
    if(RushLots <= 0.0 || RushMaxPerDay < 0) return;
    if(g_halt_dir == 0 || g_halt_kind == 2) return;   // 冲突急停方向不明 → 不追
    if(!HaltActive()) return;
+   // v1.191 评分底线：急停触发时实时评分须≥RushMinScore 才追。
+   //   口径与顺势链一致（BigTrendScore 含实时升分、封顶6）——只追强单边，挡掉低分的M15快线急停。
+   if(RushMinScore > 0)
+   {
+      int  rush_dir = 0;
+      int  rush_sc  = BigTrendScore(rush_dir);
+      if(rush_sc < RushMinScore || rush_dir == 0)
+      {
+         PrintFormat("【追势单】实时评分 %d/10 分 < 底线 %d 分（或方向不明），本次不追", rush_sc, RushMinScore);
+         return;
+      }
+   }
    int side = (g_halt_dir > 0) ? SIDE_BUY : SIDE_SELL;
    // v1.184：一次只能存在一笔★追单（不分多空）——上一笔 TP 没平掉前，新急停一律跳过
    int alive = RushCountAll();
@@ -6059,7 +6072,7 @@ void PanelUpdate(const bool force = false)
    // v1.177：左栏宽度固定为「最长模板行」实测宽度——既不省略内容、按钮横坐标也不漂移。
    // 按钮改一竖后省出的横向空间全部让给左栏，常见长行都能完整显示。
    string twRef[4] = {
-      "黄金网格 Pro v1.190 | 点差 99999 | 余额 999999999 净值 999999999 | 浮盈 -99999.99",
+      "黄金网格 Pro v1.191 | 点差 99999 | 余额 999999999 净值 999999999 | 浮盈 -99999.99",
       "新闻过滤：⛔2026-12-05 14:00 美国非农就业人数（30分钟后，前15/后15分停）",
       "逆势下单拦截：⛔多单 · 硬锁剩1200秒（首单/加仓全拦）",
       "深水补丁：开(仅管存量) · 多8/空8笔(上限8/侧) · 回撤50美元平 · 起手涨跌100/每50加一笔"

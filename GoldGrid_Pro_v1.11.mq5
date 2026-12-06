@@ -2019,7 +2019,12 @@ bool TrendChainSignal(int &dir)
    if(dir == 0) return false;
    if(sc < TrendChainMinScore) return false;
    if(g_stall_rel) return false;                              // 横盘已过趋势三关 → 放行期，不算单边
-   if(g_halt_kind == 2 && g_halt_until > TimeCurrent()) return false;  // 冲突急停方向不明 → 非顺势
+   // v1.187：急停生效 / 平静确认期（g_halt_until 未清）一律不新起顺势链。
+   //   实测：平静确认期内实时方向几秒内翻转 5 次（涨→跌→涨…），顺势链照实时方向
+   //   开出空单，而急停冻结方向是「上涨→停空」——网格拦了空单，链却开了空单，自相矛盾。
+   //   这两档期间纯观望，等确认解除、退回震荡后再按新方向起链。
+   //   本条件覆盖原「冲突急停方向不明不起链」（kind==2 同样处于 g_halt_until 内）。
+   if(g_halt_until > TimeCurrent()) return false;
    return true;
 }
 
@@ -2160,6 +2165,12 @@ void ManageTrendChain()
       g_tc_step   = 0;
       return;
    }
+
+   // v1.187：急停生效 / 平静确认期暂停铺新链单（已挂的链单照常跑各自 TP / 回撤保护）。
+   //   否则链在翻转的实时方向下继续铺单，与急停冻结方向相反。
+   //   注意：不能在此清 g_tc_active，否则确认解除后链的剩余手数序列会丢失；
+   //   只跳过铺单，等 g_halt_until 清零后自动恢复。
+   if(g_halt_until > TimeCurrent()) return;
 
    double bid = Bid(), ask = Ask();
    if(bid <= 0.0 || ask <= 0.0) return;

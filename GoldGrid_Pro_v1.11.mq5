@@ -273,7 +273,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.193"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.194"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -1375,15 +1375,20 @@ void FlattenAllTP()
                n_buy, _Digits, tp_buy, n_sell, _Digits, tp_sell, skip_buy, skip_sell);
 }
 
+// v1.194 自动对冲开关（默认关，面板按钮点击切换）：纯每次 tick 扫描，不设冷却
+bool g_hedge_auto[2] = {false, false};   // [SIDE_BUY]=多, [SIDE_SELL]=空
+
 //==================================================================
 // v1.193 多对一对冲解套：手动指定侧，取【最早一笔】作解套目标，
 //   其余【盈利单】作对冲方，两下合计浮盈 > 0 才动手（含库存费，口径同全EA）。
 //   池子（用户 v1.193 拍板）：网格单 + ★深 + ★补，排除 ★顺/★追 两类主动单；
 //   只挑盈利的晚单参与对冲，中间仍浮亏的单原样保留，不无谓认赔。
 //   平仓顺序：先平盈利单锁利，再平最早那笔，避免两笔间价格跳动吃掉利润。
-//   净额 ≤ 0 或没有盈利单参与 → 不动，只写日志；纯按钮触发，一次一组，不自动循环。
+//   净额未达门槛或没有盈利单参与 → 不动，只写日志；一次一组，不循环。
+//   min_net=0（手动按钮）：净额>0 即平；min_net>0（v1.194 自动）：净额 ≥ min_net 才平。
+//   返回 true = 本轮确实发出过平仓指令（供自动模式做撞车冷却）。
 //==================================================================
-void HedgePairClose(const int side)
+bool HedgePairClose(const int side, const double min_net = 0.0)
 {
    ulong    tk_early = 0;
    datetime t_early  = 0;
@@ -1404,7 +1409,7 @@ void HedgePairClose(const int side)
    if(n_pool < 2)
    {
       PrintFormat("【对冲解套】%s侧可参与单 %d 笔，不足两笔，未对冲", sname, n_pool);
-      return;
+      return false;
    }
 
    // 收集盈利单（排除最早那笔），盈亏口径：POSITION_PROFIT + POSITION_SWAP
@@ -1432,7 +1437,7 @@ void HedgePairClose(const int side)
    if(nwin < 1)
    {
       PrintFormat("【对冲解套】%s侧除最早单外无盈利单参与，未对冲", sname);
-      return;
+      return false;
    }
 
    double p_early = 0.0;
@@ -1447,10 +1452,10 @@ void HedgePairClose(const int side)
                sname, tk_early, TimeToString(t_early, TIME_DATE|TIME_MINUTES), p_early,
                nwin, sum_win, total);
 
-   if(total <= 0.0)
+   if((min_net > 0.0 && total < min_net) || (min_net <= 0.0 && total <= 0.0))
    {
-      PrintFormat("【对冲解套】净额 %.2f ≤ 0，不对冲（等盈利单覆盖最早单亏损再点）", total);
-      return;
+      PrintFormat("【对冲解套】净额 %.2f 未达门槛 %.2f，不对冲", total, min_net);
+      return false;
    }
 
    // 先平盈利单锁利，再平最早那笔
@@ -1467,6 +1472,24 @@ void HedgePairClose(const int side)
 
    PrintFormat("【对冲解套】%s侧对冲完成：平掉 %d/%d 笔，兑现净额 %.2f（实际以成交价为准）",
                sname, closed, nwin + 1, total);
+   return (closed > 0);
+}
+
+//==================================================================
+// v1.194 自动对冲：每次 tick 调用。默认关，面板按钮切换开/关。
+//   撞车跳过：急停/平静确认期(g_halt_until) 或 逆势硬锁(AdverseLocked) 期间不动手，
+//   避免和 EA 自己的停单/平仓逻辑抢同一批仓位；下一 tick 恢复检查。
+//   门槛：净额 ≥ 1.0（账户货币，美分账户=$1=100美分）才动手，在 HedgePairClose 内判断。
+//   不设冷却（用户拍板：纯每次 tick，符合条件就连续解，直到凑不够 $1）。
+//==================================================================
+void AutoHedgeTick()
+{
+   if(!g_hedge_auto[SIDE_BUY] && !g_hedge_auto[SIDE_SELL]) return;
+   if(g_halt_until > TimeCurrent()) return;                       // 急停/平静期
+   if(AdverseLocked(SIDE_BUY) || AdverseLocked(SIDE_SELL)) return; // 逆势硬锁
+
+   if(g_hedge_auto[SIDE_BUY])  HedgePairClose(SIDE_BUY,  1.0);
+   if(g_hedge_auto[SIDE_SELL]) HedgePairClose(SIDE_SELL, 1.0);
 }
 
 //==================================================================
@@ -6166,7 +6189,7 @@ void PanelUpdate(const bool force = false)
    // v1.177：左栏宽度固定为「最长模板行」实测宽度——既不省略内容、按钮横坐标也不漂移。
    // 按钮改一竖后省出的横向空间全部让给左栏，常见长行都能完整显示。
    string twRef[4] = {
-      "黄金网格 Pro v1.193 | 点差 99999 | 余额 999999999 净值 999999999 | 浮盈 -99999.99",
+      "黄金网格 Pro v1.194 | 点差 99999 | 余额 999999999 净值 999999999 | 浮盈 -99999.99",
       "新闻过滤：⛔2026-12-05 14:00 美国非农就业人数（30分钟后，前15/后15分停）",
       "逆势下单拦截：⛔多单 · 硬锁剩1200秒（首单/加仓全拦）",
       "深水补丁：开(仅管存量) · 多8/空8笔(上限8/侧) · 回撤50美元平 · 起手涨跌100/每50加一笔"
@@ -6178,16 +6201,18 @@ void PanelUpdate(const bool force = false)
 
    // v1.182：按钮全部显示、移到信息区下方横排。宽度由信息区决定，不再为右侧按钮列留空间。
    // 按钮宽取所有文案最大宽度，保证一行内等宽、不裁字
-   string btxt[31] = {"暂停开单", "平多单", "平空单", "全部平仓",
+   string btxt[33] = {"暂停开单", "平多单", "平空单", "全部平仓",
                       (TrailAny() ? "动态止盈·开" : "动态止盈·关"), "解除停单", "停多单", "停空单",
                       "动态止盈·多单", "动态止盈·空单", "多上限+0.1", "多上限-0.1", "空上限+0.1", "空上限-0.1",
                       "恢复守卫", "扩距·开", "逆势禁令·开", "第二层·开", "趋势预警·开", "趋势状态机·开", "大单边·开", "慢趋势·开", "健康度·开", "衰竭·开",
                       "补仓1笔", (g_freepass_limit_on ? "11单限制·开" : "11单限制·关"),
                       "止盈摊平", (g_tc_auto_on ? "顺势自动·开" : "顺势自动·关"),
                       (g_deep_on ? "深水补丁·开" : "深水补丁·关"),
-                      "多单追单对冲", "空单追单对冲"};
+                      "多单追单对冲", "空单追单对冲",
+                      (g_hedge_auto[SIDE_BUY]  ? "多单追单对冲自动·开" : "多单追单对冲自动·关"),
+                      (g_hedge_auto[SIDE_SELL] ? "空单追单对冲自动·开" : "空单追单对冲自动·关")};
    int blw = 0;
-   for(int i = 0; i < 31; i++) blw = MathMax(blw, TextW(btxt[i], 10));
+   for(int i = 0; i < 33; i++) blw = MathMax(blw, TextW(btxt[i], 10));
    int btn_bw = blw + 20;                 // 单个按钮宽度
    if(btn_bw < 92) btn_bw = 92;
 
@@ -6295,9 +6320,9 @@ void PanelUpdate(const bool force = false)
    if(btn_cols > 6) btn_cols = 6;
    int by  = cy + 8;                                   // 信息区最后一行下方 8px 开始
 
-   // 32 个按钮按网格绘制；UI_Button 内部统一配色，颜色参数被忽略
-   int    bnum[32] = {1,2,3,4,6,16,7,8,5,25,26,30,28,29,9,10,11,12,13,14,17,18,19,20,21,22,23,24,15,27,31,32};
-   string btxt2[32] = {g_paused ? "继续开单" : "暂停开单", "平多单", "平空单", "全部平仓",
+   // 34 个按钮按网格绘制；UI_Button 内部统一配色，颜色参数被忽略
+   int    bnum[34] = {1,2,3,4,6,16,7,8,5,25,26,30,28,29,9,10,11,12,13,14,17,18,19,20,21,22,23,24,15,27,31,32,33,34};
+   string btxt2[34] = {g_paused ? "继续开单" : "暂停开单", "平多单", "平空单", "全部平仓",
                        "解除停单", "恢复守卫", "停多单", "停空单",
                        (TrailAny() ? "动态止盈·开" : "动态止盈·关"), "补仓1笔",
                        (g_freepass_limit_on ? "11单限制·开" : "11单限制·关"),
@@ -6308,8 +6333,10 @@ void PanelUpdate(const bool force = false)
                        "多上限+0.1", "多上限-0.1", "空上限+0.1", "空上限-0.1",
                        "逆势禁令·开", "第二层·开", "趋势预警·开", "趋势状态机·开",
                        "大单边·开", "慢趋势·开", "健康度·开", "衰竭·开", "扩距·开", "止盈摊平",
-                       "多单追单对冲", "空单追单对冲"};
-   for(int i = 0; i < 32; i++)
+                       "多单追单对冲", "空单追单对冲",
+                       (g_hedge_auto[SIDE_BUY]  ? "多单追单对冲自动·开" : "多单追单对冲自动·关"),
+                       (g_hedge_auto[SIDE_SELL] ? "空单追单对冲自动·开" : "空单追单对冲自动·关")};
+   for(int i = 0; i < 34; i++)
    {
       int col = i % btn_cols;
       int row = i / btn_cols;
@@ -6541,6 +6568,7 @@ void OnTick()
    ManageOrderTrail();       // 动态止盈·追踪档：逐单记峰值、回落/停滞落袋
    UpdateTpLines();          // 多/空止盈线跟均价走
    UpdateNewsState();        // 新闻状态/预警：面板与开仓闸共用同一份最新状态
+   AutoHedgeTick();          // v1.194 自动对冲：每次 tick 扫描，净额≥$1 才平（默认关）
 
    PanelUpdate();
 }
@@ -6843,6 +6871,17 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
    {
       // v1.193 多对一对冲解套：空侧最早单+其余盈利单，净额>0 才平
       HedgePairClose(SIDE_SELL);
+   }
+
+   else if(sparam == "GP_BN33")
+   {
+      g_hedge_auto[SIDE_BUY] = !g_hedge_auto[SIDE_BUY];
+      PrintFormat("【面板】%s多单自动对冲（每 tick 检查，净额≥$1）", g_hedge_auto[SIDE_BUY] ? "开启" : "关闭");
+   }
+   else if(sparam == "GP_BN34")
+   {
+      g_hedge_auto[SIDE_SELL] = !g_hedge_auto[SIDE_SELL];
+      PrintFormat("【面板】%s空单自动对冲（每 tick 检查，净额≥$1）", g_hedge_auto[SIDE_SELL] ? "开启" : "关闭");
    }
 
    else if(sparam == "GP_BN11" || sparam == "GP_BN12" || sparam == "GP_BN13" || sparam == "GP_BN14")

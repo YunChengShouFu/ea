@@ -273,7 +273,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.192"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.193"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -1376,66 +1376,97 @@ void FlattenAllTP()
 }
 
 //==================================================================
-// v1.192 对冲追单解锁：手动配对平掉指定侧【最早 + 最晚】两笔网格单。
-//   机制（用户拍板）：该侧网格单里按开仓时间取最早一笔和最晚一笔，
-//   两笔按现价市价平掉的合计浮盈 > 0 才平（含库存费，口径与全EA一致）；
-//   合计 ≤ 0 或不足两笔 → 不动，只写日志。
-//   本质：主动认赔换解套——用最晚那笔的盈利盖掉最早那笔的亏损，净额落袋，
-//   同时消掉一个高位套单。平掉后该侧均价/统一止盈线会由每 tick 自动重算。
-//   网格单口径：排除 ★顺/★深/★追 三类独立通道，★补 补仓单算网格（同 CountPositions）。
-//   只平这两笔，绝不误伤链单/深水/追势单；纯按钮触发，一次执行一对，不做自动循环。
+// v1.193 多对一对冲解套：手动指定侧，取【最早一笔】作解套目标，
+//   其余【盈利单】作对冲方，两下合计浮盈 > 0 才动手（含库存费，口径同全EA）。
+//   池子（用户 v1.193 拍板）：网格单 + ★深 + ★补，排除 ★顺/★追 两类主动单；
+//   只挑盈利的晚单参与对冲，中间仍浮亏的单原样保留，不无谓认赔。
+//   平仓顺序：先平盈利单锁利，再平最早那笔，避免两笔间价格跳动吃掉利润。
+//   净额 ≤ 0 或没有盈利单参与 → 不动，只写日志；纯按钮触发，一次一组，不自动循环。
 //==================================================================
 void HedgePairClose(const int side)
 {
-   ulong    tk_early = 0, tk_late = 0;
-   datetime t_early = 0, t_late = 0;
-   int      n = 0;
+   ulong    tk_early = 0;
+   datetime t_early  = 0;
+   int      n_pool   = 0;
+
    for(int i = PositionsTotal() - 1; i >= 0; i--)
    {
       ulong t = PositionGetTicket(i);
       if(t == 0 || !IsMine(t)) continue;
-      if(IsChainTicket(t) || IsDeepTicket(t) || IsRushTicket(t)) continue;   // 只挑网格单
+      if(IsChainTicket(t) || IsRushTicket(t)) continue;   // v1.193: ★深/★补 放行
       if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
       datetime ot = (datetime)PositionGetInteger(POSITION_TIME);
-      n++;
+      n_pool++;
       if(tk_early == 0 || ot < t_early) { t_early = ot; tk_early = t; }
-      if(tk_late  == 0 || ot > t_late)  { t_late  = ot; tk_late  = t; }
    }
 
    string sname = (side == SIDE_BUY ? "多" : "空");
-   if(n < 2 || tk_early == tk_late)
+   if(n_pool < 2)
    {
-      PrintFormat("【对冲追单】%s侧网格单 %d 笔，不足两笔，未对冲", sname, n);
+      PrintFormat("【对冲解套】%s侧可参与单 %d 笔，不足两笔，未对冲", sname, n_pool);
       return;
    }
 
-   // 合计浮盈：与全EA口径一致（POSITION_PROFIT + POSITION_SWAP，含库存费）
-   double p_early = 0.0, p_late = 0.0;
+   // 收集盈利单（排除最早那笔），盈亏口径：POSITION_PROFIT + POSITION_SWAP
+   ulong  tk_win[];
+   double p_win[];
+   ArrayResize(tk_win, 0);
+   ArrayResize(p_win, 0);
+   int nwin = 0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong t = PositionGetTicket(i);
+      if(t == 0 || !IsMine(t) || t == tk_early) continue;
+      if(IsChainTicket(t) || IsRushTicket(t)) continue;
+      if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
+      if(!PositionSelectByTicket(t)) continue;
+      double p = PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
+      if(p <= 0.0) continue;
+      ArrayResize(tk_win, nwin + 1);
+      ArrayResize(p_win, nwin + 1);
+      tk_win[nwin] = t;
+      p_win[nwin] = p;
+      nwin++;
+   }
+
+   if(nwin < 1)
+   {
+      PrintFormat("【对冲解套】%s侧除最早单外无盈利单参与，未对冲", sname);
+      return;
+   }
+
+   double p_early = 0.0;
    if(PositionSelectByTicket(tk_early))
       p_early = PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
-   if(PositionSelectByTicket(tk_late))
-      p_late  = PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
-   double total = p_early + p_late;
 
-   PrintFormat("【对冲追单】%s侧配对：最早 #%I64u(%s) 盈亏%.2f + 最晚 #%I64u(%s) 盈亏%.2f = 合计%.2f",
+   double sum_win = 0.0;
+   for(int i = 0; i < nwin; i++) sum_win += p_win[i];
+   double total = p_early + sum_win;
+
+   PrintFormat("【对冲解套】%s侧多对一：最早 #%I64u(%s) 盈亏%.2f + 盈利单 %d 笔合计%.2f = 净额%.2f",
                sname, tk_early, TimeToString(t_early, TIME_DATE|TIME_MINUTES), p_early,
-               tk_late,  TimeToString(t_late,  TIME_DATE|TIME_MINUTES), p_late, total);
+               nwin, sum_win, total);
 
    if(total <= 0.0)
    {
-      PrintFormat("【对冲追单】合计 %.2f ≤ 0，不对冲（等最晚那笔转盈再点）", total);
+      PrintFormat("【对冲解套】净额 %.2f ≤ 0，不对冲（等盈利单覆盖最早单亏损再点）", total);
       return;
    }
 
+   // 先平盈利单锁利，再平最早那笔
    int closed = 0;
+   for(int i = 0; i < nwin; i++)
+   {
+      if(trade.PositionClose(tk_win[i])) closed++;
+      else PrintFormat("【对冲解套】平盈利单 #%I64u 失败 ret=%d %s",
+                       tk_win[i], trade.ResultRetcode(), trade.ResultRetcodeDescription());
+   }
    if(trade.PositionClose(tk_early)) closed++;
-   else PrintFormat("【对冲追单】平最早单 #%I64u 失败 ret=%d %s",
+   else PrintFormat("【对冲解套】平最早单 #%I64u 失败 ret=%d %s",
                     tk_early, trade.ResultRetcode(), trade.ResultRetcodeDescription());
-   if(trade.PositionClose(tk_late)) closed++;
-   else PrintFormat("【对冲追单】平最晚单 #%I64u 失败 ret=%d %s",
-                    tk_late, trade.ResultRetcode(), trade.ResultRetcodeDescription());
 
-   PrintFormat("【对冲追单】%s侧对冲完成：平掉 %d/2 笔，兑现合计 %.2f（实际以成交价为准）", sname, closed, total);
+   PrintFormat("【对冲解套】%s侧对冲完成：平掉 %d/%d 笔，兑现净额 %.2f（实际以成交价为准）",
+               sname, closed, nwin + 1, total);
 }
 
 //==================================================================
@@ -6135,7 +6166,7 @@ void PanelUpdate(const bool force = false)
    // v1.177：左栏宽度固定为「最长模板行」实测宽度——既不省略内容、按钮横坐标也不漂移。
    // 按钮改一竖后省出的横向空间全部让给左栏，常见长行都能完整显示。
    string twRef[4] = {
-      "黄金网格 Pro v1.192 | 点差 99999 | 余额 999999999 净值 999999999 | 浮盈 -99999.99",
+      "黄金网格 Pro v1.193 | 点差 99999 | 余额 999999999 净值 999999999 | 浮盈 -99999.99",
       "新闻过滤：⛔2026-12-05 14:00 美国非农就业人数（30分钟后，前15/后15分停）",
       "逆势下单拦截：⛔多单 · 硬锁剩1200秒（首单/加仓全拦）",
       "深水补丁：开(仅管存量) · 多8/空8笔(上限8/侧) · 回撤50美元平 · 起手涨跌100/每50加一笔"
@@ -6804,13 +6835,13 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
 
    else if(sparam == "GP_BN31")
    {
-      // v1.192 对冲追单解锁：多侧网格单最早+最晚配对，合计浮盈>0 才平
+      // v1.193 多对一对冲解套：多侧最早单+其余盈利单，净额>0 才平
       HedgePairClose(SIDE_BUY);
    }
 
    else if(sparam == "GP_BN32")
    {
-      // v1.192 对冲追单解锁：空侧网格单最早+最晚配对，合计浮盈>0 才平
+      // v1.193 多对一对冲解套：空侧最早单+其余盈利单，净额>0 才平
       HedgePairClose(SIDE_SELL);
    }
 

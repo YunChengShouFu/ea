@@ -272,7 +272,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.189"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.190"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -5472,7 +5472,11 @@ string AddBlockReason(const int side, const int cnt)
    if(g_paused) return "已暂停";
    if(!TerminalInfoInteger(TERMINAL_TRADE_ALLOWED)) return "算法交易关";
    if(g_side_off[side]) return "手动停开该侧";
-   if(!g_l2_on && HaltBlocksSide(side)) return "单边停单";
+   // v1.190：显示层区分硬锁与大单边急停（判断条件不变，仅文案更具体）
+   if(!g_l2_on && HaltBlocksSide(side))
+      return (AdverseLocked(side)
+              ? StringFormat("逆势硬锁·剩%d分", MathMax(1, (int)MathCeil((g_adv_lock_until[side] - TimeCurrent()) / 60.0)))
+              : "单边停单");
    if(!g_l2_on && SlowTrendAgainst(side)) return "慢趋势禁逆势";
    if(!g_l2_on && TrendHealthAgainst(side)) return "趋势健康禁逆势";
    if(!g_l2_on && ExBlocksFirst(side)) return "趋势衰竭禁单";
@@ -6055,7 +6059,7 @@ void PanelUpdate(const bool force = false)
    // v1.177：左栏宽度固定为「最长模板行」实测宽度——既不省略内容、按钮横坐标也不漂移。
    // 按钮改一竖后省出的横向空间全部让给左栏，常见长行都能完整显示。
    string twRef[4] = {
-      "黄金网格 Pro v1.189 | 点差 99999 | 余额 999999999 净值 999999999 | 浮盈 -99999.99",
+      "黄金网格 Pro v1.190 | 点差 99999 | 余额 999999999 净值 999999999 | 浮盈 -99999.99",
       "新闻过滤：⛔2026-12-05 14:00 美国非农就业人数（30分钟后，前15/后15分停）",
       "逆势下单拦截：⛔多单 · 硬锁剩1200秒（首单/加仓全拦）",
       "深水补丁：开(仅管存量) · 多8/空8笔(上限8/侧) · 回撤50美元平 · 起手涨跌100/每50加一笔"

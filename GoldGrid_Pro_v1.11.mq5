@@ -275,7 +275,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.206"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.207"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -3887,15 +3887,29 @@ double TodayRealizedPnL()
       long   bjt  = (long)dt + offset + (long)RushDayShiftHours * 3600;
       int d = TodayCutDay((datetime)bjt);
       if(d != day) continue;
+      // v1.207：历史字段偶发返回 EMPTY_VALUE(DBL_MAX)，直接累加会溢出成 INF，
+      //        之后 StringFormat 会输出残缺字符串（面板「今日 +」后面空白）。
+      //        这里先剔除超范围值，再对总额做兜底钳位。
       double p = HistoryDealGetDouble(ticket, DEAL_PROFIT);
       double s = HistoryDealGetDouble(ticket, DEAL_SWAP);
       double c = HistoryDealGetDouble(ticket, DEAL_COMMISSION);
-      if(MathIsValidNumber(p)) sum += p;
-      if(MathIsValidNumber(s)) sum += s;
-      if(MathIsValidNumber(c)) sum += c;
+      if(MathIsValidNumber(p) && MathAbs(p) < 1.0e12) sum += p;
+      if(MathIsValidNumber(s) && MathAbs(s) < 1.0e12) sum += s;
+      if(MathIsValidNumber(c) && MathAbs(c) < 1.0e12) sum += c;
    }
    sum *= TodayPnlScale;
-   cached_pnl = (MathIsValidNumber(sum) ? sum : 0.0);
+   // 最终兜底：非有限数 / 天文数字一律归零，绝不让坏值流到面板字符串
+   if(!MathIsValidNumber(sum) || MathAbs(sum) > 1.0e12)
+   {
+      static bool warned = false;
+      if(!warned)
+      {
+         Print("GP_TODAY 异常汇总值已归零（原始 sum=", sum, " 原始成交额=", total, "）");
+         warned = true;
+      }
+      sum = 0.0;
+   }
+   cached_pnl = sum;
    return cached_pnl;
 }
 
@@ -5767,8 +5781,12 @@ void PanelUpdate(const bool force = false)
 
    // v1.174：基础信息压成 2 行，完整明细挂悬停，避免为 5 个短行各留一行高度
    string modeTip = ManageAllMagics ? "全单模式：手动单也管" : ("仅本EA单 · 魔术号 " + IntegerToString(MagicNumber));
-   double todayPnl = TodayRealizedPnL();     // v1.206 今日已落袋（成交单汇总×倍率，TodayCutHour 切日）
-   string todayTxt = (MathIsValidNumber(todayPnl) ? SignText(todayPnl) : "+0.00");
+   // v1.207：今日已落袋（成交单汇总×倍率，TodayCutHour 切日）。
+   //         不再用 StringFormat("%+.*f")——异常 double 会输出残缺串（「今日 +」后面空白）。
+   //         改用 DoubleToString + 纯拼接，坏值一律先钳成 0。
+   double todayPnl = TodayRealizedPnL();
+   if(!MathIsValidNumber(todayPnl) || MathAbs(todayPnl) > 1.0e12) todayPnl = 0.0;
+   string todayTxt = (todayPnl >= 0.0 ? "+" : "") + DoubleToString(todayPnl, 2);
    string headTip = "模式：" + modeTip + "\n点差：" + IntegerToString((int)spread) + " 点"
                     + "\n余额：" + DoubleToString(bal, 0) + "\n净值：" + DoubleToString(eq, 0)
                     + "\n浮动盈亏：" + SignText(fl) + "\n今日已落袋：" + todayTxt + "（平仓汇总×倍率，北京" + IntegerToString(TodayCutHour) + "点切日，含手续费/库存费）";
@@ -6238,7 +6256,7 @@ void PanelUpdate(const bool force = false)
    // v1.177：左栏宽度固定为「最长模板行」实测宽度——既不省略内容、按钮横坐标也不漂移。
    // 按钮改一竖后省出的横向空间全部让给左栏，常见长行都能完整显示。
    string twRef[4] = {
-      "黄金网格 Pro v1.206 | 点差 99999 | 余额 999999999 净值 999999999 | 浮盈 -99999.99 | 今日 -99999.99",
+      "黄金网格 Pro v1.207 | 点差 99999 | 余额 999999999 净值 999999999 | 浮盈 -99999.99 | 今日 -99999.99",
       "新闻过滤：⛔2026-12-05 14:00 美国非农就业人数（30分钟后，前15/后15分停）",
       "逆势下单拦截：⛔多单 · 硬锁剩1200秒（首单/加仓全拦）",
       "深水补丁：开(仅管存量) · 多8/空8笔(上限8/侧) · 回撤50美元平 · 起手涨跌100/每50加一笔"

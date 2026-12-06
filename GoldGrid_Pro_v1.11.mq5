@@ -271,7 +271,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.201"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.202"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -5838,6 +5838,7 @@ void PanelUpdate(const bool force = false)
    RowAdd(t, c, f, sp, n, "", PanelFg, 6, true);
 
    // v1.174：每侧从 4~6 行压成 2 行（空仓 1 行），未拼进短行的明细全部进悬停
+   int holdLastTextRow = -1;   // v1.202：空单持仓信息最后一行（分隔线前），钉住明细按钮用
    for(int side = 0; side < 2; side++)
    {
       int    cnt   = CountL(side, GL());      // 网格层口径：二层开=二层，关=全部
@@ -5919,6 +5920,10 @@ void PanelUpdate(const bool force = false)
             RowAdd(t, c, f, sp, n, cst, (CatchUpActive(side) ? C'255,205,60' : CLR_DIM), 9, false, cst);
          }
       }
+
+      // v1.202：记录空单持仓信息最后一行的行索引，作明细按钮的纵向锚点
+      // （持仓区在折叠段之前，展开/折叠都不改变这段的位置 → 按钮真正"固定"）
+      if(side == 1 && n > 0) holdLastTextRow = n - 1;
 
       // v1.179：多、空两侧下方各封一条分隔线（原来只在多单后加，空单下方缺一条）
       RowAdd(t, c, f, sp, n, "", PanelFg, 6, true);
@@ -6163,7 +6168,7 @@ void PanelUpdate(const bool force = false)
    // v1.177：左栏宽度固定为「最长模板行」实测宽度——既不省略内容、按钮横坐标也不漂移。
    // 按钮改一竖后省出的横向空间全部让给左栏，常见长行都能完整显示。
    string twRef[4] = {
-      "黄金网格 Pro v1.201 | 点差 99999 | 余额 999999999 净值 999999999 | 浮盈 -99999.99",
+      "黄金网格 Pro v1.202 | 点差 99999 | 余额 999999999 净值 999999999 | 浮盈 -99999.99",
       "新闻过滤：⛔2026-12-05 14:00 美国非农就业人数（30分钟后，前15/后15分停）",
       "逆势下单拦截：⛔多单 · 硬锁剩1200秒（首单/加仓全拦）",
       "深水补丁：开(仅管存量) · 多8/空8笔(上限8/侧) · 回撤50美元平 · 起手涨跌100/每50加一笔"
@@ -6175,7 +6180,7 @@ void PanelUpdate(const bool force = false)
 
    // v1.182：按钮全部显示、移到信息区下方横排。宽度由信息区决定，不再为右侧按钮列留空间。
    // 按钮宽取所有文案最大宽度，保证一行内等宽、不裁字
-   string btxt[35] = {"暂停开单", "平多单", "平空单", "全部平仓",
+   string btxt[34] = {"暂停开单", "平多单", "平空单", "全部平仓",
                       (TrailAny() ? "动态止盈·开" : "动态止盈·关"), "解除停单", "停多单", "停空单",
                       (g_trail_side[0] ? "动态止盈多·开" : "动态止盈多·关"), (g_trail_side[1] ? "动态止盈空·开" : "动态止盈空·关"), "多上限+0.1", "多上限-0.1", "空上限+0.1", "空上限-0.1",
                       "恢复守卫", (g_expand_deep ? "扩距·开" : "扩距·关"), (g_ctban_on ? "逆势禁令·开" : "逆势禁令·关"), (g_l2_on ? "第二层·开" : "第二层·关"), (g_tw_on ? "趋势预警·开" : "趋势预警·关"), (g_tsm_on ? "趋势状态机·开" : "趋势状态机·关"), (g_big_on ? "大单边·开" : "大单边·关"), (g_slow_on ? "慢趋势·开" : "慢趋势·关"), (g_th_on ? "健康度·开" : "健康度·关"), (g_ex_on ? "衰竭·开" : "衰竭·关"),
@@ -6185,9 +6190,9 @@ void PanelUpdate(const bool force = false)
                       "多单追单对冲", "空单追单对冲",
                       (g_hedge_auto[SIDE_BUY]  ? "多单追单对冲自动·开" : "多单追单对冲自动·关"),
                       (g_hedge_auto[SIDE_SELL] ? "空单追单对冲自动·开" : "空单追单对冲自动·关"),
-                      (g_detail_folded ? "明细·展开" : "明细·收起"), ""};
+                      ""};
    int blw = 0;
-   for(int i = 0; i < 35; i++) blw = MathMax(blw, TextW(btxt[i], 10));
+   for(int i = 0; i < 34; i++) blw = MathMax(blw, TextW(btxt[i], 10));
    int btn_bw = blw + 20;                 // 单个按钮宽度
    if(btn_bw < 92) btn_bw = 92;
 
@@ -6225,7 +6230,7 @@ void PanelUpdate(const bool force = false)
       int btn_cols = (inner + 6) / (btn_bw + 6);        // 每行能放的按钮数（含 6px 间隙）
       if(btn_cols < 1) btn_cols = 1;
       if(btn_cols > 6) btn_cols = 6;                    // 最多 6 列，避免面板过宽
-      int btn_rows = (35 + btn_cols - 1) / btn_cols;    // 35 个按钮共几行
+      int btn_rows = (35 + btn_cols - 1) / btn_cols;    // 34 网格按钮+1 独立明细按钮共几行
       int btn_area_h = 8 + btn_rows * 28;               // 按钮区高（上方留 8px 间隙）
       h = pad + 10 + 26 + rows_h + btn_area_h + pad;
 
@@ -6249,8 +6254,10 @@ void PanelUpdate(const bool force = false)
    UI_Rect("GP_BG", x, y, w, h, PanelBg);
 
    int cy = y + pad;
+   int foldBtnY = -1;   // v1.202：空单持仓信息最后一行的 y，明细按钮锚点
    for(int i = 0; i < n; i++)
    {
+      if(i == holdLastTextRow) foldBtnY = cy;
       if(sp[i])
       {
          UI_Rect("GP_SP" + IntegerToString(i), x + pad, cy + sepH / 2, MathMax(40, textw), 1, C'48,56,70');
@@ -6295,9 +6302,9 @@ void PanelUpdate(const bool force = false)
    if(btn_cols > 6) btn_cols = 6;
    int by  = cy + 8;                                   // 信息区最后一行下方 8px 开始
 
-   // 35 个按钮按网格绘制；UI_Button 内部统一配色，颜色参数被忽略
-   int    bnum[35] = {1,2,3,4,6,16,7,8,5,25,26,30,28,29,9,10,11,12,13,14,17,18,19,20,21,22,23,24,15,27,31,32,33,34,35};
-   string btxt2[35] = {g_paused ? "继续开单" : "暂停开单", "平多单", "平空单", "全部平仓",
+   // 34 个按钮按网格绘制；明细按钮 GP_BN35 单独钉在空单持仓信息右侧（见下）
+   int    bnum[34] = {1,2,3,4,6,16,7,8,5,25,26,30,28,29,9,10,11,12,13,14,17,18,19,20,21,22,23,24,15,27,31,32,33,34};
+   string btxt2[34] = {g_paused ? "继续开单" : "暂停开单", "平多单", "平空单", "全部平仓",
                        "解除停单", "恢复守卫", "停多单", "停空单",
                        (TrailAny() ? "动态止盈·开" : "动态止盈·关"), "补仓1笔",
                        (g_freepass_limit_on ? "12单限制·开" : "12单限制·关"),
@@ -6310,9 +6317,8 @@ void PanelUpdate(const bool force = false)
                        (g_big_on ? "大单边·开" : "大单边·关"), (g_slow_on ? "慢趋势·开" : "慢趋势·关"), (g_th_on ? "健康度·开" : "健康度·关"), (g_ex_on ? "衰竭·开" : "衰竭·关"), (g_expand_deep ? "扩距·开" : "扩距·关"), "止盈摊平",
                        "多单追单对冲", "空单追单对冲",
                        (g_hedge_auto[SIDE_BUY]  ? "多单追单对冲自动·开" : "多单追单对冲自动·关"),
-                       (g_hedge_auto[SIDE_SELL] ? "空单追单对冲自动·开" : "空单追单对冲自动·关"),
-                       (g_detail_folded ? "明细·展开" : "明细·收起")};
-   for(int i = 0; i < 35; i++)
+                       (g_hedge_auto[SIDE_SELL] ? "空单追单对冲自动·开" : "空单追单对冲自动·关")};
+   for(int i = 0; i < 34; i++)
    {
       int col = i % btn_cols;
       int row = i / btn_cols;
@@ -6320,6 +6326,12 @@ void PanelUpdate(const bool force = false)
       int byy = by + row * vst;
       UI_Button("GP_BN" + IntegerToString(bnum[i]), bx, byy, btn_bw, bh, btxt2[i], C'42,48,60', PanelFg);
    }
+
+   // v1.202：明细展开/收起按钮单独钉在空单持仓信息行右侧（红框处）。
+   // 锚点行在折叠段之前，展开/折叠都不移动这个按钮。宽度用统一 btn_bw，不裁字。
+   if(foldBtnY >= 0)
+      UI_Button("GP_BN35", x + w - pad - btn_bw, foldBtnY, btn_bw, bh,
+                (g_detail_folded ? "明细·展开" : "明细·收起"), C'42,48,60', PanelFg);
 
    // v1.182：移除「详情」「收起」按钮，面板固定展开
    ObjectDelete(0, "GP_DETAIL");

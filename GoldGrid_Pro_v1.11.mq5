@@ -104,7 +104,7 @@ input int    TrendChainMinScore    = 6;           // 顺势链启动最低大单
 input bool   HaltPriorityOverFreePass = true;     // 单边优先：大单边急停生效时压过11单放行，禁逆势开仓（默认开；面板可切）
 input bool   EnableRushOnHalt      = true;        // 追势单总开关（默认开；大单边急停触发且方向明确时下1笔）
 input double RushLots              = 0.1;         // 追势单固定手数（美分账户 0.1 手=0.1 盎司）
-input int    RushTpPoints          = 500;         // 追势单止盈点数（500点=$5 波动，0.1手盈利=$0.5=50美分）
+input int    RushTpPoints          = 100;         // 追势单止盈点数（100点=$1 波动，0.1手盈利=$0.1=10美分；不加止损）
 input int    RushMaxPerDay         = 3;           // 北京时间每天最多几笔（0=不限；按北京时间 00:00 重置，重挂不清零）
 input int    RushDayShiftHours     = 0;           // 北京时间日相对本机日的平移小时（本机已是北京时间→填0；跑在UTC机器→填8）
 // --- 深水区回调补丁：极端单边（涨跌≥100美元）时用极轻仓、极大间隔逆势接单，赌均值回归；独立通道，不碰网格/顺势链 ---
@@ -267,6 +267,8 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 //==================================================================
 #define SIDE_BUY   0
 #define SIDE_SELL  1
+
+#define EA_VER     "v1.188"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -5524,7 +5526,7 @@ void PanelUpdate(const bool force = false)
    string headTip = StringFormat("模式：%s\n点差：%.0f 点\n余额：%.0f\n净值：%.0f\n浮动盈亏：%s",
                                  modeTip, spread, bal, eq, SignText(fl));
    RowAdd(t, c, f, sp, n,
-          StringFormat("点差 %.0f | 余额 %.0f 净值 %.0f | 浮盈 %s",
+          StringFormat("黄金网格 Pro " EA_VER " | 点差 %.0f | 余额 %.0f 净值 %.0f | 浮盈 %s",
                        spread, bal, eq, SignText(fl)), flc, 10, false, headTip);
    // v1.180：全单模式不再单独占行显示（用户嫌醒目黄字碍眼）；非全单模式仍显示魔术号
    if(!ManageAllMagics)
@@ -5987,7 +5989,7 @@ void PanelUpdate(const bool force = false)
    // v1.177：左栏宽度固定为「最长模板行」实测宽度——既不省略内容、按钮横坐标也不漂移。
    // 按钮改一竖后省出的横向空间全部让给左栏，常见长行都能完整显示。
    string twRef[4] = {
-      "黄金网格 Pro v1.11 | 点差 99999 | 余额 999999999 净值 999999999 | 浮盈 -99999.99",
+      "黄金网格 Pro v1.188 | 点差 99999 | 余额 999999999 净值 999999999 | 浮盈 -99999.99",
       "新闻过滤：⛔2026-12-05 14:00 美国非农就业人数（30分钟后，前15/后15分停）",
       "逆势下单拦截：⛔多单 · 硬锁剩1200秒（首单/加仓全拦）",
       "深水补丁：开(仅管存量) · 多8/空8笔(上限8/侧) · 回撤50美元平 · 起手涨跌100/每50加一笔"
@@ -6214,7 +6216,7 @@ int OnInit()
       return INIT_FAILED;
    }
 
-   PrintFormat("=== 黄金网格 Pro v1.11 启动 ===  品种=%s 点值=%.5f 手数档=%d",
+   PrintFormat("=== 黄金网格 Pro " EA_VER " 启动 ===  品种=%s 点值=%.5f 手数档=%d",
                _Symbol, _Point, ArraySize(g_lots));
    // 实际下单序列：首单固定 InitialLots，之后逐笔吃阶梯 → 启动时打前 14 笔方便肉眼核对
    string ladd = "";

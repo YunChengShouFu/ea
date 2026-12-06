@@ -113,7 +113,7 @@ input int    RushMinScore          = 6;           // v1.191 追势单评分底�
 // --- v1.206 今日已落袋（面板首行）口径 ---
 input group "===== 今日已落袋（面板首行） ====="
 input int    TodayCutHour          = 7;            // 切日时刻（北京时间几点，默认7=DPrime 美区0点冬令时口径；夏令时改6）
-input double TodayPnlScale         = 100.0;        // 显示倍率（成交单原始值若为美元→美分填100；若原始已是美分填1）
+input double TodayPnlScaleV2       = 1.0;          // v1.210 今日倍率：实测成交单原始值已是美分，固定 1（改名强制刷新，旧 TodayPnlScale=100 作废，会把 468.41 放大成 46841）
 // --- 深水区回调补丁：极端单边（涨跌≥100美元）时用极轻仓、极大间隔逆势接单，赌均值回归；独立通道，不碰网格/顺势链 ---
 input bool   EnableDeepPatch       = false;       // 深水回调补丁总开关（默认关；需用时面板「深水补丁」按钮开启）
 input double DeepStartUSD          = 100.0;       // 起手门槛：价格从该侧最后一笔网格单逆行多少美元，开第1笔（默认100美元）
@@ -275,7 +275,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.209"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.210"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -3844,9 +3844,9 @@ int BeijingDay()
 //==================================================================
 // v1.206 今日已落袋：切日时刻 + 显示倍率做成参数（对齐 DPrime）。
 //   口径：以「北京时间 TodayCutHour 点」为日界，所有平仓成交的
-//         profit + swap + commission 之和 × TodayPnlScale。
+//         profit + swap + commission 之和 × TodayPnlScaleV2。
 //   - TodayCutHour=7 对齐 DPrime 美区 0 点(冬令时)口径；夏令时改 6。
-//   - TodayPnlScale=100 把成交单原始值放大成美分；若原始已是美分填 1。
+//   - v1.210：实测成交单原始值已是美分，TodayPnlScaleV2=1（旧名 TodayPnlScale=100 作废）。
 //   - 不受重挂 EA、出入金影响；每秒最多重算一次。
 //==================================================================
 int TodayCutDay(const datetime bj_time)
@@ -3897,7 +3897,7 @@ double TodayRealizedPnL()
       if(s == s && MathAbs(s) < 1.0e12) sum += s;
       if(c == c && MathAbs(c) < 1.0e12) sum += c;
    }
-   sum *= TodayPnlScale;
+   sum *= TodayPnlScaleV2;
    // 最终兜底：非有限数 / 天文数字一律归零，绝不让坏值流到面板字符串
    if(sum != sum || MathAbs(sum) > 1.0e12)
    {
@@ -6265,7 +6265,7 @@ void PanelUpdate(const bool force = false)
    // v1.177：左栏宽度固定为「最长模板行」实测宽度——既不省略内容、按钮横坐标也不漂移。
    // 按钮改一竖后省出的横向空间全部让给左栏，常见长行都能完整显示。
    string twRef[5] = {
-      "黄金网格 Pro v1.209 | 点差 99999 | 余额 999999999 净值 999999999 | 浮盈 -99999.99",
+      "黄金网格 Pro v1.210 | 点差 99999 | 余额 999999999 净值 999999999 | 浮盈 -99999.99",
       "今日已落袋 -99999999.99",
       "新闻过滤：⛔2026-12-05 14:00 美国非农就业人数（30分钟后，前15/后15分停）",
       "逆势下单拦截：⛔多单 · 硬锁剩1200秒（首单/加仓全拦）",

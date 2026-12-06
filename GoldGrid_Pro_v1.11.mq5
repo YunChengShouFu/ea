@@ -271,7 +271,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.204"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.205"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -349,9 +349,9 @@ int      g_tc_auto_dir  = 0;          // 自动模式已为哪个方向起过链
 // v1.183 追势单：北京时间每日计数写进终端全局变量，重挂 EA / 换图表都不清零（同一终端内）
 string   g_rush_gv_cnt  = "";         // 当日已开笔数的全局变量名
 string   g_rush_gv_day  = "";         // 该计数对应北京时间日的全局变量名
-// v1.203 今日已落袋：北京时间日的余额基线写进终端全局变量，重挂 EA / 换图表都不清零
-string   g_today_gv_day = "";         // 余额基线对应的北京时间日的全局变量名
-string   g_today_gv_bal = "";         // 今日起始余额（北京时间 0 点那一刻的账户余额）全局变量名
+// v1.203 今日已落袋余额基线（v1.205 起弃用，改今日成交单汇总；变量保留仅为兼容不再读取）
+string   g_today_gv_day = "";         // 已弃用：余额基线对应的北京时间日的全局变量名
+string   g_today_gv_bal = "";         // 已弃用：今日起始余额全局变量名
 // === 深水区回调补丁状态（独立第三通道） ===
 bool     g_deep_on       = false;     // 运行时开关（OnInit 取 EnableDeepPatch，默认关；面板按钮可切）
 double   g_deep_anchor[2] = {0, 0};   // 各侧锚点价：初次起手时该侧最后一笔网格单开仓价
@@ -3838,36 +3838,53 @@ int BeijingDay()
 }
 
 //==================================================================
-// v1.203 今日已落袋：账户余额差法。
-//   余额 ACCOUNT_BALANCE 只反映已平仓落袋的钱（不含当前浮盈/手续费未结算部分除外），
-//   今日盈利 = 当前余额 - 北京时间今日 0 点的余额基线。
-//   基线存终端全局变量（按 magic+品种隔离），跨日自动重置一次，重挂 EA/换图表不清零。
-//   首次启用（基线不存在）时把当前余额记为基线 → 今日盈利从 EA 首次加载那刻算起。
+// v1.205 今日已落袋：改为「今日成交单汇总法」（原 v1.203 余额差法基线不准）。
+//   口径：北京时间今日 0 点起，所有【平仓类成交】的 profit + swap + commission 之和。
+//         = 当日已落袋的净盈亏（含手续费/库存费），不含当前持仓浮盈。
+//   与 DPrime「今日盈亏」口径对齐；不受重挂 EA、出入金影响。
+//   时间戳：deals 的 DEAL_TIME 是服务器时间，用 (TimeLocal-TimeCurrent) 偏移
+//           换回北京时间日再判断，与 BeijingDay() 同口径。
+//   性能：每秒最多重算一次（PanelUpdate 每 tick 都调），避免反复遍历历史。
 //==================================================================
 double TodayRealizedPnL()
 {
-   if(g_today_gv_day == "" || g_today_gv_bal == "") return 0.0;
-   double bal = AccountInfoDouble(ACCOUNT_BALANCE);
-   // v1.204：EA 刚加载瞬间 AccountInfoDouble 偶发返回 NaN/EMPTY_VALUE，
-   // 若拿它当基线存进全局变量，之后「余额-基线」永远非正常 → 面板数字空白。
-   if(!MathIsValidNumber(bal) || bal < 0.0) return 0.0;
-   int    day = BeijingDay();
-   double saved_day = GlobalVariableGet(g_today_gv_day);
-   if(!MathIsValidNumber(saved_day) || (int)saved_day != day)
+   static datetime last_calc  = 0;
+   static double   cached_pnl = 0.0;
+   datetime now_srv = TimeCurrent();
+   if(now_srv != 0 && now_srv - last_calc < 1) return cached_pnl;   // 每秒算一次
+   last_calc = (last_calc == 0 ? now_srv : now_srv);
+
+   // 服务器时间 → 北京时间日：加上 (本机-服务器) 偏移再取日号
+   long   offset = (long)TimeLocal() - (long)TimeCurrent();
+   int    day    = BeijingDay();
+
+   // 取最近 2 天历史（服务器时间口径），逐笔再按北京时间日过滤，覆盖跨日边界
+   datetime from = (datetime)((long)now_srv - 2 * 86400);
+   datetime to   = (datetime)((long)now_srv + 60);
+   if(!HistorySelect(from, to)) { cached_pnl = 0.0; return cached_pnl; }
+
+   double sum = 0.0;
+   int total  = HistoryDealsTotal();
+   for(int i = 0; i < total; i++)
    {
-      // 跨日 或 首次：以当前余额为今日基线（余额已校验合法）
-      GlobalVariableSet(g_today_gv_day, (double)day);
-      GlobalVariableSet(g_today_gv_bal, bal);
-      return 0.0;
+      ulong ticket = HistoryDealGetTicket(i);
+      if(ticket == 0) continue;
+      // 只统计交易类成交（BUY/SELL），排除入金 BALANCE / 赠金 CREDIT
+      long dtype = HistoryDealGetInteger(ticket, DEAL_TYPE);
+      if(dtype != DEAL_TYPE_BUY && dtype != DEAL_TYPE_SELL) continue;
+      // 北京时间日过滤
+      datetime dt = (datetime)HistoryDealGetInteger(ticket, DEAL_TIME);
+      int d = (int)(((long)dt + offset + (long)RushDayShiftHours * 3600) / 86400);
+      if(d != day) continue;
+      double p = HistoryDealGetDouble(ticket, DEAL_PROFIT);
+      double s = HistoryDealGetDouble(ticket, DEAL_SWAP);
+      double c = HistoryDealGetDouble(ticket, DEAL_COMMISSION);
+      if(MathIsValidNumber(p)) sum += p;
+      if(MathIsValidNumber(s)) sum += s;
+      if(MathIsValidNumber(c)) sum += c;
    }
-   double base = GlobalVariableGet(g_today_gv_bal);
-   if(!MathIsValidNumber(base))   // 旧基线若曾污染，本次用当前余额重建
-   {
-      GlobalVariableSet(g_today_gv_bal, bal);
-      return 0.0;
-   }
-   double pnl = bal - base;
-   return (MathIsValidNumber(pnl) ? pnl : 0.0);
+   cached_pnl = (MathIsValidNumber(sum) ? sum : 0.0);
+   return cached_pnl;
 }
 
 int RushTodayCount()
@@ -5738,11 +5755,11 @@ void PanelUpdate(const bool force = false)
 
    // v1.174：基础信息压成 2 行，完整明细挂悬停，避免为 5 个短行各留一行高度
    string modeTip = ManageAllMagics ? "全单模式：手动单也管" : ("仅本EA单 · 魔术号 " + IntegerToString(MagicNumber));
-   double todayPnl = TodayRealizedPnL();     // v1.203 今日已落袋（账户余额差，北京时间日归零）
+   double todayPnl = TodayRealizedPnL();     // v1.205 今日已落袋（今日成交单汇总，北京时间日归零）
    string todayTxt = (MathIsValidNumber(todayPnl) ? SignText(todayPnl) : "+0.00");
    string headTip = "模式：" + modeTip + "\n点差：" + IntegerToString((int)spread) + " 点"
                     + "\n余额：" + DoubleToString(bal, 0) + "\n净值：" + DoubleToString(eq, 0)
-                    + "\n浮动盈亏：" + SignText(fl) + "\n今日已落袋：" + todayTxt + "（账户余额差，含手续费/库存费）";
+                    + "\n浮动盈亏：" + SignText(fl) + "\n今日已落袋：" + todayTxt + "（今日平仓单汇总，含手续费/库存费）";
    // v1.204：字符串拼接，避免 StringFormat 遇到异常数值静默输出空串导致「今日」后空白
    string headLine = "黄金网格 Pro " EA_VER " | 点差 " + IntegerToString((int)spread)
                      + " | 余额 " + DoubleToString(bal, 0) + " 净值 " + DoubleToString(eq, 0)
@@ -6209,7 +6226,7 @@ void PanelUpdate(const bool force = false)
    // v1.177：左栏宽度固定为「最长模板行」实测宽度——既不省略内容、按钮横坐标也不漂移。
    // 按钮改一竖后省出的横向空间全部让给左栏，常见长行都能完整显示。
    string twRef[4] = {
-      "黄金网格 Pro v1.204 | 点差 99999 | 余额 999999999 净值 999999999 | 浮盈 -99999.99 | 今日 -99999.99",
+      "黄金网格 Pro v1.205 | 点差 99999 | 余额 999999999 净值 999999999 | 浮盈 -99999.99 | 今日 -99999.99",
       "新闻过滤：⛔2026-12-05 14:00 美国非农就业人数（30分钟后，前15/后15分停）",
       "逆势下单拦截：⛔多单 · 硬锁剩1200秒（首单/加仓全拦）",
       "深水补丁：开(仅管存量) · 多8/空8笔(上限8/侧) · 回撤50美元平 · 起手涨跌100/每50加一笔"
@@ -6467,7 +6484,7 @@ int OnInit()
    // v1.183 追势单：全局变量名按 magic+品种隔离，重挂 EA / 换图表都保留当日计数
    g_rush_gv_cnt = "GP_RUSH_CNT_" + IntegerToString(MagicNumber) + "_" + _Symbol;
    g_rush_gv_day = "GP_RUSH_DAY_" + IntegerToString(MagicNumber) + "_" + _Symbol;
-   // v1.203 今日已落袋：基线全局变量名按 magic+品种隔离，重挂 EA / 换图表保留
+   // v1.203 今日已落袋余额基线全局变量（v1.205 起弃用，保留初始化不再读取）
    g_today_gv_day = "GP_TDAY_DAY_" + IntegerToString(MagicNumber) + "_" + _Symbol;
    g_today_gv_bal = "GP_TDAY_BAL_" + IntegerToString(MagicNumber) + "_" + _Symbol;
    PrintFormat("追势单：%s · 每笔 %.2f 手 · TP %d 点 · 北京时间每日%s（全局变量 %s，重挂不清零；本机日平移 %d 小时）",

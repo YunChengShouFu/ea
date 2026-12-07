@@ -275,7 +275,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.211"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.212"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -2177,6 +2177,9 @@ bool TrendChainSignal(int &dir)
 
 bool StartTrendChain(const int adverse_hint = -1)
 {
+   // v1.212：用户拍板彻底禁用顺势链——不稳定。存量★顺单的识别/出场/回撤保护全部保留，
+   //          这里只永久关掉新起链入口（自动/手动都走这里，参数怎么设都不再起链）。
+   return false;
    if(!TerminalInfoInteger(TERMINAL_TRADE_ALLOWED))
    {
       Print("【顺势链】算法交易未开（Ctrl+E），未启动");
@@ -3977,6 +3980,9 @@ bool OpenRushLot(const int side, const double lots, const double tp)
 
 void TryRushOnHalt()
 {
+   // v1.212：用户拍板彻底禁用追势单——不稳定。存量★追单的识别/出场逻辑全部保留，
+   //          这里只永久关掉新开单入口（参数怎么设都不再开）。
+   return;
    if(!EnableRushOnHalt) return;
    if(RushLots <= 0.0 || RushMaxPerDay < 0) return;
    if(g_halt_dir == 0 || g_halt_kind == 2) return;   // 冲突急停方向不明 → 不追
@@ -5767,9 +5773,7 @@ void PanelUpdate(const bool force = false)
       }
    }
 
-   // v1.183：大单边行末尾附追势单今日额度（不增加面板行数）
-   if(EnableRushOnHalt)
-      gtxt += StringFormat(" · 追%d/%d", RushTodayCount(), RushMaxPerDay);
+   // v1.212：追势单已彻底禁用，大单边行不再附追势额度
 
    // v1.182：折叠态已移除（无「收起」按钮，面板固定展开）
 
@@ -6075,8 +6079,9 @@ void PanelUpdate(const bool force = false)
       swTip += "\n" + dtx;
       swTxt += (g_deep_on ? "深水开 · " : "深水关 · ");
    }
-   swTxt += StringFormat("12单限制%s · 单边优先%s · 顺势自动%s", (g_freepass_limit_on ? "开" : "关"),
-                         (g_haltpri_on ? "开" : "关"), (g_tc_auto_on ? "开" : "关"));
+   // v1.212：顺势链已彻底禁用，开关段不再显示「顺势自动」
+   swTxt += StringFormat("12单限制%s · 单边优先%s", (g_freepass_limit_on ? "开" : "关"),
+                         (g_haltpri_on ? "开" : "关"));
    // v1.199 明细折叠：记下开关段起点。折叠时把 n 回退到这里 → 开关段+风控段文字全不画；
    // 异常态行（暂停/停侧/熔断）与下方按钮区在其后攒行，不受影响。只折文字，不折按钮。
    int detail_start_n = n;
@@ -6125,9 +6130,10 @@ void PanelUpdate(const bool force = false)
 
    if(g_tc_active || ChainCountAll() > 0)
    {
-      string one = StringFormat("顺势链：%s %d/%d 笔 · 间隔%.0f点 · 已铺%d笔 · 自动%s",
+      // v1.212：功能已禁用，仅存量链单需要看状态；去掉「自动开/关」字样
+      string one = StringFormat("顺势链存量：%s %d/%d 笔 · 间隔%.0f点 · 已铺%d笔",
                                 (g_tc_side == SIDE_BUY ? "多" : "空"), ChainCountAll(),
-                                ArraySize(g_tc_lots), g_tc_gap, g_tc_step, (g_tc_auto_on ? "开" : "关"));
+                                ArraySize(g_tc_lots), g_tc_gap, g_tc_step);
       riskTip += "\n" + one;
       riskTxt += StringFormat("顺势链%s%d/%d笔 · ", (g_tc_side == SIDE_BUY ? "多" : "空"),
                               ChainCountAll(), ArraySize(g_tc_lots));
@@ -6266,7 +6272,7 @@ void PanelUpdate(const bool force = false)
    // v1.177：左栏宽度固定为「最长模板行」实测宽度——既不省略内容、按钮横坐标也不漂移。
    // 按钮改一竖后省出的横向空间全部让给左栏，常见长行都能完整显示。
    string twRef[5] = {
-      "黄金网格 Pro v1.211 | 点差 99999 | 余额 999999999 净值 999999999 | 浮盈 -99999.99",
+      "黄金网格 Pro v1.212 | 点差 99999 | 余额 999999999 净值 999999999 | 浮盈 -99999.99",
       "今日已落袋 -99999999.99",
       "新闻过滤：⛔2026-12-05 14:00 美国非农就业人数（30分钟后，前15/后15分停）",
       "逆势下单拦截：⛔多单 · 硬锁剩1200秒（首单/加仓全拦）",
@@ -6279,19 +6285,20 @@ void PanelUpdate(const bool force = false)
 
    // v1.182：按钮全部显示、移到信息区下方横排。宽度由信息区决定，不再为右侧按钮列留空间。
    // 按钮宽取所有文案最大宽度，保证一行内等宽、不裁字
-   string btxt[34] = {"暂停开单", "平多单", "平空单", "全部平仓",
+   // v1.212：删掉「顺势自动」按钮（功能已彻底禁用），数组 34→33
+   string btxt[33] = {"暂停开单", "平多单", "平空单", "全部平仓",
                       (TrailAny() ? "动态止盈·开" : "动态止盈·关"), "解除停单", "停多单", "停空单",
                       (g_trail_side[0] ? "动态止盈多·开" : "动态止盈多·关"), (g_trail_side[1] ? "动态止盈空·开" : "动态止盈空·关"), "多上限+0.1", "多上限-0.1", "空上限+0.1", "空上限-0.1",
                       "恢复守卫", (g_expand_deep ? "扩距·开" : "扩距·关"), (g_ctban_on ? "逆势禁令·开" : "逆势禁令·关"), (g_l2_on ? "第二层·开" : "第二层·关"), (g_tw_on ? "趋势预警·开" : "趋势预警·关"), (g_tsm_on ? "趋势状态机·开" : "趋势状态机·关"), (g_big_on ? "大单边·开" : "大单边·关"), (g_slow_on ? "慢趋势·开" : "慢趋势·关"), (g_th_on ? "健康度·开" : "健康度·关"), (g_ex_on ? "衰竭·开" : "衰竭·关"),
                       "补仓1笔", (g_freepass_limit_on ? "12单限制·开" : "12单限制·关"),
-                      "止盈摊平", (g_tc_auto_on ? "顺势自动·开" : "顺势自动·关"),
+                      "止盈摊平",
                       (g_deep_on ? "深水补丁·开" : "深水补丁·关"),
                       "多单追单对冲", "空单追单对冲",
                       (g_hedge_auto[SIDE_BUY]  ? "多单追单对冲自动·开" : "多单追单对冲自动·关"),
                       (g_hedge_auto[SIDE_SELL] ? "空单追单对冲自动·开" : "空单追单对冲自动·关"),
                       ""};
    int blw = 0;
-   for(int i = 0; i < 34; i++) blw = MathMax(blw, TextW(btxt[i], 10));
+   for(int i = 0; i < 33; i++) blw = MathMax(blw, TextW(btxt[i], 10));
    int btn_bw = blw + 20;                 // 单个按钮宽度
    if(btn_bw < 92) btn_bw = 92;
 
@@ -6329,7 +6336,7 @@ void PanelUpdate(const bool force = false)
       int btn_cols = (inner + 6) / (btn_bw + 6);        // 每行能放的按钮数（含 6px 间隙）
       if(btn_cols < 1) btn_cols = 1;
       if(btn_cols > 6) btn_cols = 6;                    // 最多 6 列，避免面板过宽
-      int btn_rows = (35 + btn_cols - 1) / btn_cols;    // 34 网格按钮+1 独立明细按钮共几行
+      int btn_rows = (34 + btn_cols - 1) / btn_cols;    // v1.212：33 网格按钮+1 独立明细按钮共几行
       int btn_area_h = 8 + btn_rows * 28;               // 按钮区高（上方留 8px 间隙）
       h = pad + 10 + 26 + rows_h + btn_area_h + pad;
 
@@ -6401,14 +6408,13 @@ void PanelUpdate(const bool force = false)
    if(btn_cols > 6) btn_cols = 6;
    int by  = cy + 8;                                   // 信息区最后一行下方 8px 开始
 
-   // 34 个按钮按网格绘制；明细按钮 GP_BN35 单独钉在空单持仓信息右侧（见下）
-   int    bnum[34] = {1,2,3,4,6,16,7,8,5,25,26,30,28,29,9,10,11,12,13,14,17,18,19,20,21,22,23,24,15,27,31,32,33,34};
-   string btxt2[34] = {g_paused ? "继续开单" : "暂停开单", "平多单", "平空单", "全部平仓",
+   // v1.212：33 个按钮按网格绘制（删掉 GP_BN28 顺势自动）；明细按钮 GP_BN35 单独钉在空单持仓信息右侧（见下）
+   int    bnum[33] = {1,2,3,4,6,16,7,8,5,25,26,30,29,9,10,11,12,13,14,17,18,19,20,21,22,23,24,15,27,31,32,33,34};
+   string btxt2[33] = {g_paused ? "继续开单" : "暂停开单", "平多单", "平空单", "全部平仓",
                        "解除停单", "恢复守卫", "停多单", "停空单",
                        (TrailAny() ? "动态止盈·开" : "动态止盈·关"), "补仓1笔",
                        (g_freepass_limit_on ? "12单限制·开" : "12单限制·关"),
                        (g_haltpri_on ? "单边优先·开" : "单边优先·关"),
-                       (g_tc_auto_on ? "顺势自动·开" : "顺势自动·关"),
                        (g_deep_on ? "深水补丁·开" : "深水补丁·关"),
                        (g_trail_side[0] ? "动态止盈多·开" : "动态止盈多·关"), (g_trail_side[1] ? "动态止盈空·开" : "动态止盈空·关"),
                        "多上限+0.1", "多上限-0.1", "空上限+0.1", "空上限-0.1",
@@ -6417,7 +6423,7 @@ void PanelUpdate(const bool force = false)
                        "多单追单对冲", "空单追单对冲",
                        (g_hedge_auto[SIDE_BUY]  ? "多单追单对冲自动·开" : "多单追单对冲自动·关"),
                        (g_hedge_auto[SIDE_SELL] ? "空单追单对冲自动·开" : "空单追单对冲自动·关")};
-   for(int i = 0; i < 34; i++)
+   for(int i = 0; i < 33; i++)
    {
       int col = i % btn_cols;
       int row = i / btn_cols;
@@ -6521,17 +6527,15 @@ int OnInit()
    }
    PrintFormat("手数序列（前14笔）：%s", ladd);
    g_expand_deep = ExpandSpacingWhenDeep;
-   g_tc_auto_on  = TrendChainAuto;       // 顺势链自动模式：取参数初值，之后走面板按钮
+   g_tc_auto_on  = false;                // v1.212：顺势链彻底禁用，运行时开关恒关（入口已 return false 双保险）
    // v1.183 追势单：全局变量名按 magic+品种隔离，重挂 EA / 换图表都保留当日计数
    g_rush_gv_cnt = "GP_RUSH_CNT_" + IntegerToString(MagicNumber) + "_" + _Symbol;
    g_rush_gv_day = "GP_RUSH_DAY_" + IntegerToString(MagicNumber) + "_" + _Symbol;
    // v1.203 今日已落袋余额基线全局变量（v1.205 起弃用，保留初始化不再读取）
    g_today_gv_day = "GP_TDAY_DAY_" + IntegerToString(MagicNumber) + "_" + _Symbol;
    g_today_gv_bal = "GP_TDAY_BAL_" + IntegerToString(MagicNumber) + "_" + _Symbol;
-   PrintFormat("追势单：%s · 每笔 %.2f 手 · TP %d 点 · 北京时间每日%s（全局变量 %s，重挂不清零；本机日平移 %d 小时）",
-               (EnableRushOnHalt ? "开" : "关"), RushLots, RushTpPoints,
-               (RushMaxPerDay > 0 ? StringFormat("≤%d 笔", RushMaxPerDay) : "不限笔数"),
-               g_rush_gv_cnt, RushDayShiftHours);
+   // v1.212：追势单已彻底禁用，不再打印开单参数（存量单的全局变量初始化保留）
+   Print("追势单：已彻底禁用（v1.212）；存量单照常管理出场");
    g_deep_on     = EnableDeepPatch;      // 深水补丁：取参数初值（默认关），面板按钮可切
    g_deep_stop_day = 0;
    g_deep_flat_since = 0;
@@ -6925,13 +6929,7 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
       FlattenAllTP();
    }
 
-   else if(sparam == "GP_BN28")
-   {
-      g_tc_auto_on = !g_tc_auto_on;
-      if(!g_tc_auto_on) g_tc_auto_dir = 0;
-      PrintFormat("【面板】顺势链自动模式 %s：%s", (g_tc_auto_on ? "开启" : "关闭"),
-                  (g_tc_auto_on ? "单边方向明确且分数≥6时自动起一条顺势链（不必等7分双向停；同方向只起一次）" : "顺势链已停用（手动启动按钮已移除，需要请打开自动模式）"));
-   }
+   // v1.212：GP_BN28「顺势自动」按钮已删除（功能彻底禁用），点击分支一并移除
 
    else if(sparam == "GP_BN29")
    {

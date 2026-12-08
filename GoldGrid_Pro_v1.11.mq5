@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.173"
-#property description "双向网格：参考EA引擎（38档手数阶梯 + 100/150点间隔 + 统一止盈线 + 即时重开）+ 大单边预测停单"
+#property version   "1.215"
+#property description "双向网格：38档手数阶梯 + 100/150点间隔 + 统一止盈线 + 大单边预测停单 + v1.215超线解锁A+C加固"
 
 #include <Trade\Trade.mqh>
 
@@ -228,6 +228,9 @@ input int    TrimMaxPerDay        = 4;           // 每天最多自动减几笔
 // v1.214 超线解锁：让回调时能补仓摊平解套（原「只减不加」只看浮亏，无解锁口子）
 input bool   TrimReleaseOnReversal = true;       // 转向确认自动解锁：行情确认朝该侧转向（该侧由逆势变顺势）→ 放开该侧补仓；复用回调确认秒数 CtBanRevConfirmSec
 input int    TrimManualReleaseMin  = 30;         // 手动解锁持续分钟（面板「超线解锁」按钮，点一次解除该侧，到点自动恢复只减不加；0=按30分）
+// v1.215 A+C 解锁加固：堵「小回调骗过转向确认→补仓→继续单边→亏损放大」
+input double TrimReleaseScoreGate  = 4.0;        // A 分数关：大单边评分须跌破该值才允许转向解锁（≥该值=单边没熄火，判假回调不解锁）
+input bool   TrimReleaseOneShot    = true;       // C 一次性：每轮转向确认只放行 1 笔补仓，下完立即重锁（关=回到多笔放行）
 
 input group "===== 风控与节奏 ====="
 input double MaxSpreadPoints    = 0.0;           // 点差超过该值暂停开新单（0=不限；默认0＝对齐参考EA不设点差闸）
@@ -424,6 +427,8 @@ datetime g_trim_day   = 0;
 int      g_trim_count = 0;
 // v1.214 手动解锁：点面板按钮后该侧解除「只减不加」到此截止时间（按侧独立），到点自动恢复
 datetime g_trim_manual_until[2] = {0, 0};
+// v1.215 C：一次性补仓放行额度（1=本轮放行1笔；转向消失清零，下完一笔也清零）
+int      g_trim_once_quota[2] = {0, 0};
 
 // --- 大单边预测：判据明细（供日志/CSV/复盘，索引 0..9 对应判据1..10）---
 int      g_feat[12];
@@ -4683,18 +4688,45 @@ void ManageTrim()
       if(g_trim_manual_until[s] > now) continue;
 
       // v1.214 解锁口子②：转向确认自动解锁——行情已确认朝该侧转向（该侧由逆势变顺势）→ 放行补仓摊平。
-      // 复用 g_rev_conf_dir（已按 CtBanRevConfirmSec 秒确认过，防边缘抖动反复开关），只认已确认方向不认瞬时。
-      // 例：单边上涨手握空单超线 → 行情确认转跌(g_rev_conf_dir=-1=DirOf(SELL)) → 空侧解锁，网格可补空摊平。
-      if(TrimReleaseOnReversal && g_rev_conf_dir != 0 && g_rev_conf_dir == DirOf(s))
+      // v1.215 A+C 加固：转向确认只是「短线回撤够」，不等于「大单边结束」。原逻辑一次小回调就全放行补仓，
+      //   回调一过继续大单边→新补的逆势单立刻深套。现加两关：
+      //   A 分数关：大单边评分必须已跌破 TrimReleaseScoreGate（单边熄火），否则判假回调不放行。
+      //   C 一次性：即便放行也只给 1 笔额度，下完立刻重锁；转向消失则额度作废（下一轮重新评估）。
+      bool rev_match = (g_rev_conf_dir != 0 && g_rev_conf_dir == DirOf(s));
+      if(!rev_match) g_trim_once_quota[s] = 0;    // 转向确认消失/反向：本轮额度作废
+
+      if(TrimReleaseOnReversal && rev_match)
       {
-         static datetime last_rel_log = 0;
-         if(now - last_rel_log >= 60)
+         int tdir = 0;
+         int tsc  = BigTrendScore(tdir);
+         // A 分数关：单边没熄火 → 小回调，不解锁
+         if(tsc < TrimReleaseScoreGate)
          {
-            last_rel_log = now;
-            PrintFormat("【超线解锁】%s侧浮亏超线，但行情已确认转向该侧（%s）→ 自动解除只减不加，网格可补仓摊平",
-                        (s == SIDE_BUY ? "多" : "空"), (g_rev_conf_dir > 0 ? "转涨" : "转跌"));
+            // C 一次性：本轮尚未发过额度才发 1 笔（quota 被下单清零后不再重复发，直到转向消失再重来）
+            if(g_trim_once_quota[s] <= 0)
+            {
+               g_trim_once_quota[s] = (TrimReleaseOneShot ? 1 : -1);   // -1=不限（关闭一次性）
+               static datetime last_rel_log = 0;
+               if(now - last_rel_log >= 60)
+               {
+                  last_rel_log = now;
+                  PrintFormat("【超线解锁】%s侧浮亏超线·转向确认（%s）·单边分数%d<%.1f（已熄火）→ %s；本轮额度已发",
+                              (s == SIDE_BUY ? "多" : "空"), (g_rev_conf_dir > 0 ? "转涨" : "转跌"),
+                              tsc, TrimReleaseScoreGate, (TrimReleaseOneShot ? "放行1笔补仓后重锁" : "放行补仓"));
+               }
+            }
+            if(g_trim_once_quota[s] != 0) continue;   // 有额度：该侧本 tick 放行补仓
          }
-         continue;
+         else
+         {
+            static datetime last_deny_log = 0;
+            if(now - last_deny_log >= 120)
+            {
+               last_deny_log = now;
+               PrintFormat("【超线解锁·拒】%s侧转向确认（%s），但单边分数%d≥%.1f（未熄火，判小回调）→ 维持只减不加，不放行补仓",
+                           (s == SIDE_BUY ? "多" : "空"), (g_rev_conf_dir > 0 ? "转涨" : "转跌"), tsc, TrimReleaseScoreGate);
+            }
+         }
       }
 
       g_trim_block[s] = true;
@@ -5530,6 +5562,8 @@ void ManageSide(const int side)
 
    if(OpenPosition(side, next, tag))
    {
+      // v1.215 C：超线解锁放行的一笔已下出 → 额度清零，下一 tick 立即恢复只减不加（防连续补仓放大亏损）
+      if(g_trim_once_quota[side] > 0) g_trim_once_quota[side] = 0;
       if(catch_up)
       {
          g_catch_left[side]--;
@@ -5955,7 +5989,17 @@ void PanelUpdate(const bool force = false)
          unlockTxt += "，手动解锁剩" + IntegerToString(rem) + "分";
       }
       if(TrimReleaseOnReversal && g_rev_conf_dir != 0)
-         unlockTxt += StringFormat("，转向确认解锁(转%s)", (g_rev_conf_dir > 0 ? "涨" : "跌"));
+      {
+         int udir = 0;
+         int usc  = BigTrendScore(udir);
+         if(usc < TrimReleaseScoreGate)
+            unlockTxt += StringFormat("，转%s确认·分数%d<%.0f已解锁%s",
+                                      (g_rev_conf_dir > 0 ? "涨" : "跌"), usc, TrimReleaseScoreGate,
+                                      (TrimReleaseOneShot ? "·一次性1笔" : ""));
+         else
+            unlockTxt += StringFormat("，转%s但分数%d≥%.0f未熄火·拒解锁",
+                                      (g_rev_conf_dir > 0 ? "涨" : "跌"), usc, TrimReleaseScoreGate);
+      }
       string one = StringFormat("逆势减仓  多%s · 空%s（浮亏≥余额%.1f%% 只减不加%s%s）",
                                 (g_trim_block[0] ? "超线" : "正常"), (g_trim_block[1] ? "超线" : "正常"),
                                 TrimLossBalancePct, (TrimAutoClose ? "，自动减仓开" : ""), unlockTxt);

@@ -4,7 +4,7 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.216"
+#property version   "1.217"
 #property description "双向网格：38档手数阶梯 + 100/150点间隔 + 统一止盈线 + 大单边预测停单 + v1.215超线解锁A+C加固"
 
 #include <Trade\Trade.mqh>
@@ -24,7 +24,7 @@ input int    L2MaxCount          = 0;            // 第二层：单边笔数上�
 input double L2GapPoints         = 100.0;        // 第二层：固定加仓间隔（点）
 input int    FastStopMinScore    = 50;           // M15直冲急停：最低总分 0-100（50=5/10，0=不校验）
 // --- 实时强信号升分：收盘判据滞后时，把回撤转向/慢趋势/秒级急冲的幅度折算进大单边评分 ---
-// 只升分数不动方向，封顶 RealtimeBoostCap 分（默认6=只停逆势加仓+首单，绝不触发7分双向停）
+// 只升分数不动方向，封顶 RealtimeBoostCap 分（默认6；v1.217 起停单线=6，故升到6分即触发双向停单）
 input bool   EnableRealtimeBoost  = true;         // 实时强信号升分（默认开）：强行情不再只判 2-3 分
 input int    RealtimeBoostCap     = 6;            // 升分封顶（≤6 只停逆势侧；7 会触发双向停，别轻易改）
 input double RtBoostAddAtr        = 2.0;          // 实时强度≥该×ATR → 至少 5 分（停逆势加仓）
@@ -69,7 +69,7 @@ input bool   EnableBigTrendGuard  = true;        // 启用大单边预测
 input bool   StopAllOnBigTrend    = true;        // 认出来就双向停单（推荐开）
 input int    GuardBlockAddScore   = 5;           // ≥该分：停逆势方向加仓（10 分制）；5=小单边不拦，与急停门槛一致
 input int    GuardBlockFirstScore = 6;           // ≥该分：连逆势方向首单也不开
-input int    GuardStopAllScore    = 7;           // ≥该分：多空全部停止开新单；7=只有强单边才双向停
+input int    GuardStopAllScoreV2    = 6;           // ≥该分：多空全部停止开新单（v1.217 由7改6：升分封顶6分，设7永远触发不了；加V2强制重置图表旧值7）
 input bool   GuardFastStop        = true;        // 急停：不看总分，命中任一形态即双向停单
 input double GuardFastBodyAtr     = 0.35;        // 急停 B：连收平均实体 ≥ 该倍数×M15 ATR（过滤小碎步误报）
 input bool   GuardConflictStop    = false;       // 冲突急停：短周期一边倒但净分很低（多空打架）→ 双向停单；关=小单边不因此停单
@@ -282,7 +282,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.216"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.217"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -2144,7 +2144,7 @@ double ChainTpPrice(const int side, const double ref, double &tp_out)
 
 // 启动一条顺势链。adverse_hint=-1 表示自动取浮亏更深侧；否则传入逆势侧
 // 顺势链信号：方向明确 + 分数够高 + 非横盘放行 + 非冲突急停。
-// v1.153 升分封顶 6 分后，永远到不了 GuardStopAllScore(7) → g_halt_dir 恒 0，
+// v1.153 升分封顶 6 分后，原 GuardStopAllScore=7 永远到不了 → g_halt_dir 恒 0（v1.217 已把停单线降到6，此限制解除），
 // 旧启动闸（要求 HaltActive）使顺势链再也无法启动。改用实时评分方向 g_sc_dir：
 //   单边分数 ≥TrendChainMinScore(6) 且方向明确即可起链，不必等 7 分双向停单。
 // 仍然「只顺单边、非顺势不启动」：方向取 BigTrendScore 的实时方向，冲突急停（多空打架）不算。
@@ -3078,7 +3078,7 @@ int BigTrendScore(int &dir)
    // 但回撤转向/慢趋势/秒级急冲已经在喊单边。把这些实时强度按 ATR 幅度折算进分数：
    //   ≥RtBoostAddAtr×ATR → 至少 5 分（停逆势加仓）
    //   ≥RtBoostFirstAtr×ATR → 至少 6 分（停逆势首单+加仓）
-   // 只升分数、不改方向；封顶 RealtimeBoostCap（默认6），绝不触发 7 分双向停。
+   // 只升分数、不改方向；封顶 RealtimeBoostCap（默认6；v1.217 起停单线=6，升到6分即双向停）。
    // 只在方向明确（dir≠0）且非横盘放行期才升。
    if(EnableRealtimeBoost && dir != 0 && !g_stall_rel)
    {
@@ -3516,7 +3516,7 @@ void TrendSelfCheck()
       int dir = 0;
       int sc  = ComputeFeatures(h1, k, h4, c0, dir);
       total++;
-      if(sc >= GuardStopAllScore) high++;
+      if(sc >= GuardStopAllScoreV2) high++;
 
       if(fh != INVALID_HANDLE)
          FileWrite(fh, TimeToString(t, TIME_DATE | TIME_MINUTES),
@@ -3684,11 +3684,11 @@ void TrendSelfCheck()
    TrendLeadStats();
 
    PrintFormat("停单线 %d 分：%.1f%% 的时间处于停单状态（%d/%d 根）",
-               GuardStopAllScore, 100.0 * high / total, high, total);
+               GuardStopAllScoreV2, 100.0 * high / total, high, total);
 
    if(sug > 0)
-      PrintFormat("【建议】GuardStopAllScore ≈ %d（当前 %d）：该档及以上 8 小时内「顺势/逆势 ≥ 2」，加仓等不到回调",
-                  sug, GuardStopAllScore);
+      PrintFormat("【建议】GuardStopAllScoreV2 ≈ %d（当前 %d）：该档及以上 8 小时内「顺势/逆势 ≥ 2」，加仓等不到回调",
+                  sug, GuardStopAllScoreV2);
    else if(best_s0 > 0)
       PrintFormat("【建议】没有哪一档能做到「顺/逆 ≥ 2」。最高只到 %.2f（%d 分档）——说明这套判据在这段时间里"
                   "没有预测出「一边倒」，靠分数停单会连利润一起停掉；先只保留急停快线，等积累更多数据再定线。",
@@ -4328,7 +4328,7 @@ void ManageBigTrendHalt()
    int  hfeat = 0;
    if(fkind == 2) { int u = 0, d = 0; FeatSplit(u, d); hfeat = MathMax(u, d); }
 
-   if(StopAllOnBigTrend && hdir != 0 && (fast || sc >= GuardStopAllScore) && now >= g_halt_manual)
+   if(StopAllOnBigTrend && hdir != 0 && (fast || sc >= GuardStopAllScoreV2) && now >= g_halt_manual)
    {
       // 已在停单中：价格从极值回撤够多 → 单边大概率走完；但仍要过「平静确认」才真正解除
       if(g_halt_until > now && g_halt_extreme > 0)
@@ -4468,7 +4468,7 @@ void GuardHeartbeat()
    else                                 hstate = "只停多单(顺势空照常)";
    PrintFormat("【大单边心跳】%d/10 分 · %s · %s｜大类100分制：大周期 %+.0f/30 中周期 %+.0f/30 推进突破 %+.0f/25 波动持续 %+.0f/15（合计 %+.0f）｜实时推进 %+.1f×ATR｜停单线 %d 分（%s）｜多 %d 笔 %.2f 手 %+.2f ｜空 %d 笔 %.2f 手 %+.2f ｜点差 %.0f",
                sc, dtxt, FeatText(), g_cat[0], g_cat[1], g_cat[2], g_cat[3], g_score100,
-               g_diag[12], GuardStopAllScore, hstate,
+               g_diag[12], GuardStopAllScoreV2, hstate,
                CountPositions(SIDE_BUY),  SideLots(SIDE_BUY),  SideProfitMoney(SIDE_BUY),
                CountPositions(SIDE_SELL), SideLots(SIDE_SELL), SideProfitMoney(SIDE_SELL),
                SpreadPoints());
@@ -4544,7 +4544,7 @@ void ManageGuard()
       }
    }
 
-   if(GuardCloseLossPercent <= 0.0 || dir == 0 || sc < GuardStopAllScore) return;
+   if(GuardCloseLossPercent <= 0.0 || dir == 0 || sc < GuardStopAllScoreV2) return;
 
    int    counter = (dir > 0) ? SIDE_SELL : SIDE_BUY;
    double balance = AccountInfoDouble(ACCOUNT_BALANCE);
@@ -5181,7 +5181,7 @@ void ComputeTsm()
 
    int st = 0;
    if(g_ex_state >= 2 && g_ex_dir != 0)      { st = 4; d = g_ex_dir; }              // 衰竭：旧趋势进入退出流程
-   else if(HaltActive() || sc >= GuardStopAllScore)           st = 3;
+   else if(HaltActive() || sc >= GuardStopAllScoreV2)           st = 3;
    else if(sc >= GuardBlockFirstScore || g_tw_level >= 2 || g_slow_dir != 0)  st = 2;
    else if(sc >= GuardBlockAddScore || g_tw_level >= 1)       st = 1;
 
@@ -6680,7 +6680,7 @@ int OnInit()
                   InitialTpPoints, DecreaseTpPoints, TpMinProfitPoints);
    PrintFormat("大单边预测：%s  逆势停加 %d/10 分 / 逆势停首单 %d/10 分 / 双向停单 %d/10 分（保持 %d 分钟）",
                (EnableBigTrendGuard ? "开启" : "关闭"), GuardBlockAddScore, GuardBlockFirstScore,
-               GuardStopAllScore, GuardStopAllMinutes);
+               GuardStopAllScoreV2, GuardStopAllMinutes);
    PrintFormat("急停快线：%s（A 三根推进≥2.0×ATR 且拉伸≥2.0×ATR 同向 / B 三根推进≥1.5×ATR 且连续≥%d 根同向收盘；命中任一即双向停单）",
                (GuardFastStop ? "开" : "关"), ConsecutiveCloses);
    PrintFormat("冲突急停：%s（单向判据 ≥%d 个但净分 ≤%d → 双向停单；续期上限 %d 次）",

@@ -275,7 +275,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.212"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.213"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -324,6 +324,7 @@ bool     g_l2_on      = false;         // 第二层开关（面板按钮）：�
 bool     g_freepass_limit_on = false;  // 12单限制开关（面板按钮）：默认关=≤12单放行不受趋势限制；开=≤12单也要过趋势闸门
 bool     g_haltpri_on = true;          // 单边优先开关（面板按钮）：默认开=大单边急停压过12单放行，禁逆势开仓
 bool     g_detail_folded = true;       // v1.199 明细折叠（面板按钮 GP_BN35）：默认折叠=隐藏开关/风控两段明细；点按钮展开。只折文字不折按钮
+bool     g_diag_hidden  = false;       // v1.213 红框趋势诊断明细隐藏（面板按钮 GP_BN36）：默认 false=展示秒级预判/回撤转向/趋势预警/趋势状态机；点按钮隐藏。只折文字不折按钮
 // === 滑点检测 + 超阈暂停 ===
 datetime g_slip_pause_until = 0;       // 滑点超阈后的开仓暂停截止时刻（只停开新仓）
 double   g_slip_last = 0.0;            // 最近一笔实际滑点（点，正=对己不利）
@@ -5928,7 +5929,10 @@ void PanelUpdate(const bool force = false)
       blockTxt = StringSubstr(blockTxt, 0, StringLen(blockTxt) - 3);
 
    RowAdd(t, c, f, sp, n, trendTxt, gclr, 10, false, trendTip);
+   int diagAnchorRow = n - 1;   // v1.213：大单边预测行索引，明细隐藏按钮钉这一行右侧（该行恒显示，锚点稳定）
    // v1.178：趋势判据全部直接铺开（首行 gtxt 已显示，去掉避免重复），不再靠悬停
+   // v1.213：红框那 4 行诊断明细可用面板按钮整体隐藏；默认展示（g_diag_hidden=false）
+   if(!g_diag_hidden)
    {
       string tdetail = trendTip;
       int p = StringFind(tdetail, "\n");
@@ -6272,7 +6276,7 @@ void PanelUpdate(const bool force = false)
    // v1.177：左栏宽度固定为「最长模板行」实测宽度——既不省略内容、按钮横坐标也不漂移。
    // 按钮改一竖后省出的横向空间全部让给左栏，常见长行都能完整显示。
    string twRef[5] = {
-      "黄金网格 Pro v1.212 | 点差 99999 | 余额 999999999 净值 999999999 | 浮盈 -99999.99",
+      "黄金网格 Pro v1.213 | 点差 99999 | 余额 999999999 净值 999999999 | 浮盈 -99999.99",
       "今日已落袋 -99999999.99",
       "新闻过滤：⛔2026-12-05 14:00 美国非农就业人数（30分钟后，前15/后15分停）",
       "逆势下单拦截：⛔多单 · 硬锁剩1200秒（首单/加仓全拦）",
@@ -6361,9 +6365,11 @@ void PanelUpdate(const bool force = false)
 
    int cy = y + pad;
    int foldBtnY = -1;   // v1.202：空单持仓信息最后一行的 y，明细按钮锚点
+   int diagBtnY = -1;   // v1.213：大单边预测行的 y，红框诊断明细隐藏按钮锚点
    for(int i = 0; i < n; i++)
    {
       if(i == holdLastTextRow) foldBtnY = cy;
+      if(i == diagAnchorRow)   diagBtnY = cy;
       if(sp[i])
       {
          UI_Rect("GP_SP" + IntegerToString(i), x + pad, cy + sepH / 2, MathMax(40, textw), 1, C'48,56,70');
@@ -6437,6 +6443,11 @@ void PanelUpdate(const bool force = false)
    if(foldBtnY >= 0)
       UI_Button("GP_BN35", x + w - pad - btn_bw, foldBtnY, btn_bw, bh,
                 (g_detail_folded ? "明细·展开" : "明细·收起"), C'42,48,60', PanelFg);
+
+   // v1.213：红框那 4 行趋势诊断明细的隐藏按钮，钉在「大单边预测」行右侧（该行恒显示，锚点不随折叠漂移）
+   if(diagBtnY >= 0)
+      UI_Button("GP_BN36", x + w - pad - btn_bw, diagBtnY, btn_bw, bh,
+                (g_diag_hidden ? "明细·显示" : "明细·隐藏"), C'42,48,60', PanelFg);
 
    // v1.182：移除「详情」「收起」按钮，面板固定展开
    ObjectDelete(0, "GP_DETAIL");
@@ -6977,6 +6988,13 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
       // v1.199 明细折叠：只折开关/风控两段文字，按钮区始终保留
       g_detail_folded = !g_detail_folded;
       PrintFormat("【面板】状态明细已%s（开关/风控文字，按钮区不受影响）", g_detail_folded ? "折叠收起" : "展开显示");
+   }
+
+   else if(sparam == "GP_BN36")
+   {
+      // v1.213 红框趋势诊断明细隐藏：只折秒级预判/回撤转向/趋势预警/趋势状态机 4 行，按钮区不受影响
+      g_diag_hidden = !g_diag_hidden;
+      PrintFormat("【面板】红框趋势诊断明细已%s（默认展示，按钮区不受影响）", g_diag_hidden ? "隐藏" : "显示");
    }
 
    else if(sparam == "GP_BN11" || sparam == "GP_BN12" || sparam == "GP_BN13" || sparam == "GP_BN14")

@@ -4,7 +4,7 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.218"
+#property version   "1.219"
 #property description "双向网格：38档手数阶梯 + 100/150点间隔 + 统一止盈线 + 大单边预测停单 + v1.215超线解锁A+C加固"
 
 #include <Trade\Trade.mqh>
@@ -164,7 +164,7 @@ input double FastBurstStopMult     = 0.55;        // 净推进≥该倍数×M15A
 // 横盘快速放行：价格一平静就立刻清掉「急跌/转跌/单边方向」状态、恢复双向下单（秒级判定，不等K线收盘）
 input bool   EnableStallClear      = true;        // 横盘快速放行（秒级判定，平静即放行，推荐开）
 input int    StallSeconds          = 120;         // 秒级平静回看窗口：近 N 秒高低振幅收窄视为横盘（默认120秒）
-input double StallRangeAtr         = 0.4;         // 近 StallSeconds 秒高低振幅 < 该倍数×M15ATR → 判横盘放行
+input double StallRangeAtrV2       = 0.9;         // 近 StallSeconds 秒高低振幅 < 该倍数×M15ATR → 判横盘放行（v1.219 由0.4放宽到0.9：横盘振幅达不到0.4导致横盘放行形同虚设、转向闸在横盘里疯狂误拦多空加仓；加V2强制重置图表旧值0.4）
 input int    StallLookBars         = 4;           // 缓冲不足(刚挂载)时回退用的 M15 根数（一般不用调）
 input bool   StallNeedTrendOk      = true;        // 横盘放行需过「趋势三关」：急冲停/趋势不强化/未破极值
 input double StallTrendMinAtr      = 1.5;         // 近12根M15净位移≥此倍数ATR视为有趋势，必须过三关
@@ -282,7 +282,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.218"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.219"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -2690,7 +2690,7 @@ string FeatText()
 //------------------------------------------------------------------
 void StallFinalize(const double span, const double atr)
 {
-   g_stalled   = (span < StallRangeAtr);
+   g_stalled   = (span < StallRangeAtrV2);
    g_stall_rel = false;
    if(!g_stalled) return;
    g_stall_rel = true;                                  // 默认可放行

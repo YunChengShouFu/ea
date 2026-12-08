@@ -231,6 +231,7 @@ input int    TrimManualReleaseMin  = 30;         // 手动解锁持续分钟（�
 // v1.215 A+C 解锁加固：堵「小回调骗过转向确认→补仓→继续单边→亏损放大」
 input double TrimReleaseScoreGate  = 4.0;        // A 分数关：大单边评分须跌破该值才允许转向解锁（≥该值=单边没熄火，判假回调不解锁）
 input bool   TrimReleaseOneShot    = true;       // C 一次性：每轮转向确认只放行 1 笔补仓，下完立即重锁（关=回到多笔放行）
+input int    TrimFlatReopenMin     = 30;         // v1.215 超线侧减到0笔后重开冷却分钟（防砍光后下一tick立刻重开首单又套；0=不设冷却）
 
 input group "===== 风控与节奏 ====="
 input double MaxSpreadPoints    = 0.0;           // 点差超过该值暂停开新单（0=不限；默认0＝对齐参考EA不设点差闸）
@@ -281,7 +282,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.214"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.215"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -429,6 +430,8 @@ int      g_trim_count = 0;
 datetime g_trim_manual_until[2] = {0, 0};
 // v1.215 C：一次性补仓放行额度（1=本轮放行1笔；转向消失清零，下完一笔也清零）
 int      g_trim_once_quota[2] = {0, 0};
+// v1.215 超线侧减到0笔后的重开冷却截止（该侧清仓后多久才允许重新开首单）
+datetime g_trim_flat_until[2] = {0, 0};
 
 // --- 大单边预测：判据明细（供日志/CSV/复盘，索引 0..9 对应判据1..10）---
 int      g_feat[12];
@@ -4746,6 +4749,15 @@ void ManageTrim()
    if(CountPositions(ws) <= 1) return;                  // 只剩一笔时不动，留给止盈/强平线
    if(!CloseWorstPosition(ws, "浮亏超线")) return;
 
+   // v1.215：超线侧被减到 0 笔 → 浮亏清零使 g_trim_block 自动解除、≤12笔又触发 InFreePass，
+   //   下一 tick 会立刻重开首单又套进去。这里给该侧设重开冷却，期间首单一律不开。
+   if(CountPositions(ws) <= 0 && TrimFlatReopenMin > 0)
+   {
+      g_trim_flat_until[ws] = TimeCurrent() + (datetime)(TrimFlatReopenMin * 60);
+      PrintFormat("【超线清仓·重开冷却】%s侧已减到0笔，%d分钟内不开首单（防立刻重开又套）",
+                  (ws == SIDE_BUY ? "多" : "空"), TrimFlatReopenMin);
+   }
+
    g_trim_count++;
    int gap = (TrimEveryMinutes > 0 ? TrimEveryMinutes : 20);
    g_trim_next = TimeCurrent() + gap * 60;
@@ -5272,6 +5284,9 @@ bool CanOpenNew(const int side, const bool l2first = false)
 {
    if(g_paused) return false;
 
+   // v1.215：超线侧减到0笔后的重开冷却——首单/加仓都走这里，冷却期内该侧一律不开（解锁额度也不豁免，防刚砍就重开又套）
+   if(g_trim_flat_until[side] > TimeCurrent()) return false;
+
    // 算法交易总开关（MT5 工具栏的「算法交易」按钮）：关着时所有下单都会被拒 ret=10027，
    // 且每笔都打一条日志 → 刷屏。这里提前拦下并提示，日志一分钟最多一条。
    if(!TerminalInfoInteger(TERMINAL_TRADE_ALLOWED))
@@ -5417,6 +5432,9 @@ void TryOpenFirst(const int side)
    string why = "";
    if(g_side_off[side])                          why = "该侧被「停多单/停空单」按钮停了（面板有红字，再点一次解除）";
    else if(g_paused)                             why = "面板「暂停开单」处于暂停状态";
+   else if(g_trim_flat_until[side] > TimeCurrent())
+                                                 why = StringFormat("超线清仓后重开冷却还剩 %d 分钟（TrimFlatReopenMin）",
+                                                                    (int)MathCeil((g_trim_flat_until[side] - TimeCurrent()) / 60.0));
    // v1.201：删除二层 M5 动量预测诊断；一层/二层统一走全套趋势闸（去掉 g_l2_on 豁免）
    else if(TimeCurrent() < g_reopen_after[side]) why = StringFormat("平仓后重开冷却还剩 %d 秒（ReopenDelaySeconds）",
                                                                    (int)(g_reopen_after[side] - TimeCurrent()));
@@ -6000,6 +6018,10 @@ void PanelUpdate(const bool force = false)
             unlockTxt += StringFormat("，转%s但分数%d≥%.0f未熄火·拒解锁",
                                       (g_rev_conf_dir > 0 ? "涨" : "跌"), usc, TrimReleaseScoreGate);
       }
+      for(int cs = 0; cs < 2; cs++)
+         if(g_trim_flat_until[cs] > nowT)
+            unlockTxt += StringFormat("，%s清仓冷却%d分", (cs == SIDE_BUY ? "多" : "空"),
+                                      (int)MathCeil((g_trim_flat_until[cs] - nowT) / 60.0));
       string one = StringFormat("逆势减仓  多%s · 空%s（浮亏≥余额%.1f%% 只减不加%s%s）",
                                 (g_trim_block[0] ? "超线" : "正常"), (g_trim_block[1] ? "超线" : "正常"),
                                 TrimLossBalancePct, (TrimAutoClose ? "，自动减仓开" : ""), unlockTxt);
@@ -6578,6 +6600,7 @@ int OnInit()
       g_lock_until[s]  = 0;
       g_lock_from[s]   = 0;
       g_reopen_after[s] = 0;
+      g_trim_flat_until[s] = 0;    // v1.215：重挂清掉超线清仓冷却（可由面板手动全平后立即重开）
    }
    g_paused   = false;
    g_guard_on = EnableBigTrendGuard;
@@ -6820,6 +6843,8 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
       CloseSide(SIDE_SELL, "手动全平");
       g_reopen_after[SIDE_BUY]  = 0;
       g_reopen_after[SIDE_SELL] = 0;
+      g_trim_flat_until[SIDE_BUY] = 0;   // v1.215：手动全平立即清冷却，下一 tick 正常重开
+      g_trim_flat_until[SIDE_SELL] = 0;
    }
    else if(sparam == "GP_BN7")
    {

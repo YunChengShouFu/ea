@@ -225,6 +225,9 @@ input double TrimLossBalancePct   = 6.0;         // 触发线（余额百分比�
 input bool   TrimAutoClose        = false;       // 是否自动平掉最差的一笔（默认关＝只拦加仓）
 input int    TrimEveryMinutes     = 20;          // 自动减仓间隔（分钟，仅 TrimAutoClose 生效）
 input int    TrimMaxPerDay        = 4;           // 每天最多自动减几笔
+// v1.214 超线解锁：让回调时能补仓摊平解套（原「只减不加」只看浮亏，无解锁口子）
+input bool   TrimReleaseOnReversal = true;       // 转向确认自动解锁：行情确认朝该侧转向（该侧由逆势变顺势）→ 放开该侧补仓；复用回调确认秒数 CtBanRevConfirmSec
+input int    TrimManualReleaseMin  = 30;         // 手动解锁持续分钟（面板「超线解锁」按钮，点一次解除该侧，到点自动恢复只减不加；0=按30分）
 
 input group "===== 风控与节奏 ====="
 input double MaxSpreadPoints    = 0.0;           // 点差超过该值暂停开新单（0=不限；默认0＝对齐参考EA不设点差闸）
@@ -275,7 +278,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.213"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.214"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -419,6 +422,8 @@ bool     g_trim_block[2] = {false, false};
 datetime g_trim_next  = 0;
 datetime g_trim_day   = 0;
 int      g_trim_count = 0;
+// v1.214 手动解锁：点面板按钮后该侧解除「只减不加」到此截止时间（按侧独立），到点自动恢复
+datetime g_trim_manual_until[2] = {0, 0};
 
 // --- 大单边预测：判据明细（供日志/CSV/复盘，索引 0..9 对应判据1..10）---
 int      g_feat[12];
@@ -4668,10 +4673,30 @@ void ManageTrim()
    if(line <= 0.0) return;
 
    bool any = false;
+   datetime now = TimeCurrent();
    for(int s = 0; s < 2; s++)
    {
       if(CountPositions(s) <= 0) continue;
       if(SideProfitMoney(s) > -line) continue;
+
+      // v1.214 解锁口子①：手动解锁——面板「超线解锁」点过、且未到期 → 该侧放行补仓摊平
+      if(g_trim_manual_until[s] > now) continue;
+
+      // v1.214 解锁口子②：转向确认自动解锁——行情已确认朝该侧转向（该侧由逆势变顺势）→ 放行补仓摊平。
+      // 复用 g_rev_conf_dir（已按 CtBanRevConfirmSec 秒确认过，防边缘抖动反复开关），只认已确认方向不认瞬时。
+      // 例：单边上涨手握空单超线 → 行情确认转跌(g_rev_conf_dir=-1=DirOf(SELL)) → 空侧解锁，网格可补空摊平。
+      if(TrimReleaseOnReversal && g_rev_conf_dir != 0 && g_rev_conf_dir == DirOf(s))
+      {
+         static datetime last_rel_log = 0;
+         if(now - last_rel_log >= 60)
+         {
+            last_rel_log = now;
+            PrintFormat("【超线解锁】%s侧浮亏超线，但行情已确认转向该侧（%s）→ 自动解除只减不加，网格可补仓摊平",
+                        (s == SIDE_BUY ? "多" : "空"), (g_rev_conf_dir > 0 ? "转涨" : "转跌"));
+         }
+         continue;
+      }
+
       g_trim_block[s] = true;
       any = true;
    }
@@ -5919,9 +5944,21 @@ void PanelUpdate(const bool force = false)
    }
    if(g_trim_block[0] || g_trim_block[1])
    {
-      string one = StringFormat("逆势减仓  多%s · 空%s（浮亏≥余额%.1f%% 只减不加%s）",
+      // v1.214：显示解锁状态（手动解锁剩余分钟 / 已确认转向自动解锁），避免"超线却不知已放行"
+      string unlockTxt = "";
+      datetime nowT = TimeCurrent();
+      if(g_trim_manual_until[SIDE_BUY] > nowT || g_trim_manual_until[SIDE_SELL] > nowT)
+      {
+         int rem = 0;
+         if(g_trim_manual_until[SIDE_BUY]  > nowT) rem = (int)MathCeil((g_trim_manual_until[SIDE_BUY]  - nowT) / 60.0);
+         if(g_trim_manual_until[SIDE_SELL] > nowT) rem = MathMax(rem, (int)MathCeil((g_trim_manual_until[SIDE_SELL] - nowT) / 60.0));
+         unlockTxt += "，手动解锁剩" + IntegerToString(rem) + "分";
+      }
+      if(TrimReleaseOnReversal && g_rev_conf_dir != 0)
+         unlockTxt += StringFormat("，转向确认解锁(转%s)", (g_rev_conf_dir > 0 ? "涨" : "跌"));
+      string one = StringFormat("逆势减仓  多%s · 空%s（浮亏≥余额%.1f%% 只减不加%s%s）",
                                 (g_trim_block[0] ? "超线" : "正常"), (g_trim_block[1] ? "超线" : "正常"),
-                                TrimLossBalancePct, (TrimAutoClose ? "，自动减仓开" : ""));
+                                TrimLossBalancePct, (TrimAutoClose ? "，自动减仓开" : ""), unlockTxt);
       trendTip += "\n" + one; blockTip += "\n" + one;
       blockTxt += "逆势减仓超线 · ";
    }
@@ -6276,7 +6313,7 @@ void PanelUpdate(const bool force = false)
    // v1.177：左栏宽度固定为「最长模板行」实测宽度——既不省略内容、按钮横坐标也不漂移。
    // 按钮改一竖后省出的横向空间全部让给左栏，常见长行都能完整显示。
    string twRef[5] = {
-      "黄金网格 Pro v1.213 | 点差 99999 | 余额 999999999 净值 999999999 | 浮盈 -99999.99",
+      "黄金网格 Pro v1.214 | 点差 99999 | 余额 999999999 净值 999999999 | 浮盈 -99999.99",
       "今日已落袋 -99999999.99",
       "新闻过滤：⛔2026-12-05 14:00 美国非农就业人数（30分钟后，前15/后15分停）",
       "逆势下单拦截：⛔多单 · 硬锁剩1200秒（首单/加仓全拦）",
@@ -6340,7 +6377,7 @@ void PanelUpdate(const bool force = false)
       int btn_cols = (inner + 6) / (btn_bw + 6);        // 每行能放的按钮数（含 6px 间隙）
       if(btn_cols < 1) btn_cols = 1;
       if(btn_cols > 6) btn_cols = 6;                    // 最多 6 列，避免面板过宽
-      int btn_rows = (34 + btn_cols - 1) / btn_cols;    // v1.212：33 网格按钮+1 独立明细按钮共几行
+      int btn_rows = (35 + btn_cols - 1) / btn_cols;    // v1.214：34 网格按钮+1 独立明细按钮共几行
       int btn_area_h = 8 + btn_rows * 28;               // 按钮区高（上方留 8px 间隙）
       h = pad + 10 + 26 + rows_h + btn_area_h + pad;
 
@@ -6414,9 +6451,9 @@ void PanelUpdate(const bool force = false)
    if(btn_cols > 6) btn_cols = 6;
    int by  = cy + 8;                                   // 信息区最后一行下方 8px 开始
 
-   // v1.212：33 个按钮按网格绘制（删掉 GP_BN28 顺势自动）；明细按钮 GP_BN35 单独钉在空单持仓信息右侧（见下）
-   int    bnum[33] = {1,2,3,4,6,16,7,8,5,25,26,30,29,9,10,11,12,13,14,17,18,19,20,21,22,23,24,15,27,31,32,33,34};
-   string btxt2[33] = {g_paused ? "继续开单" : "暂停开单", "平多单", "平空单", "全部平仓",
+   // v1.214：34 个按钮按网格绘制（新增 GP_BN37 超线解锁）；明细按钮 GP_BN35 单独钉在空单持仓信息右侧（见下）
+   int    bnum[34] = {1,2,3,4,6,16,7,8,5,25,26,30,29,9,10,11,12,13,14,17,18,19,20,21,22,23,24,15,27,31,32,33,34,37};
+   string btxt2[34] = {g_paused ? "继续开单" : "暂停开单", "平多单", "平空单", "全部平仓",
                        "解除停单", "恢复守卫", "停多单", "停空单",
                        (TrailAny() ? "动态止盈·开" : "动态止盈·关"), "补仓1笔",
                        (g_freepass_limit_on ? "12单限制·开" : "12单限制·关"),
@@ -6428,8 +6465,9 @@ void PanelUpdate(const bool force = false)
                        (g_big_on ? "大单边·开" : "大单边·关"), (g_slow_on ? "慢趋势·开" : "慢趋势·关"), (g_th_on ? "健康度·开" : "健康度·关"), (g_ex_on ? "衰竭·开" : "衰竭·关"), (g_expand_deep ? "扩距·开" : "扩距·关"), "止盈摊平",
                        "多单追单对冲", "空单追单对冲",
                        (g_hedge_auto[SIDE_BUY]  ? "多单追单对冲自动·开" : "多单追单对冲自动·关"),
-                       (g_hedge_auto[SIDE_SELL] ? "空单追单对冲自动·开" : "空单追单对冲自动·关")};
-   for(int i = 0; i < 33; i++)
+                       (g_hedge_auto[SIDE_SELL] ? "空单追单对冲自动·开" : "空单追单对冲自动·关"),
+                       "超线解锁"};
+   for(int i = 0; i < 34; i++)
    {
       int col = i % btn_cols;
       int row = i / btn_cols;
@@ -6995,6 +7033,17 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
       // v1.213 红框趋势诊断明细隐藏：只折秒级预判/回撤转向/趋势预警/趋势状态机 4 行，按钮区不受影响
       g_diag_hidden = !g_diag_hidden;
       PrintFormat("【面板】红框趋势诊断明细已%s（默认展示，按钮区不受影响）", g_diag_hidden ? "隐藏" : "显示");
+   }
+
+   else if(sparam == "GP_BN37")
+   {
+      // v1.214 手动超线解锁：解除两侧「只减不加」一段时间，让网格能补仓摊平；到点自动恢复保护。
+      int mins = (TrimManualReleaseMin > 0 ? TrimManualReleaseMin : 30);
+      datetime until = TimeCurrent() + mins * 60;
+      g_trim_manual_until[SIDE_BUY]  = until;
+      g_trim_manual_until[SIDE_SELL] = until;
+      PrintFormat("【面板】手动解除超线只减不加：多空两侧放行 %d 分钟（到点自动恢复）；当前多%s/空%s",
+                  mins, (g_trim_block[SIDE_BUY] ? "超线" : "正常"), (g_trim_block[SIDE_SELL] ? "超线" : "正常"));
    }
 
    else if(sparam == "GP_BN11" || sparam == "GP_BN12" || sparam == "GP_BN13" || sparam == "GP_BN14")

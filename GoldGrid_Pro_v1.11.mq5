@@ -288,7 +288,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.236"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.237"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -6049,11 +6049,16 @@ void PanelUpdate(const bool force = false)
    string trendTxt = gtxt;
    string blockTip = "";
    string blockTxt = "";
+   // v1.237：面板显示与真实拦单同源——震荡全放期(bFree)不显示任何「禁逆势/拦截/⛔」字样。
+   //   bFree 与 8 道闸的 WideStallFree() 同一函数，杜绝「标签说放行、面板还喊拦截」打架。
+   bool bFree = WideStallFree();
    // v1.224 B：趋势短行最前面展示唯一权威方向，所有判逆势闸都按它拦单，避免各模块方向打架误导。
    {
       string staleTag = (g_trend_stale ? "（横盘沿用）" : "");   // v1.230：删「仅保超11笔侧」，11笔概念 v1.228 已废止
-      string authTxt = (g_trend_dir > 0 ? "权威方向 涨（禁逆势空）" :
-                        (g_trend_dir < 0 ? "权威方向 跌（禁逆势多）" : "权威方向 无（方向未明确）")) + staleTag;
+      string dirTxt = (g_trend_dir > 0 ? "涨" : (g_trend_dir < 0 ? "跌" : "无"));
+      string authTail = (g_trend_dir == 0 ? "（方向未明确）"
+                         : (bFree ? "（震荡·逆势放行）" : (g_trend_dir > 0 ? "（禁逆势空）" : "（禁逆势多）")));
+      string authTxt = "权威方向 " + dirTxt + authTail + staleTag;
       trendTip += "\n" + authTxt + "｜v1.224 起慢趋势/健康/预警/状态机均以此方向为准；横盘期沿用最后方向";   // v1.230：删「≤11笔侧仍放行」
       trendTxt += " ｜" + (g_trend_dir > 0 ? "权威↑涨" : (g_trend_dir < 0 ? "权威↓跌" : "权威—")) +
                   (g_trend_stale ? "·横盘沿用" : "");
@@ -6066,9 +6071,10 @@ void PanelUpdate(const bool force = false)
       bool   quiet = g_stalled;
       string bs = (quiet ? (g_stall_rel ? "横盘" : "横盘·趋势未退") : (g_burst_dir > 0 ? "急涨" : (g_burst_dir < 0 ? "急跌" : "—")));
       string one = StringFormat("秒级预判  %d 秒 %s %.1f×ATR%s", FastBurstSec, bs, ab,
-                                (quiet ? "" :
-                                 (ab >= FastBurstStopMult ? " → 已触发急停" :
-                                  (ab >= FastBurstAtrMult ? " → 拦逆势加仓" : ""))));
+                                (bFree ? "" :
+                                 (quiet ? "" :
+                                  (ab >= FastBurstStopMult ? " → 已触发急停" :
+                                   (ab >= FastBurstAtrMult ? " → 拦逆势加仓" : "")))));
       trendTip += "\n" + one;
       if(quiet || ab >= FastBurstAtrMult)
          trendTxt += " | 秒级 " + bs + (quiet ? "" : StringFormat(" %.1f×ATR", ab));
@@ -6078,7 +6084,7 @@ void PanelUpdate(const bool force = false)
    {
       string rs = (g_rev_dir > 0 ? "转涨" : (g_rev_dir < 0 ? "转跌" : "—"));
       string one = StringFormat("回撤转向  %s  高回撤 %.1f / 低反弹 %.1f×ATR%s", rs, g_rev_dn, g_rev_up,
-                                (g_rev_dir < 0 ? " → 停多单" : (g_rev_dir > 0 ? " → 停空单" : "")));
+                                (bFree ? "" : (g_rev_dir < 0 ? " → 停多单" : (g_rev_dir > 0 ? " → 停空单" : ""))));
       trendTip += "\n" + one;
       if(g_rev_dir != 0) trendTxt += " | 回撤" + rs;
    }
@@ -6111,23 +6117,41 @@ void PanelUpdate(const bool force = false)
    else if(EnableTwWarn && g_tw_level > 0)
    {
       // v1.225 P1：拦单方向读权威；预警器自身方向降级为「证据」，不再冒充拦截方向
-      string one = StringFormat("趋势预警%s级 权威%s·禁逆势（%d/5 信号，预警器证据指%s）→ %s",
-                                (g_tw_level >= 2 ? "二" : "一"),
-                                (g_trend_dir > 0 ? "涨" : (g_trend_dir < 0 ? "跌" : "无")), g_tw_cnt,
-                                (g_tw_dir > 0 ? "涨" : (g_tw_dir < 0 ? "跌" : "无")),
-                                (g_tw_level >= 2 ? "禁逆势首单·准备对冲" : "禁逆势加仓"));
-      trendTip += "\n" + one; blockTip += "\n" + one;
-      blockTxt += "预警" + (g_tw_level >= 2 ? "二级禁首单" : "一级禁加仓") + " · ";
+      // v1.237：震荡全放期只留证据、不喊禁逆势，也不进红色拦截行
+      string one = bFree
+         ? StringFormat("趋势预警%s级 权威%s（%d/5 信号，证据指%s）· 仅作证据（震荡放行）",
+                        (g_tw_level >= 2 ? "二" : "一"),
+                        (g_trend_dir > 0 ? "涨" : (g_trend_dir < 0 ? "跌" : "无")), g_tw_cnt,
+                        (g_tw_dir > 0 ? "涨" : (g_tw_dir < 0 ? "跌" : "无")))
+         : StringFormat("趋势预警%s级 权威%s·禁逆势（%d/5 信号，预警器证据指%s）→ %s",
+                        (g_tw_level >= 2 ? "二" : "一"),
+                        (g_trend_dir > 0 ? "涨" : (g_trend_dir < 0 ? "跌" : "无")), g_tw_cnt,
+                        (g_tw_dir > 0 ? "涨" : (g_tw_dir < 0 ? "跌" : "无")),
+                        (g_tw_level >= 2 ? "禁逆势首单·准备对冲" : "禁逆势加仓"));
+      trendTip += "\n" + one;
+      if(!bFree)
+      {
+         blockTip += "\n" + one;
+         blockTxt += "预警" + (g_tw_level >= 2 ? "二级禁首单" : "一级禁加仓") + " · ";
+      }
    }
    if(EnableSlowTrend && !g_slow_on)
       trendTip += "\n慢趋势闸门 已关闭（M15 位移判据不参与）";
    // v1.225 P1：触发条件由 g_slow_dir != 0 改为权威 g_trend_dir != 0，与 SlowTrendAgainst 拦单同源
    else if(EnableSlowTrend && g_trend_dir != 0)
    {
-      string one = StringFormat("慢趋势闸门  权威%s·禁逆势（近%d根M15 净%.1f×ATR 证据）→ 禁逆势开仓",
-                                (g_trend_dir > 0 ? "涨" : "跌"), SlowTrendBars, g_slow_disp);
-      trendTip += "\n" + one; blockTip += "\n" + one;
-      blockTxt += "慢趋势" + (g_trend_dir > 0 ? "涨" : "跌") + "禁逆势 · ";
+      // v1.237：震荡全放期只留证据、不喊禁逆势，也不进红色拦截行
+      string one = bFree
+         ? StringFormat("慢趋势闸门  权威%s（近%d根M15 净%.1f×ATR 证据）· 仅作证据（震荡放行）",
+                        (g_trend_dir > 0 ? "涨" : "跌"), SlowTrendBars, g_slow_disp)
+         : StringFormat("慢趋势闸门  权威%s·禁逆势（近%d根M15 净%.1f×ATR 证据）→ 禁逆势开仓",
+                        (g_trend_dir > 0 ? "涨" : "跌"), SlowTrendBars, g_slow_disp);
+      trendTip += "\n" + one;
+      if(!bFree)
+      {
+         blockTip += "\n" + one;
+         blockTxt += "慢趋势" + (g_trend_dir > 0 ? "涨" : "跌") + "禁逆势 · ";
+      }
    }
    // v1.233：趋势健康/衰竭首单闸已禁用，证据行整行删除（证据计算照常在后台跑，供状态机S4/反转门槛使用）
    if(EnableTrendState)
@@ -6136,7 +6160,8 @@ void PanelUpdate(const bool force = false)
                               : StringFormat("趋势状态机  S%d·%s%s", g_tsm_state, TsmStateName(),
                                 (g_tsm_dir != 0 ? (g_tsm_dir > 0 ? " ·上涨" : " ·下跌") : "")));
       trendTip += "\n" + one;
-      if(g_tsm_on && g_tsm_state > 0)
+      // v1.237：震荡全放期状态机只留证据，不进红色拦截行
+      if(!bFree && g_tsm_on && g_tsm_state > 0)
       {
          blockTip += "\n" + one;
          blockTxt += "状态机S" + IntegerToString(g_tsm_state) + " · ";
@@ -6350,7 +6375,8 @@ void PanelUpdate(const bool force = false)
       riskTxt += StringFormat("多%d/空%d · ", CountPositions(SIDE_BUY), CountPositions(SIDE_SELL));
    }
 
-   if(AdverseLocked(SIDE_BUY) || AdverseLocked(SIDE_SELL))
+   // v1.237：震荡全放期硬锁已随逆势闸一并豁免（HaltBlocksSide 内 WideStallFree 优先），面板不再显示
+   if(!bFree && (AdverseLocked(SIDE_BUY) || AdverseLocked(SIDE_SELL)))
    {
       string ls = "";
       if(AdverseLocked(SIDE_BUY))  ls += StringFormat("多侧剩 %d 分 ", (int)MathCeil((g_adv_lock_until[0]-TimeCurrent())/60.0));
@@ -6392,30 +6418,39 @@ void PanelUpdate(const bool force = false)
    }
 
    // 逆势下单拦截：原文进悬停，短行只留“哪一侧被拦/放行”
+   // v1.237：震荡全放期一律显示「逆势放行·双向可下」，不喊拦截/⛔；大单边急停时照常显示拦截
    {
-      int dir = (g_adv_lock_dir != 0) ? g_adv_lock_dir :
-                ((g_tsm_dir != 0) ? g_tsm_dir : g_rev_conf_dir);
-      int    adv = (dir > 0) ? SIDE_SELL : SIDE_BUY;
-      string an  = (adv == SIDE_BUY ? "多" : "空");
-      string atx;
-      if(dir == 0)
-         atx = "逆势下单拦截：待机（方向未明确，暂无逆势侧）";
-      else if(AdverseLocked(adv))
+      if(bFree)
       {
-         int left = (int)(g_adv_lock_until[adv] - TimeCurrent());
-         if(left < 0) left = 0;
-         atx = StringFormat("逆势下单拦截：⛔%s单 · 硬锁剩%d秒（首单/加仓全拦）", an, left);
+         riskTip += "\n逆势下单：放行（震荡全放，多空两侧都可开新单/加仓；判出大单边急停才恢复拦截）";
+         riskTxt += "逆势放行·双向可下 · ";
       }
-      else if(CtBanActive(adv))
-         // v1.230：删「超11笔自动开」——v1.228 起 11 笔概念已废止，禁令默认开、回调确认才解锁
-         atx = StringFormat("逆势下单拦截：⛔%s单 · 禁令生效（%d笔）", an, CountPositions(adv));
       else
-         atx = StringFormat("逆势下单拦截：%s单放行（%d笔；回调转向确认解锁）", an, CountPositions(adv));
-      riskTip += "\n" + atx;
-      if(dir == 0)                  riskTxt += "逆势待机 · ";
-      else if(AdverseLocked(adv))   riskTxt += "⛔" + an + "硬锁 · ";
-      else if(CtBanActive(adv))     riskTxt += "⛔" + an + "禁令 · ";
-      else                          riskTxt += an + "放行 · ";
+      {
+         int dir = (g_adv_lock_dir != 0) ? g_adv_lock_dir :
+                   ((g_tsm_dir != 0) ? g_tsm_dir : g_rev_conf_dir);
+         int    adv = (dir > 0) ? SIDE_SELL : SIDE_BUY;
+         string an  = (adv == SIDE_BUY ? "多" : "空");
+         string atx;
+         if(dir == 0)
+            atx = "逆势下单拦截：待机（方向未明确，暂无逆势侧）";
+         else if(AdverseLocked(adv))
+         {
+            int left = (int)(g_adv_lock_until[adv] - TimeCurrent());
+            if(left < 0) left = 0;
+            atx = StringFormat("逆势下单拦截：⛔%s单 · 硬锁剩%d秒（首单/加仓全拦）", an, left);
+         }
+         else if(CtBanActive(adv))
+            // v1.230：删「超11笔自动开」——v1.228 起 11 笔概念已废止，禁令默认开、回调确认才解锁
+            atx = StringFormat("逆势下单拦截：⛔%s单 · 禁令生效（%d笔）", an, CountPositions(adv));
+         else
+            atx = StringFormat("逆势下单拦截：%s单放行（%d笔；回调转向确认解锁）", an, CountPositions(adv));
+         riskTip += "\n" + atx;
+         if(dir == 0)                  riskTxt += "逆势待机 · ";
+         else if(AdverseLocked(adv))   riskTxt += "⛔" + an + "硬锁 · ";
+         else if(CtBanActive(adv))     riskTxt += "⛔" + an + "禁令 · ";
+         else                          riskTxt += an + "放行 · ";
+      }
    }
 
    // 新闻：关/无数据/窗口内/预警/下一事件，原文进悬停

@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.248"
-#property description "双向网格：38档手数阶梯 + 前15单100点/之后150点间隔 + 统一止盈线 + 大单边预测停单 + v1.248被套自动对冲跨侧配对/触发线3%"
+#property version   "1.249"
+#property description "双向网格：38档手数阶梯 + 前15单100点/之后150点间隔 + 统一止盈线 + 大单边预测停单 + v1.249网格深度硬闸(第6笔起浮亏侧封顶0.02)+自动对冲跨侧配对"
 
 #include <Trade\Trade.mqh>
 
@@ -221,6 +221,11 @@ input double BrakeSmallLot         = 0.02;         // 刹车后压回的小档�
 input int    BrakeMinScore         = 4;            // 单边苗头分数门槛（0-10分；≥此分视为有单边苗头）
 input int    TrimReleaseQuotaV2    = 3;            // 超线解锁放行笔数（v1.215一次性1笔→3笔小档摊平后重锁；V2规避图表旧值）
 
+input group "===== v1.249 网格深度硬闸（不等趋势判据，按笔数+浮亏压手数） ====="
+input bool   EnableGridDeepBrake   = true;         // 深度硬闸：该侧已有N笔且净浮亏→后续单笔封顶小档（保险关=false恢复v1.248）
+input int    GridDeepBrakeCount    = 6;            // 第几笔起刹车（已有N笔持仓时，下一笔开始封顶）
+input double GridDeepBrakeMaxLot   = 0.02;         // 封顶手数（小档摊平，不爬0.05+大手数）
+
 input group "===== v1.247 被套自动对冲（自动检测被套→自动开对冲解套） ====="
 input bool   AutoHedgeOnTrapV2      = true;          // 被套自动对冲总开关（默认开；关=回到纯手动按钮模式）
 input double AutoHedgeTrapOnPct     = 3.0;           // v1.248 触发线：单侧浮亏≥余额该%→自动开对冲（由6%改3%；独立参数不复用逆势减仓线）
@@ -277,7 +282,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.248"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.249"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -3613,6 +3618,31 @@ double BrakeLotForMomentum(const int side, const double want)
 }
 
 //==================================================================
+// v1.249 网格深度硬闸：慢涨行情里 ATR 判据还没亮灯，手数阶梯已爬到 0.08。
+//   不依赖趋势判定——只看「该侧已有多少笔 + 该侧是否净浮亏」：
+//   已有 ≥GridDeepBrakeCount(6) 笔且该侧净浮亏 <0 → 后续单笔手数封顶 GridDeepBrakeMaxLot(0.02)。
+//   该侧回到净浮盈即自动解除（顺势侧吃满阶梯不受影响）。
+//   与 v1.245 趋势刹车叠加：谁压得更小就用谁。
+//==================================================================
+double GridDeepBrake(const int side, const int cnt, const double want)
+{
+   if(!EnableGridDeepBrake) return want;
+   if(want <= 0.0 || want <= GridDeepBrakeMaxLot) return want;
+   if(cnt < GridDeepBrakeCount) return want;          // 笔数不够，阶梯照常
+   if(SideProfitMoney(side) >= 0.0) return want;      // 未套不刹（顺势侧不误伤）
+   double cap = NormalizeLots(GridDeepBrakeMaxLot);
+   if(cap <= 0.0 || cap >= want) return want;
+   static datetime last_deep_log = 0;
+   if(TimeCurrent() - last_deep_log >= 120)
+   {
+      last_deep_log = TimeCurrent();
+      PrintFormat("【深度硬闸】%s侧已 %d 笔且净浮亏 %.2f → 单笔封顶 %.2f（不等趋势判据，防慢涨爬大手数）",
+                  (side == SIDE_BUY ? "多" : "空"), cnt, SideProfitMoney(side), cap);
+   }
+   return cap;
+}
+
+//==================================================================
 // v1.183 大单边急停追势单（独立第四通道 ★追）
 //   触发：大单边急停「首次」确认那一刻（方向明确、非冲突急停），续期不重复开。
 //   出场：只挂 RushTpPoints 点 TP，不加回撤/状态机保护（用户拍板）。
@@ -5317,6 +5347,8 @@ void ManageSide(const int side)
    if(catch_up) next = NormalizeLots(CatchUpLots);   // 补仓单固定 0.02，不跟阶梯爬升
    // v1.245 手数档位刹车：逆势侧欲上大手数且有单边苗头 → 压回小档摊平（顺势/纯震荡不刹）
    if(!catch_up) next = BrakeLotForMomentum(side, next);
+   // v1.249 深度硬闸：笔数≥6且该侧净浮亏→封顶小档（不依赖趋势判据，慢涨也拦得住）
+   next = GridDeepBrake(side, count, next);
    if(next <= 0.0) return;   // 手数到顶或不足最小手
    if(catch_up)
    {
@@ -5920,6 +5952,7 @@ void PanelUpdate(const bool force = false)
          string blk = AddBlockReason(side, cnt);
          double rawNext = NextLot(side, cnt, GL());                       // v1.245：面板显示的"下次手数"走与实际加仓同源的刹车
          double showNext = (!cu && !g_l2_on) ? BrakeLotForMomentum(side, rawNext) : rawNext;
+         showNext = GridDeepBrake(side, cnt, showNext);                    // v1.249：深度硬闸同源显示
          string brakeTag = (showNext < rawNext - 1e-8 ? "·刹车小档" : "");
          string nextTxt = (showNext > 0.0
                           ? StringFormat("下次+%.2f@%s%.2f（%.0f点%s%s）%s", showNext,

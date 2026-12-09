@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.254"
-#property description "双向网格：38档手数阶梯 + 前15单100点/之后150点间隔 + 统一止盈线 + 大单边预测停单 + v1.254非单边按手数列表(关压手数闸)+有单边意思就拦(4分拦加仓/5分拦首单,分级拦截恢复)"
+#property version   "1.255"
+#property description "双向网格：38档手数阶梯 + 前15单100点/之后150点间隔 + 统一止盈线 + 大单边预测停单 + v1.255单边方向明确且≥3分自动停逆势侧(面板停多单/停空单按钮亮红,首单+加仓一起拦,分数回落自动恢复)"
 
 #include <Trade\Trade.mqh>
 
@@ -68,6 +68,11 @@ input bool   StallFreeAllAdverseV3 = false;       // v1.254 震荡全放总闸�
 input int    GuardBlockAddScoreV2   = 4;          // v1.254 ≥该分拦逆势加仓（5→4更早；V2重置旧值5）
 input int    GuardBlockFirstScoreV2 = 5;          // v1.254 ≥该分连逆势首单也不开（6→5更早；V2重置旧值6）
 input int    GuardStopAllScoreV3    = 7;           // ≥该分：多空全部停止开新单（v1.218 恢复7：撤掉v1.217的6分双向停，让顺风能下；加V3强制重置图表旧值6）
+// v1.255：单边方向明确且分数≥3 → 自动点亮对应「停多单/停空单」（逆势侧首单+加仓一起拦），分数回落自动恢复。
+//   独立于手动按钮、独立于大单边急停：更早一层拦截，面板按钮亮红可见。全部用 V1 后缀重置图表旧值。
+input bool   EnableAutoSideOffV1   = true;        // v1.255 单边≥3分自动停逆势侧（首单+加仓），分数回落自动恢复
+input int    AutoSideOffScoreV1    = 3;           // v1.255 自动停侧触发分数（需方向明确 dir≠0）
+input int    AutoSideOffReleaseSecV1= 20;         // v1.255 分数/方向不达标持续该秒数 → 自动解除停侧（防抖）
 input bool   GuardFastStop        = true;        // 急停：不看总分，命中任一形态即双向停单
 input double GuardFastBodyAtr     = 0.35;        // 急停 B：连收平均实体 ≥ 该倍数×M15 ATR（过滤小碎步误报）
 input bool   GuardConflictStop    = false;       // 冲突急停：短周期一边倒但净分很低（多空打架）→ 双向停单；关=小单边不因此停单
@@ -294,7 +299,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.254"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.255"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -327,6 +332,11 @@ datetime g_lock_from[2];              // 封锁开始时间
 datetime g_reopen_after[2];           // 平仓后允许重开的时间
 bool     g_paused     = false;        // 手动暂停开新单
 bool     g_side_off[2] = {false, false};   // 手动停开多/空单（面板按钮切换，重挂后恢复）
+// v1.255 自动停侧：单边方向明确+分数≥AutoSideOffScoreV1 → 自动停逆势侧；回落持续秒数后自动解除。
+//   与手动 g_side_off 独立并存：任一为 true 即停该侧；手动按钮只切手动位，自动位由 EvalAutoSideOff 管理。
+bool     g_autoside_off[2] = {false, false};
+datetime g_autoside_low_since[2] = {0, 0};   // 分数/方向不达标的起始时刻（解除防抖计时）
+int      g_autoside_dir[2] = {0, 0};         // 触发时的逆势方向快照（仅日志/面板用）
 double   g_cap_side[2] = {0, 0};           // 多/空侧各自的手数上限（面板 ±0.1 按钮调整，启动时取 MaxLotsPerSideV2）
 bool     g_trail_side[2] = {false, false}; // 逐单追踪止盈开关（多/空侧独立，面板按钮切换，重挂后回到关）
 int      g_panel_right_px = 0;        // 面板右边界像素（止盈线到此为止，绝不钻到面板下面）
@@ -3670,6 +3680,72 @@ bool WideStallFree()
 }
 
 //==================================================================
+// v1.255：分数驱动自动停侧（面板「停多单/停空单」自动点亮）。
+//   单边方向明确(dir≠0)且分数≥AutoSideOffScoreV1 → 停掉逆势侧（首单+加仓一起拦）。
+//   回落条件：方向归0 或 分数<触发线，持续 AutoSideOffReleaseSecV1 秒 → 自动解除（防抖）。
+//   与手动按钮 g_side_off 独立并存，任一为 true 就停该侧；本函数只管自动位。
+//   放在 ResolveTrendDirection 之后调用，直接复用 BigTrendScore 的权威方向/分数缓存，零额外计算。
+//==================================================================
+void EvalAutoSideOff()
+{
+   if(!EnableAutoSideOffV1 || !EnableBigTrendGuard || !g_guard_on)
+   {
+      // 功能关闭或守卫关：清空自动停侧，避免残留锁死
+      for(int s = 0; s < 2; s++)
+      {
+         if(g_autoside_off[s])
+            PrintFormat("【自动停侧·解除】%s侧自动停侧已清除（功能关闭/守卫关闭）", (s == SIDE_BUY ? "多" : "空"));
+         g_autoside_off[s]      = false;
+         g_autoside_low_since[s] = 0;
+         g_autoside_dir[s]      = 0;
+      }
+      return;
+   }
+
+   int dir = 0;
+   int sc  = BigTrendScore(dir);       // 每秒缓存，与拦单同源
+   datetime now = TimeCurrent();
+
+   for(int s = 0; s < 2; s++)
+   {
+      // 该侧是逆势侧：权威方向明确且方向 ≠ 该侧方向
+      bool adverse = (dir != 0 && DirOf(s) != dir);
+      bool hot     = (adverse && sc >= AutoSideOffScoreV1);
+
+      if(hot)
+      {
+         // 满足停侧条件：复位解除计时；首次触发记日志
+         g_autoside_low_since[s] = 0;
+         if(!g_autoside_off[s])
+         {
+            g_autoside_off[s] = true;
+            g_autoside_dir[s] = dir;
+            PrintFormat("【自动停侧·触发】单边%s %d/10分（≥%d）→ 自动停%s单（%s侧首单+加仓一起拦，面板按钮亮红）；分数回落到<%d 连续%d秒后自动恢复",
+                        (dir > 0 ? "上涨" : "下跌"), sc, AutoSideOffScoreV1,
+                        (s == SIDE_BUY ? "多" : "空"), (s == SIDE_BUY ? "多" : "空"),
+                        AutoSideOffScoreV1, AutoSideOffReleaseSecV1);
+         }
+      }
+      else if(g_autoside_off[s])
+      {
+         // 不再满足：累计回落时间，够秒数才解除（防分数在门槛附近抖动反复开关）
+         if(g_autoside_low_since[s] == 0) g_autoside_low_since[s] = now;
+         if(now - g_autoside_low_since[s] >= AutoSideOffReleaseSecV1)
+         {
+            g_autoside_off[s] = false;
+            g_autoside_low_since[s] = 0;
+            g_autoside_dir[s] = 0;
+            PrintFormat("【自动停侧·恢复】%s侧连续%d秒无单边（现 %d/10分、方向 %d）→ 自动恢复开单",
+                        (s == SIDE_BUY ? "多" : "空"), AutoSideOffReleaseSecV1, sc, dir);
+         }
+      }
+   }
+}
+
+// 该侧是否被「自动停侧」拦住（与手动 g_side_off 独立，任一为真即停）
+bool AutoSideOff(const int side) { return g_autoside_off[side]; }
+
+//==================================================================
 // v1.245 手数档位刹车：欲开≥BrakeTriggerLot 且有单边苗头时压回小档。
 //   v1.254 默认关(EnableLotBrakeV3=false)：用户要求「非单边严格按手数列表下」，
 //   这道刹车会在苗头误判时压住手数，与诉求冲突，故默认关；开=true 可恢复旧行为。
@@ -5251,6 +5327,7 @@ bool CanOpenNew(const int side, const bool l2first = false)
       return false;
    }
    // v1.201：一层/二层统一走全套趋势闸（去掉 l2first 豁免）；只停逆势侧，顺势照常
+   if(AutoSideOff(side)) return false;                    // v1.255 自动停侧：单边≥3分停该侧（首单+加仓一起拦）
    if(HaltBlocksSide(side)) return false;                 // 大单边急停/逆势硬锁
    // v1.254：首单分数闸——趋势有苗头(≥GuardBlockFirstScoreV2=5)且方向逆着该侧 → 首单也不开。
    // 原状态机 S4 要超11笔才拦首单太晚；这条直接按分数拦，贴合「有单边意思就拦、首单+加仓一起拦」。
@@ -5361,6 +5438,8 @@ string CanOpenDetail(const int side, const bool l2first)
    if(!TerminalInfoInteger(TERMINAL_TRADE_ALLOWED))
       return "算法交易未开（工具栏点绿 / Ctrl+E）";
    // v1.201：趋势闸一层/二层统一（去掉 l2first 豁免）；数据/时段/点差底线仍保留二层豁免，与 CanOpenNew 同口径
+   if(AutoSideOff(side))
+      return StringFormat("单边≥%d分自动停该侧", AutoSideOffScoreV1);
    if(HaltBlocksSide(side))
       return StringFormat("大单边停该侧（%s）", (g_halt_dir > 0 ? "单边上涨→停空" : "单边下跌→停多"));
    if(SlowTrendAgainst(side))       return "慢趋势禁逆势";
@@ -5399,6 +5478,7 @@ void TryOpenFirst(const int side)
    static datetime s_last_diag[2] = {0, 0};
    string why = "";
    if(g_side_off[side])                          why = "该侧被「停多单/停空单」按钮停了（面板有红字，再点一次解除）";
+   else if(AutoSideOff(side))                    why = StringFormat("单边≥%d分自动停该侧（面板按钮亮红，分数回落自动恢复）", AutoSideOffScoreV1);
    else if(g_paused)                             why = "面板「暂停开单」处于暂停状态";
    else if(g_trim_flat_until[side] > TimeCurrent())
                                                  why = StringFormat("超线清仓后重开冷却还剩 %d 分钟（TrimFlatReopenMin）",
@@ -5499,6 +5579,7 @@ void ManageSide(const int side)
    // 3) 加仓
    // v1.201：一层/二层统一走全套趋势闸（去掉 g_l2_on 豁免）；二层结构设定(独立上限/固定间隔/不补仓)保留
    if(g_side_off[side]) return;                 // 手动停开该侧
+   if(AutoSideOff(side)) return;                // v1.255 自动停侧：单边≥3分停该侧（首单+加仓一起拦）
    if(HaltBlocksSide(side)) return;             // 大单边停单/逆势硬锁
    if(!CanOpenNew(side, g_l2_on)) return;       // 全套趋势闸（首单路径v1.201已统一）
    if(count_all >= MaxPositionsPerSide) return;   // 笔数上限按一+二层合计算
@@ -5621,6 +5702,8 @@ void UI_Button(const string name, const int x, const int y, const int w, const i
    // 判断依据只有文字本身，不碰任何开关逻辑；所有状态文字均为动态生成，颜色随状态自动切换
    if(StringFind(text, "·开") >= 0)      ufg = C'72,200,120';   // 开：绿
    else if(StringFind(text, "·关") >= 0) ufg = C'128,138,152';  // 关：灰
+   // v1.255：「停多单·停」「停空单·停」按调用点传入的红底红字高亮（自动停侧/手动停侧都亮）
+   if(StringFind(text, "·停") >= 0)      { ubg = C'96,34,42'; ufg = C'255,150,150'; }
    if(ObjectFind(0, name) < 0)
    {
       ObjectCreate(0, name, OBJ_BUTTON, 0, 0, 0);
@@ -5720,6 +5803,7 @@ string AddBlockReason(const int side, const int cnt)
    if(g_paused) return "已暂停";
    if(!TerminalInfoInteger(TERMINAL_TRADE_ALLOWED)) return "算法交易关";
    if(g_side_off[side]) return "手动停开该侧";
+   if(AutoSideOff(side)) return StringFormat("单边≥%d分自动停", AutoSideOffScoreV1);
    // v1.201：一层/二层统一走全套趋势闸（去掉 g_l2_on 豁免）；v1.190 文案区分硬锁与急停
    if(HaltBlocksSide(side))
       return (AdverseLocked(side)
@@ -6371,15 +6455,19 @@ void PanelUpdate(const bool force = false)
          alarmTxt += "暂停开单 · ";
          alarmTip += "\n已暂停开单（持仓仍按止盈线管理）";
       }
-      if(g_side_off[0])
+      if(g_side_off[0] || AutoSideOff(SIDE_BUY))
       {
          alarmTxt += "停多单 · ";
-         alarmTip += "\n已手动停多单开单（点「停多单」解除）";
+         alarmTip += g_side_off[0]
+                     ? "\n已手动停多单开单（点「停多单」解除）"
+                     : StringFormat("\n单边≥%d分自动停多单（面板「停多单」按钮亮红，分数回落后自动恢复）", AutoSideOffScoreV1);
       }
-      if(g_side_off[1])
+      if(g_side_off[1] || AutoSideOff(SIDE_SELL))
       {
          alarmTxt += "停空单 · ";
-         alarmTip += "\n已手动停空单开单（点「停空单」解除）";
+         alarmTip += g_side_off[1]
+                     ? "\n已手动停空单开单（点「停空单」解除）"
+                     : StringFormat("\n单边≥%d分自动停空单（面板「停空单」按钮亮红，分数回落后自动恢复）", AutoSideOffScoreV1);
       }
       if(alarmTxt != "")
       {
@@ -6542,7 +6630,8 @@ void PanelUpdate(const bool force = false)
    // v1.240：10 个按钮按网格绘制。趋势类 5 按钮 + 手动干预 3 按钮 + 深水补丁GP_BN29 已移除
    int    bnum[10] = {1,2,3,4,7,8,5,33,34,37};
    string btxt2[10] = {g_paused ? "继续开单" : "暂停开单", "平多单", "平空单", "全部平仓",
-                       "停多单", "停空单",
+                       ((g_side_off[SIDE_BUY] || AutoSideOff(SIDE_BUY)) ? "停多单·停" : "停多单"),
+                       ((g_side_off[SIDE_SELL] || AutoSideOff(SIDE_SELL)) ? "停空单·停" : "停空单"),
                        (TrailAny() ? "动态止盈·开" : "动态止盈·关"),
                        ((g_hedge_auto[SIDE_BUY]  || g_hedge_trap[SIDE_BUY])  ? "多对冲·开" : "多对冲·关"),
                        ((g_hedge_auto[SIDE_SELL] || g_hedge_trap[SIDE_SELL]) ? "空对冲·开" : "空对冲·关"),
@@ -6756,6 +6845,7 @@ void OnTick()
    SampleFastBurst();        // 秒级价格采样：急冲预判的数据源
    ComputeReversal();        // 峰值回撤转向：抓「涨完转跌」，治方向锁死
    ResolveTrendDirection();  // v1.224：唯一权威方向，一次裁决全 tick 共用（在回撤/急冲/横盘算完之后）
+   EvalAutoSideOff();        // v1.255 单边≥3分自动停逆势侧（面板按钮亮红），分数回落自动恢复
    ManageBigTrendHalt();     // 先判大单边：认出来就立刻双向停手
    TrackHaltRelease();       // 停单解除 → 自动开逆势侧补仓窗口
    ManageGuard();
@@ -6799,6 +6889,7 @@ void OnTimer()
    SampleFastBurst();        // 没 tick 时也要推进价格采样，保持秒级窗口
    ComputeReversal();        // 没 tick 时也要更新转向方向
    ResolveTrendDirection();  // v1.224：定时器里同样刷新权威方向，保持与 OnTick 一致
+   EvalAutoSideOff();        // v1.255 自动停侧：没 tick 时也要推进分数回落计时，按时自动恢复
    ComputeExhaust();         // 没 tick 时也更新衰竭评分
    ComputeTsm();             // 没 tick 时也更新状态机
    ManageBigTrendHalt();

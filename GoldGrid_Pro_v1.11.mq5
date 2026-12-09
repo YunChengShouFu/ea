@@ -283,7 +283,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.231"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.232"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -392,9 +392,9 @@ int      g_halt_feat  = 0;            // 冲突急停触发时的单向判据数
 double   g_halt_extreme = 0.0;        // 停单期间的极值价（多停=最高 Bid，空停=最低 Bid）
 datetime g_halt_quiet_from = 0;      // 「已无涨跌」起算时刻；连续满 HaltExitConfirmSec 秒才解除停单（0=未在确认）
 datetime g_halt_manual  = 0;          // 手动解除后的 20 分钟全放行保护期截止
-// 深水扩距的运行时开关：面板按钮「扩距」随时切换（启动时取 ExpandSpacingWhenDeep，默认关）
+// v1.232：扩距功能已删除——g_expand_deep 恒 false（无赋值点），IntervalForSide 恒返回基础间隔
 bool     g_expand_deep = false;
-bool     g_expand_auto = false;        // 扩距是否为「判出单边」自动打开：退出时只关这种，用户手动开的不动
+bool     g_expand_auto = false;        // v1.232 扩距自动链路已废，保留变量仅为兼容残留引用
 // 单边解除后的补仓窗口（逐侧）：停单期间逆势侧被拦住加仓，单边一结束就按当前手数继续补
 datetime g_catch_until[2];
 int      g_catch_left[2];
@@ -1599,21 +1599,11 @@ double AdversePoints(const int side)
    return MathMax(0.0, d);
 }
 
-// 实际加仓间隔 = 基础间隔 × 深水扩距倍数。
-// 浮亏 200 点 → 2 倍，400 点 → 3 倍（封顶）：一根单边里不会「涨一下就加一笔」，
-// 价格越走越远、间隔越大，手数才有时间被止盈消化。
+// v1.232：扩距功能已删除——加仓间隔恒为基础间隔，不再因浮亏加深而放大。
+// 保留 side 参数免改调用点；扩距倍数逻辑移除。
 double IntervalForSide(const int side, const int count)
 {
-   double iv = IntervalFor(count);
-   if(!g_expand_deep || DeepAdverseStartPoints <= 0.0) return iv;
-
-   double adv = AdversePoints(side);
-   if(adv <= DeepAdverseStartPoints) return iv;
-
-   double mult = 1.0 + (adv - DeepAdverseStartPoints) / DeepAdverseStartPoints;
-   if(mult > DeepAdverseMaxMult) mult = DeepAdverseMaxMult;
-   if(mult < 1.0) mult = 1.0;
-   return iv * mult;
+   return IntervalFor(count);
 }
 
 //==================================================================
@@ -4298,20 +4288,15 @@ void TrackHaltRelease()
 // 单边期自动扩距：判出单边（停单触发那一刻）自动打开扩距，
 // 平静确认通过、真正退回震荡时自动关回。只关自己开的，用户手动开的不动。
 //------------------------------------------------------------------
+// v1.232：扩距功能已删除——自动开/关链路空操作，保留函数体免改调用点
 void HaltExpandOn()
 {
-   if(!AutoExpandOnTrend || g_expand_deep) return;
-   g_expand_deep = true;
-   g_expand_auto = true;
-   PrintFormat("【扩距】判出单边 → 自动开启扩距（浮亏加深后加仓间隔放大），退回震荡后自动关回");
+   return;
 }
 
 void HaltExpandOff()
 {
-   if(!g_expand_auto) return;
-   g_expand_deep = false;
-   g_expand_auto = false;
-   PrintFormat("【扩距】单边结束（平静确认通过）→ 自动关闭扩距，恢复正常加仓间隔");
+   return;
 }
 
 //------------------------------------------------------------------
@@ -6252,10 +6237,11 @@ void PanelUpdate(const bool force = false)
       swTxt += (tOn ? "动态止盈开 · " : "动态止盈关 · ");
    }
    {
-      string one = StringFormat("单侧手数上限：多 %.2f / 空 %.2f · 扩距%s（上限启动参数固定）",
-                                g_cap_side[0], g_cap_side[1], (g_expand_deep ? "开" : "关"));
+      // v1.232：扩距已删除，面板不再显示扩距状态
+      string one = StringFormat("单侧手数上限：多 %.2f / 空 %.2f（上限启动参数固定；加仓间隔固定不扩距）",
+                                g_cap_side[0], g_cap_side[1]);
       swTip += "\n" + one;
-      swTxt += StringFormat("上限%.2f/%.2f · 扩距%s · ", g_cap_side[0], g_cap_side[1], (g_expand_deep ? "开" : "关"));
+      swTxt += StringFormat("上限%.2f/%.2f · ", g_cap_side[0], g_cap_side[1]);
    }
    // v1.229：第二层功能已删除（按钮移除、g_l2_on 恒 false，全部单走一层统一网格）
    {
@@ -6487,7 +6473,7 @@ void PanelUpdate(const bool force = false)
    string btxt[33] = {"暂停开单", "平多单", "平空单", "全部平仓",
                       (TrailAny() ? "动态止盈·开" : "动态止盈·关"), "解除停单", "停多单", "停空单",
                       "", "", "", "", "", "",   // v1.231：删「动态止盈多/空」分开关，只留总开关 GP_BN5（上面已含）
-                      "恢复守卫", (g_expand_deep ? "扩距·开" : "扩距·关"), (g_ctban_on ? "逆势禁令·开" : "逆势禁令·关"), "", (g_tw_on ? "趋势预警·开" : "趋势预警·关"), (g_tsm_on ? "趋势状态机·开" : "趋势状态机·关"), (g_big_on ? "大单边·开" : "大单边·关"), (g_slow_on ? "慢趋势·开" : "慢趋势·关"), (g_th_on ? "健康度·开" : "健康度·关"), (g_ex_on ? "衰竭·开" : "衰竭·关"),
+                      "恢复守卫", "", (g_ctban_on ? "逆势禁令·开" : "逆势禁令·关"), "", (g_tw_on ? "趋势预警·开" : "趋势预警·关"), (g_tsm_on ? "趋势状态机·开" : "趋势状态机·关"), (g_big_on ? "大单边·开" : "大单边·关"), (g_slow_on ? "慢趋势·开" : "慢趋势·关"), (g_th_on ? "健康度·开" : "健康度·关"), (g_ex_on ? "衰竭·开" : "衰竭·关"),
                       "", "",                       // v1.228：删「补仓1笔」「11单限制」按钮，仅留宽度测量占位
                       "",                           // v1.229：删「止盈摊平」
                       (g_deep_on ? "深水补丁·开" : "深水补丁·关"),
@@ -6536,7 +6522,7 @@ void PanelUpdate(const bool force = false)
       int btn_cols = (inner + 6) / (btn_bw + 6);        // 每行能放的按钮数（含 6px 间隙）
       if(btn_cols < 1) btn_cols = 1;
       if(btn_cols > 6) btn_cols = 6;                    // 最多 6 列，避免面板过宽
-      int btn_rows = (21 + btn_cols - 1) / btn_cols;    // v1.231：20 网格按钮+1 独立明细按钮共几行
+      int btn_rows = (20 + btn_cols - 1) / btn_cols;    // v1.232：19 网格按钮+1 独立明细按钮共几行
       int btn_area_h = 8 + btn_rows * 28;               // 按钮区高（上方留 8px 间隙）
       h = pad + 10 + 26 + rows_h + btn_area_h + pad;
 
@@ -6610,18 +6596,18 @@ void PanelUpdate(const bool force = false)
    if(btn_cols > 6) btn_cols = 6;
    int by  = cy + 8;                                   // 信息区最后一行下方 8px 开始
 
-   // v1.231：20 个按钮按网格绘制。本版删动态止盈多/空分开关 GP_BN9/GP_BN10，只留总开关 GP_BN5（同时管两侧）
-   int    bnum[20] = {1,2,3,4,6,16,7,8,5,29,17,19,20,21,22,15,33,34,37,38};
-   string btxt2[20] = {g_paused ? "继续开单" : "暂停开单", "平多单", "平空单", "全部平仓",
+   // v1.232：19 个按钮按网格绘制。本版删扩距按钮 GP_BN15（扩距功能已彻底删除）
+   int    bnum[19] = {1,2,3,4,6,16,7,8,5,29,17,19,20,21,22,33,34,37,38};
+   string btxt2[19] = {g_paused ? "继续开单" : "暂停开单", "平多单", "平空单", "全部平仓",
                        "解除停单", "恢复守卫", "停多单", "停空单",
                        (TrailAny() ? "动态止盈·开" : "动态止盈·关"),
                        (g_deep_on ? "深水补丁·开" : "深水补丁·关"),
                        (g_ctban_on ? "逆势禁令·开" : "逆势禁令·关"), (g_tw_on ? "趋势预警·开" : "趋势预警·关"), (g_tsm_on ? "趋势状态机·开" : "趋势状态机·关"),
-                       (g_big_on ? "大单边·开" : "大单边·关"), (g_slow_on ? "慢趋势·开" : "慢趋势·关"), (g_expand_deep ? "扩距·开" : "扩距·关"),
+                       (g_big_on ? "大单边·开" : "大单边·关"), (g_slow_on ? "慢趋势·开" : "慢趋势·关"),
                        (g_hedge_auto[SIDE_BUY]  ? "多单追单对冲自动·开" : "多单追单对冲自动·关"),
                        (g_hedge_auto[SIDE_SELL] ? "空单追单对冲自动·开" : "空单追单对冲自动·关"),
                        "超线解锁", "解锁硬锁"};
-   for(int i = 0; i < 20; i++)
+   for(int i = 0; i < 19; i++)
    {
       int col = i % btn_cols;
       int row = i / btn_cols;
@@ -6730,7 +6716,7 @@ int OnInit()
       ladd += (k > 1 ? "、" : "") + DoubleToString(L, 2);
    }
    PrintFormat("手数序列（前14笔）：%s", ladd);
-   g_expand_deep = ExpandSpacingWhenDeep;
+   g_expand_deep = false;                // v1.232：扩距已删除，恒关（不再取 ExpandSpacingWhenDeep）
    g_tc_auto_on  = false;                // v1.212：顺势链彻底禁用，运行时开关恒关（入口已 return false 双保险）
    // v1.183 追势单：全局变量名按 magic+品种隔离，重挂 EA / 换图表都保留当日计数
    g_rush_gv_cnt = "GP_RUSH_CNT_" + IntegerToString(MagicNumber) + "_" + _Symbol;
@@ -6993,12 +6979,10 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
                               TargetPoints(1) * DynTpArmPercent / 100.0, DynTpGiveBackPct, DynTpStallSeconds)
                      : "（止盈距离仍按固定公式）");
    }
+   // v1.232：GP_BN15「扩距」按钮已删（功能彻底删除）；分支保留空操作防旧对象误触
    else if(sparam == "GP_BN15")
    {
-      g_expand_deep = !g_expand_deep;
-      g_expand_auto = false;        // 手动切换后不再自动关回
-      PrintFormat("【面板】深水扩距 %s（浮亏超 %.0f 点后间隔 ×%.1f 封顶）",
-                  (g_expand_deep ? "开启" : "关闭"), DeepAdverseStartPoints, DeepAdverseMaxMult);
+      return;
    }
    else if(sparam == "GP_BN17")
    {

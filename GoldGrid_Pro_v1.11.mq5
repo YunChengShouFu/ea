@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.251"
-#property description "双向网格：38档手数阶梯 + 前15单100点/之后150点间隔 + 统一止盈线 + 大单边预测停单 + v1.251浮亏侧9笔硬顶(恢复不突破,须减仓重开)+自动对冲跨侧配对"
+#property version   "1.252"
+#property description "双向网格：38档手数阶梯 + 前15单100点/之后150点间隔 + 统一止盈线 + 大单边预测停单 + v1.252慢磨单边早判(6根M15低回撤,早亮灯拦逆势首单+加仓;撤销9笔硬顶/暂停)+自动对冲跨侧配对"
 
 #include <Trade\Trade.mqh>
 
@@ -225,9 +225,16 @@ input group "===== v1.249 网格深度硬闸（不等趋势判据，按笔数+�
 input bool   EnableGridDeepBrake   = true;         // 深度硬闸：该侧已有N笔且净浮亏→后续单笔封顶小档（保险关=false恢复v1.248）
 input int    GridDeepBrakeCount    = 6;            // 第几笔起刹车（已有N笔持仓时，下一笔开始封顶）
 input double GridDeepBrakeMaxLot   = 0.02;         // 封顶手数（小档摊平，不爬0.05+大手数）
-input int    GridDeepMaxAdds       = 3;            // v1.250 笔数封顶：闸触发后最多再加N笔0.02→暂停该侧（6+3=第9笔起停）
-input double GridDeepRecoveryPts   = 200;          // v1.250 恢复距离：暂停后价格从极值反向走够该点数→恢复加仓并重置额度
-input int    GridDeepHardMax       = 9;            // v1.251 浮亏侧笔数硬上限：到顶一律不再加仓（恢复也不突破；须靠止盈/对冲降笔数才重开额度；0=不启用）
+input int    GridDeepMaxAddsV2     = 0;            // v1.252 暂停状态机：已撤销(0=不暂停)。改名V2强制重置图表旧值3
+input double GridDeepRecoveryPtsV2 = 200;          // v1.252 恢复距离（暂停已撤，此参数仅留档；改名V2重置）
+input int    GridDeepHardMaxV2     = 0;            // v1.252 笔数硬顶：已撤销(0=不启用)。改名V2强制重置图表旧值9
+
+input group "===== v1.252 慢磨单边早判（慢涨慢跌早亮灯，防被套；首单+加仓一起拦逆势侧） ====="
+input bool   EnableGrindEarly      = true;         // 慢磨早判总开关（默认开；关=回到v1.251前判据）
+input int    GrindEarlyBars        = 6;            // 回看已收盘 M15 根数（6根=1.5小时；比实时直冲的30分钟窗口长，专抓慢磨）
+input double GrindEarlyDispAtr     = 0.8;          // 净推进门槛（×M15ATR；慢涨慢跌累计够0.8ATR即判，不用等2ATR直冲）
+input double GrindEarlyRetraceAtr  = 0.5;          // 途中最大逆行容忍（×M15ATR；超过说明还在震荡来回，不判——防误拦）
+input int    GrindEarlyRunBars     = 3;            // 连续同向收盘根数门槛（配合净推进，进一步滤掉碎步震荡）
 
 input group "===== v1.247 被套自动对冲（自动检测被套→自动开对冲解套） ====="
 input bool   AutoHedgeOnTrapV2      = true;          // 被套自动对冲总开关（默认开；关=回到纯手动按钮模式）
@@ -285,7 +292,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.251"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.252"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -3495,6 +3502,52 @@ bool GuardBlocksAdd(const int side)
 }
 
 
+//==================================================================
+// v1.252 慢磨单边早判：专抓「慢涨慢跌磨出来的单边」——用户诉求「越早判出单边越好，避免被套」。
+//   背景：现有实时直冲 g_diag[12] 只看 2 根 M15（30 分钟），慢涨里 30 分钟走不到 1.2ATR；
+//   急停 A/B 看 3 根 M15 且要 1.5~2ATR；抓慢磨的判据11 又是 8 根 H1（8 小时）——全部迟到，
+//   等亮灯时逆势侧已堆到 0.08 手。本判据补上「中窗口(1.5h) + 低回撤 + 连收」的空档：
+//     ① 最近 GrindEarlyBars 根【已收盘】M15 的净推进 ≥GrindEarlyDispAtr×ATR
+//     ② 途中最大逆行 ≤GrindEarlyRetraceAtr×ATR（超过=还在震荡来回，不判，防误拦）
+//     ③ 最近连续同向收盘根数 ≥GrindEarlyRunBars（碎步震荡滤掉）
+//   三条同时满足才判单边，方向=净推进方向；走急停通道只拦逆势侧（首单+加仓），顺势照常。
+//   只用已收盘 K 线（shift 从 1 起），避免进行中 K 线抖动造成亮了又灭。
+//==================================================================
+bool EvalGrindEarly(int &fd)
+{
+   fd = 0;
+   if(!EnableGrindEarly) return false;
+
+   int nb = MathMax(3, GrindEarlyBars);
+   double atr = BufValue(g_h_atr_m15, 0, 1);   // 已收盘 M15 的 ATR
+   if(atr <= 0.0) return false;
+
+   double cEnd = iClose(_Symbol, PERIOD_M15, 1);        // 最近一根已收盘
+   double cBeg = iClose(_Symbol, PERIOD_M15, 1 + nb);   // nb 根前
+   if(cEnd <= 0.0 || cBeg <= 0.0) return false;
+
+   double net = cEnd - cBeg;
+   if(MathAbs(net) / atr < GrindEarlyDispAtr) return false;
+
+   // 途中最大逆行：从起点算，涨势看最低点回撤、跌势看最高点反抽（单位 ATR）
+   double mae = 0.0;
+   for(int i = 1; i <= nb; i++)
+   {
+      double hi = iHigh(_Symbol, PERIOD_M15, i);
+      double lo = iLow (_Symbol, PERIOD_M15, i);
+      if(hi <= 0.0 || lo <= 0.0) return false;
+      double adv = (net > 0.0 ? (cBeg - lo) / atr : (hi - cBeg) / atr);
+      if(adv > mae) mae = adv;
+   }
+   if(mae > GrindEarlyRetraceAtr) return false;
+
+   // 连续同向收盘根数（g_diag[7] 由 ComputeFeatures 每轮算好，取已收盘口径）
+   if(g_diag[7] < (double)GrindEarlyRunBars) return false;
+
+   fd = (net > 0.0 ? 1 : -1);
+   return true;
+}
+
 //------------------------------------------------------------------
 // 急停快线：不看总分，直接判「是不是已经在直冲」。fd 输出触发方向
 //   A 直冲：M15 三根推进 ≥2×ATR 且现价拉伸 ≥2×ATR
@@ -3506,6 +3559,14 @@ bool EvalFastStop(int &fd, const int sc, int &kind)
 {
    fd   = 0;
    kind = 0;
+
+   // v1.252 慢磨早判：放在最前，kind=3 独立类型（绕开 FastStopMinScoreV2 原始分门槛——
+   // 慢磨行情分数天生低，截图实测只有 2/10，用分数门槛会把早判又掐掉）。
+   if(EvalGrindEarly(fd))
+   {
+      kind = 3;
+      return true;
+   }
 
    int up = 0, dn = 0;
    FeatSplit(up, dn);
@@ -3652,14 +3713,14 @@ double GridDeepBrake(const int side, const int cnt, const double want)
 
 //==================================================================
 // v1.250 深度闸笔数封顶：解决「压成0.02后仍每100点下一笔，堆到24笔0.4手」。
-//   深度闸触发（≥GridDeepBrakeCount 笔且净浮亏）后，再允许加 GridDeepMaxAdds 笔，
-//   到「基准+额度」笔数即暂停该侧加仓，直到价格从极值反向走够 GridDeepRecoveryPts。
-//   恢复时基准重置为当时笔数 → 再给 GridDeepMaxAdds 笔额度，防一次恢复永久放行。
+//   深度闸触发（≥GridDeepBrakeCount 笔且净浮亏）后，再允许加 GridDeepMaxAddsV2 笔，
+//   到「基准+额度」笔数即暂停该侧加仓，直到价格从极值反向走够 GridDeepRecoveryPtsV2。
+//   恢复时基准重置为当时笔数 → 再给 GridDeepMaxAddsV2 笔额度，防一次恢复永久放行。
 //   极值含义：多单记暂停后的最低 Bid、空单记最高 Ask（继续走坏就续新低/新高）。
 //==================================================================
 void ManageDeepBrake()
 {
-   if(!EnableGridDeepBrake || GridDeepMaxAdds <= 0)
+   if(!EnableGridDeepBrake || GridDeepMaxAddsV2 <= 0)
    {
       g_deep_pause[0] = g_deep_pause[1] = false;
       g_deep_base[0]  = g_deep_base[1]  = 0.0;
@@ -3667,7 +3728,7 @@ void ManageDeepBrake()
       return;
    }
 
-   double need = GridDeepRecoveryPts * _Point;
+   double need = GridDeepRecoveryPtsV2 * _Point;
    for(int s = 0; s < 2; s++)
    {
       int cnt = CountL(s, GL());
@@ -3695,25 +3756,25 @@ void ManageDeepBrake()
             g_deep_pause[s] = false;
             g_deep_base[s]  = (double)cnt;   // 重置额度起点
             g_deep_ext[s]   = 0.0;
-            if(GridDeepHardMax > 0 && cnt >= GridDeepHardMax)
+            if(GridDeepHardMaxV2 > 0 && cnt >= GridDeepHardMaxV2)
                PrintFormat("【深度闸·恢复】%s侧价格从极值反向走 %.0f 点（≥%.0f）→ 解除待反转，但已达 %d 笔硬顶；须先减仓到 %d 笔以下才能再加",
-                           sname, back / _Point, GridDeepRecoveryPts, GridDeepHardMax, GridDeepHardMax);
+                           sname, back / _Point, GridDeepRecoveryPtsV2, GridDeepHardMaxV2, GridDeepHardMaxV2);
             else
                PrintFormat("【深度闸·恢复】%s侧价格从极值反向走 %.0f 点（≥%.0f）→ 恢复加仓，重给 %d 笔额度",
-                           sname, back / _Point, GridDeepRecoveryPts, GridDeepMaxAdds);
+                           sname, back / _Point, GridDeepRecoveryPtsV2, GridDeepMaxAddsV2);
          }
          continue;
       }
 
       // 未暂停：净浮亏 + 笔数达「基准+额度」→ 进入暂停
       double base = (g_deep_base[s] > 0.0 ? g_deep_base[s] : (double)GridDeepBrakeCount);
-      if(SideProfitMoney(s) < 0.0 && cnt >= (int)(base + GridDeepMaxAdds))
+      if(SideProfitMoney(s) < 0.0 && cnt >= (int)(base + GridDeepMaxAddsV2))
       {
          g_deep_pause[s] = true;
          g_deep_ext[s]   = (s == SIDE_BUY ? Bid() : Ask());
          if(g_deep_base[s] <= 0.0) g_deep_base[s] = (double)GridDeepBrakeCount;
          PrintFormat("【深度闸·笔数封顶】%s侧已 %d 笔且净浮亏 %.2f → 暂停加仓，等价格从极值反向走 %.0f 点恢复",
-                     sname, cnt, SideProfitMoney(s), GridDeepRecoveryPts);
+                     sname, cnt, SideProfitMoney(s), GridDeepRecoveryPtsV2);
       }
    }
 }
@@ -4203,10 +4264,13 @@ void ManageBigTrendHalt()
       g_halt_extreme = Bid();
       g_halt_quiet_from = 0;
 
-      string what = (fkind == 2 ? "冲突急停" : (fkind == 1 ? "M15急停" : "停单"));
+      string what = (fkind == 2 ? "冲突急停" : (fkind == 3 ? "慢磨早判" : (fkind == 1 ? "M15急停" : "停单")));
       PrintFormat("【大单边·%s】%s %d/10 分｜%s｜实时推进 %+.1f×ATR、M15 三根推进 %.1f×ATR、拉伸 %.1f×ATR、连收 %.0f 根（实体 %.2f×ATR）｜双向停止开新单 %d 分钟，持仓照常跑止盈",
                   what, (hdir > 0 ? "单边上涨" : "单边下跌"), sc, FeatText(),
                   g_diag[12], g_diag[3], MathAbs(g_diag[9]), g_diag[7], g_body_atr, GuardStopAllMinutes);
+      if(fkind == 3)
+         PrintFormat("    └ 慢磨早判依据：近 %d 根已收盘 M15 净推进达标 + 途中回撤小 + 连收同向 → 逆势侧首单+加仓一起拦（分数仅 %d/10 属正常，慢磨本就低分）",
+                     GrindEarlyBars, sc);
       if(fkind == 2)
          PrintFormat("    └ 冲突急停依据：短周期 %d 个判据一边倒，净分只有 %d/10（长周期在抵消）→ 这正是逆势加仓加在最高点的形态", hfeat, sc);
       TryRushOnHalt();   // v1.183：急停首次确认 → 顺势下一笔★追单（内部已挡冲突/额度/方向不明）
@@ -5407,9 +5471,9 @@ void ManageSide(const int side)
    if(g_l2_on && L2MaxCount > 0 && count >= L2MaxCount) return;   // 二层独立上限：0=不限，靠单边手数上限封顶
 
    if(g_trim_block[side]) return;               // 浮亏超线：该侧只减不加
-   if(g_deep_pause[side]) return;               // v1.250 深度闸笔数封顶：暂停该侧加仓
-   // v1.251 浮亏侧笔数硬上限：到顶一律不加（恢复状态不豁免；须靠止盈/对冲降笔数才重开额度）
-   if(GridDeepHardMax > 0 && count >= GridDeepHardMax && SideProfitMoney(side) < 0.0) return;
+   if(g_deep_pause[side]) return;               // v1.250 深度闸笔数封顶：v1.252 已撤销(额度0)，此闸恒不生效
+   // v1.251 浮亏侧笔数硬上限：v1.252 已撤销(GridDeepHardMaxV2=0)，此闸恒不生效
+   if(GridDeepHardMaxV2 > 0 && count >= GridDeepHardMaxV2 && SideProfitMoney(side) < 0.0) return;
    if(TwBlocksAdd(side)) return;                // 趋势一级预警：禁逆势加仓（含补仓）
    if(ExBlocksAdd(side)) return;                // 趋势衰竭≥3：禁加仓（含补仓）
    bool catch_up = CatchUpReady(side) && !TsmCtBlocked(side) && !g_l2_on;   // 三关全过才用补仓密间隔；二层仍不补仓
@@ -5645,8 +5709,8 @@ string AddBlockReason(const int side, const int cnt)
    if(MaxTotalLossMoney > 0.0 && TotalFloatingMoney() <= -MaxTotalLossMoney) return "总浮亏超限";
    if(CountPositions(side) >= MaxPositionsPerSide) return "笔数已满";
    if(g_trim_block[side]) return "浮亏超线只减不加";
-   if(GridDeepHardMax > 0 && cnt >= GridDeepHardMax && SideProfitMoney(side) < 0.0)
-      return StringFormat("浮亏侧%d笔硬顶·待减仓", GridDeepHardMax);
+   if(GridDeepHardMaxV2 > 0 && cnt >= GridDeepHardMaxV2 && SideProfitMoney(side) < 0.0)
+      return StringFormat("浮亏侧%d笔硬顶·待减仓", GridDeepHardMaxV2);
    if(g_deep_pause[side]) return "深度闸封顶·待反转";
    if(TwBlocksAdd(side)) return "一级预警禁加仓";
    if(ExBlocksAdd(side)) return "趋势衰竭禁加仓";

@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.259"
-#property description "双向网格：38档手数阶梯 + 前15单100点/之后150点间隔 + 统一止盈线 + 大单边预测停单 + v1.259停侧按钮升级硬闸(亮红=该侧首单+加仓绝对不开,CanOpenNew/OpenPosition双保险)+修EvalUniSide时序(判据算完再定按钮)"
+#property version   "1.260"
+#property description "双向网格：38档手数阶梯 + 前15单100点/之后150点间隔 + 统一止盈线 + 大单边预测停单 + v1.260默认魔术号改999(MagicNumberV2强制重置图表旧值20261202,仅标记新单不影响认单)"
 
 #include <Trade\Trade.mqh>
 
@@ -14,7 +14,7 @@
 //==================================================================
 input group "===== 基础设置 ====="
 input double InitialLots        = 0.01;          // 首单手数
-input long   MagicNumber        = 20261202;      // 本EA下单使用的魔术号（仅用于标记新单）
+input long   MagicNumberV2       = 999;           // v1.260 魔术号默认改999（V2强制重置图表旧值20261202；仅用于标记新单）
 input bool   ManageAllMagics    = true;          // 认所有单：true=本品种全部持仓都管（手动单/别的EA的单也算）
 input string OrderComment       = "GoldGridPro"; // 订单注释
 input int    SlippagePoints     = 30;            // 允许滑点（点）
@@ -305,7 +305,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.259"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.260"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -678,7 +678,7 @@ bool IsMine(const ulong ticket)
 {
    if(!PositionSelectByTicket(ticket)) return false;
    if(PositionGetString(POSITION_SYMBOL) != _Symbol) return false;
-   if(!ManageAllMagics && (long)PositionGetInteger(POSITION_MAGIC) != MagicNumber) return false;
+   if(!ManageAllMagics && (long)PositionGetInteger(POSITION_MAGIC) != MagicNumberV2) return false;
    return true;
 }
 
@@ -1127,7 +1127,7 @@ int ManageOrderTrail()
       ulong tk = PositionGetTicket(i);
       if(tk == 0 || !PositionSelectByTicket(tk)) continue;
       if(PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
-      if(!ManageAllMagics && (ulong)PositionGetInteger(POSITION_MAGIC) != (ulong)MagicNumber) continue;
+      if(!ManageAllMagics && (ulong)PositionGetInteger(POSITION_MAGIC) != (ulong)MagicNumberV2) continue;
       if(IsChainTicket(tk) || IsDeepTicket(tk) || IsRushTicket(tk)) continue;  // 链单/深水单走自己的出场，不参与动态止盈
 
       ENUM_POSITION_TYPE type = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
@@ -6101,7 +6101,7 @@ void PanelUpdate(const bool force = false)
    int n = 0;
 
    // v1.174：基础信息压成 2 行，完整明细挂悬停，避免为 5 个短行各留一行高度
-   string modeTip = ManageAllMagics ? "全单模式：手动单也管" : ("仅本EA单 · 魔术号 " + IntegerToString(MagicNumber));
+   string modeTip = ManageAllMagics ? "全单模式：手动单也管" : ("仅本EA单 · 魔术号 " + IntegerToString(MagicNumberV2));
    // v1.208：今日已落袋（成交单汇总×倍率，TodayCutHour 切日）。
    //   实测 v1.207 在两个终端表现不同（一个显示「-27」正常、一个显示「+」后空白），
    //   说明 DoubleToString/StringFormat 遇到特殊 double 会静默返回空串/残缺串。
@@ -6129,7 +6129,7 @@ void PanelUpdate(const bool force = false)
    int todayRow = n - 1;   // v1.229：今日已落袋行索引，明细隐藏按钮锚点（原锚大单边预测行长文字被按钮遮挡）
    // v1.180：全单模式不再单独占行显示（用户嫌醒目黄字碍眼）；非全单模式仍显示魔术号
    if(!ManageAllMagics)
-      RowAdd(t, c, f, sp, n, "仅本EA · 魔术号 " + IntegerToString(MagicNumber),
+      RowAdd(t, c, f, sp, n, "仅本EA · 魔术号 " + IntegerToString(MagicNumberV2),
              CLR_DIM, 9, false, modeTip);
    RowAdd(t, c, f, sp, n, "", PanelFg, 6, true);
    // v1.236：市场状态标签。大单边(HaltActive) → 只顺势下、逆势侧停；
@@ -6877,7 +6877,7 @@ bool ParseLots()
 
 int OnInit()
 {
-   trade.SetExpertMagicNumber((ulong)MagicNumber);
+   trade.SetExpertMagicNumber((ulong)MagicNumberV2);
    trade.SetDeviationInPoints(SlippagePoints);
    trade.SetTypeFillingBySymbol(_Symbol);
    trade.SetAsyncMode(false);
@@ -6933,8 +6933,8 @@ int OnInit()
    PrintFormat("手数序列（前14笔）：%s", ladd);
    g_tc_auto_on  = false;                // v1.212：顺势链彻底禁用，运行时开关恒关（入口已 return false 双保险）
    // v1.183 追势单：全局变量名按 magic+品种隔离，重挂 EA / 换图表都保留当日计数
-   g_rush_gv_cnt = "GP_RUSH_CNT_" + IntegerToString(MagicNumber) + "_" + _Symbol;
-   g_rush_gv_day = "GP_RUSH_DAY_" + IntegerToString(MagicNumber) + "_" + _Symbol;
+   g_rush_gv_cnt = "GP_RUSH_CNT_" + IntegerToString(MagicNumberV2) + "_" + _Symbol;
+   g_rush_gv_day = "GP_RUSH_DAY_" + IntegerToString(MagicNumberV2) + "_" + _Symbol;
    // v1.212：追势单已彻底禁用，不再打印开单参数（存量单的全局变量初始化保留）
    Print("追势单：已彻底禁用（v1.212）；存量单照常管理出场");
    g_cap_side[0] = MaxLotsPerSideV2;

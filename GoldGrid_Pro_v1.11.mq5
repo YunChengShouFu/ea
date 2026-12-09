@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.250"
-#property description "双向网格：38档手数阶梯 + 前15单100点/之后150点间隔 + 统一止盈线 + 大单边预测停单 + v1.250深度闸笔数封顶(浮亏侧加3笔0.02后暂停,反向200点恢复)+自动对冲跨侧配对"
+#property version   "1.251"
+#property description "双向网格：38档手数阶梯 + 前15单100点/之后150点间隔 + 统一止盈线 + 大单边预测停单 + v1.251浮亏侧9笔硬顶(恢复不突破,须减仓重开)+自动对冲跨侧配对"
 
 #include <Trade\Trade.mqh>
 
@@ -227,6 +227,7 @@ input int    GridDeepBrakeCount    = 6;            // 第几笔起刹车（已�
 input double GridDeepBrakeMaxLot   = 0.02;         // 封顶手数（小档摊平，不爬0.05+大手数）
 input int    GridDeepMaxAdds       = 3;            // v1.250 笔数封顶：闸触发后最多再加N笔0.02→暂停该侧（6+3=第9笔起停）
 input double GridDeepRecoveryPts   = 200;          // v1.250 恢复距离：暂停后价格从极值反向走够该点数→恢复加仓并重置额度
+input int    GridDeepHardMax       = 9;            // v1.251 浮亏侧笔数硬上限：到顶一律不再加仓（恢复也不突破；须靠止盈/对冲降笔数才重开额度；0=不启用）
 
 input group "===== v1.247 被套自动对冲（自动检测被套→自动开对冲解套） ====="
 input bool   AutoHedgeOnTrapV2      = true;          // 被套自动对冲总开关（默认开；关=回到纯手动按钮模式）
@@ -284,7 +285,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.250"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.251"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -3692,10 +3693,14 @@ void ManageDeepBrake()
          if(back >= need)
          {
             g_deep_pause[s] = false;
-            g_deep_base[s]  = (double)cnt;   // 重置额度起点：再给 GridDeepMaxAdds 笔
+            g_deep_base[s]  = (double)cnt;   // 重置额度起点
             g_deep_ext[s]   = 0.0;
-            PrintFormat("【深度闸·恢复】%s侧价格从极值反向走 %.0f 点（≥%.0f）→ 恢复加仓，重给 %d 笔额度",
-                        sname, back / _Point, GridDeepRecoveryPts, GridDeepMaxAdds);
+            if(GridDeepHardMax > 0 && cnt >= GridDeepHardMax)
+               PrintFormat("【深度闸·恢复】%s侧价格从极值反向走 %.0f 点（≥%.0f）→ 解除待反转，但已达 %d 笔硬顶；须先减仓到 %d 笔以下才能再加",
+                           sname, back / _Point, GridDeepRecoveryPts, GridDeepHardMax, GridDeepHardMax);
+            else
+               PrintFormat("【深度闸·恢复】%s侧价格从极值反向走 %.0f 点（≥%.0f）→ 恢复加仓，重给 %d 笔额度",
+                           sname, back / _Point, GridDeepRecoveryPts, GridDeepMaxAdds);
          }
          continue;
       }
@@ -5403,6 +5408,8 @@ void ManageSide(const int side)
 
    if(g_trim_block[side]) return;               // 浮亏超线：该侧只减不加
    if(g_deep_pause[side]) return;               // v1.250 深度闸笔数封顶：暂停该侧加仓
+   // v1.251 浮亏侧笔数硬上限：到顶一律不加（恢复状态不豁免；须靠止盈/对冲降笔数才重开额度）
+   if(GridDeepHardMax > 0 && count >= GridDeepHardMax && SideProfitMoney(side) < 0.0) return;
    if(TwBlocksAdd(side)) return;                // 趋势一级预警：禁逆势加仓（含补仓）
    if(ExBlocksAdd(side)) return;                // 趋势衰竭≥3：禁加仓（含补仓）
    bool catch_up = CatchUpReady(side) && !TsmCtBlocked(side) && !g_l2_on;   // 三关全过才用补仓密间隔；二层仍不补仓
@@ -5638,6 +5645,8 @@ string AddBlockReason(const int side, const int cnt)
    if(MaxTotalLossMoney > 0.0 && TotalFloatingMoney() <= -MaxTotalLossMoney) return "总浮亏超限";
    if(CountPositions(side) >= MaxPositionsPerSide) return "笔数已满";
    if(g_trim_block[side]) return "浮亏超线只减不加";
+   if(GridDeepHardMax > 0 && cnt >= GridDeepHardMax && SideProfitMoney(side) < 0.0)
+      return StringFormat("浮亏侧%d笔硬顶·待减仓", GridDeepHardMax);
    if(g_deep_pause[side]) return "深度闸封顶·待反转";
    if(TwBlocksAdd(side)) return "一级预警禁加仓";
    if(ExBlocksAdd(side)) return "趋势衰竭禁加仓";

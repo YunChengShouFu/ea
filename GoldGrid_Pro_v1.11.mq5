@@ -283,7 +283,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.229"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.230"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -5987,10 +5987,10 @@ void PanelUpdate(const bool force = false)
    string blockTxt = "";
    // v1.224 B：趋势短行最前面展示唯一权威方向，所有判逆势闸都按它拦单，避免各模块方向打架误导。
    {
-      string staleTag = (g_trend_stale ? "（横盘沿用·仅保超11笔侧）" : "");
+      string staleTag = (g_trend_stale ? "（横盘沿用）" : "");   // v1.230：删「仅保超11笔侧」，11笔概念 v1.228 已废止
       string authTxt = (g_trend_dir > 0 ? "权威方向 涨（禁逆势空）" :
                         (g_trend_dir < 0 ? "权威方向 跌（禁逆势多）" : "权威方向 无（方向未明确）")) + staleTag;
-      trendTip += "\n" + authTxt + "｜v1.224 起慢趋势/健康/预警/状态机均以此方向为准；横盘期沿用最后方向，≤11笔侧仍放行";
+      trendTip += "\n" + authTxt + "｜v1.224 起慢趋势/健康/预警/状态机均以此方向为准；横盘期沿用最后方向";   // v1.230：删「≤11笔侧仍放行」
       trendTxt += " ｜" + (g_trend_dir > 0 ? "权威↑涨" : (g_trend_dir < 0 ? "权威↓跌" : "权威—")) +
                   (g_trend_stale ? "·横盘沿用" : "");
    }
@@ -6369,8 +6369,8 @@ void PanelUpdate(const bool force = false)
          atx = StringFormat("逆势下单拦截：⛔%s单 · 硬锁剩%d秒（首单/加仓全拦）", an, left);
       }
       else if(CtBanActive(adv))
-         atx = StringFormat("逆势下单拦截：⛔%s单 · 禁令生效（%d笔；%s）", an, CountPositions(adv),
-                            (g_ctban_on ? "手动开禁令" : "超11笔自动开"));
+         // v1.230：删「超11笔自动开」——v1.228 起 11 笔概念已废止，禁令默认开、回调确认才解锁
+         atx = StringFormat("逆势下单拦截：⛔%s单 · 禁令生效（%d笔）", an, CountPositions(adv));
       else
          atx = StringFormat("逆势下单拦截：%s单放行（%d笔；回调转向确认解锁）", an, CountPositions(adv));
       riskTip += "\n" + atx;

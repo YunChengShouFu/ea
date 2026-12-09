@@ -285,7 +285,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.234"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.235"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -5977,6 +5977,39 @@ void PanelUpdate(const bool force = false)
       RowAdd(t, c, f, sp, n, "仅本EA · 魔术号 " + IntegerToString(MagicNumber),
              CLR_DIM, 9, false, modeTip);
    RowAdd(t, c, f, sp, n, "", PanelFg, 6, true);
+   // v1.235：市场二态标签（纯显示，不改任何交易逻辑）。只有两种状态：
+   //   震荡 → 多空双向都能下；大单边(HaltActive) → 只顺势下、逆势侧停。
+   //   判定口径完全复用现有拦单同源的 HaltActive()/g_halt_dir，不会出现"标签说能下、实际被拦"。
+   {
+      string stateTxt, stateTip;
+      color  stateClr;
+      if(HaltActive())
+      {
+         if(g_halt_kind == 2)
+         {
+            stateTxt = "市场状态  大单边·方向冲突 → 双向停（方向不明）";
+            stateTip = "市场状态：大单边冲突急停。短周期判据一边倒、净分被抵消，方向不明 → 多空两侧都暂停开新单；行情停住、平静确认后自动恢复双向。此状态下顺势侧也暂不开（因为方向无法判定）";
+         }
+         else
+         {
+            stateTxt = StringFormat("市场状态  大单边·只顺势做%s（%s单停）",
+                                    (g_halt_dir > 0 ? "多" : "空"), (g_halt_dir > 0 ? "空" : "多"));
+            stateTip = StringFormat("市场状态：大单边（%s）→ 只顺势开%s、%s侧停止开新单与加仓；持仓照常跑止盈。\n判定依据：%s，分数 %d/10，停单剩余 %d 分钟",
+                                    (g_halt_dir > 0 ? "单边上涨" : "单边下跌"),
+                                    (g_halt_dir > 0 ? "多" : "空"), (g_halt_dir > 0 ? "空" : "多"),
+                                    (g_halt_kind == 1 ? "M15 直冲急停" : "大单边评分触发"),
+                                    g_halt_score, MathMax(0, (int)MathCeil((g_halt_until - TimeCurrent()) / 60.0)));
+         }
+         stateClr = CLR_STOP;
+      }
+      else
+      {
+         stateTxt = "市场状态  震荡 → 多空双向可下";
+         stateTip = "市场状态：震荡（无大单边急停）→ 多空两侧都可以开新单与加仓。\n注意：无大单边 ≠ 无拦截。分数闸/慢趋势/预警/状态机等仍按各自口径拦逆势；本标签只表示『是否处于大单边急停』这一市场状态，具体能否下某一侧请看下方的拦截行";
+         stateClr = CLR_KEY;
+      }
+      RowAdd(t, c, f, sp, n, stateTxt, stateClr, 10, false, stateTip);
+   }
    // v1.174：趋势判据合成「趋势 + 拦截」两行。关闭态/未触发项不再单独占行，原文进悬停。
    string trendTip = gtxt;
    string trendTxt = gtxt;

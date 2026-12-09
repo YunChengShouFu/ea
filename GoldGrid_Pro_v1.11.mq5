@@ -283,7 +283,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.230"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.231"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -6240,16 +6240,16 @@ void PanelUpdate(const bool force = false)
    long today = (long)(TimeCurrent() / 86400);
    string swTip = "", swTxt = "开关  ";
    {
-      string one = (g_trail_side[0] || g_trail_side[1])
-                 ? StringFormat("动态止盈｜多%s · 空%s｜单笔 ≥%.0f 点｜回落 %.0f%%/停滞 %d 秒（追踪中 多%d/空%d）",
-                                (g_trail_side[0] ? "开" : "关"), (g_trail_side[1] ? "开" : "关"),
+      // v1.231：动态止盈只留总开关（两侧同开同关），面板文案合并为单一状态，不再分多/空
+      bool tOn = TrailAny();
+      string one = tOn
+                 ? StringFormat("动态止盈｜开（两侧同开）｜单笔 ≥%.0f 点｜回落 %.0f%%/停滞 %d 秒（追踪中 %d 笔）",
                                 TargetPoints(1) * DynTpArmPercent / 100.0,
                                 DynTpGiveBackPct, DynTpStallSeconds,
-                                TrailTrackedCount(SIDE_BUY), TrailTrackedCount(SIDE_SELL))
-                 : "动态止盈：关（固定公式，点下方按钮开启）";
+                                TrailTrackedCount(SIDE_BUY) + TrailTrackedCount(SIDE_SELL))
+                 : "动态止盈：关（固定公式，点下方「动态止盈」按钮开启）";
       swTip += "\n" + one;
-      swTxt += (g_trail_side[0] ? "多止盈 " : "") + (g_trail_side[1] ? "空止盈 " : "");
-      if(!g_trail_side[0] && !g_trail_side[1]) swTxt += "止盈关 ";
+      swTxt += (tOn ? "动态止盈开 · " : "动态止盈关 · ");
    }
    {
       string one = StringFormat("单侧手数上限：多 %.2f / 空 %.2f · 扩距%s（上限启动参数固定）",
@@ -6486,7 +6486,7 @@ void PanelUpdate(const bool force = false)
    // v1.229：删「第二层」「止盈摊平」「手数上限±0.1×4」「手动追单对冲×2」——对应文案清空，避免撑宽按钮
    string btxt[33] = {"暂停开单", "平多单", "平空单", "全部平仓",
                       (TrailAny() ? "动态止盈·开" : "动态止盈·关"), "解除停单", "停多单", "停空单",
-                      (g_trail_side[0] ? "动态止盈多·开" : "动态止盈多·关"), (g_trail_side[1] ? "动态止盈空·开" : "动态止盈空·关"), "", "", "", "",
+                      "", "", "", "", "", "",   // v1.231：删「动态止盈多/空」分开关，只留总开关 GP_BN5（上面已含）
                       "恢复守卫", (g_expand_deep ? "扩距·开" : "扩距·关"), (g_ctban_on ? "逆势禁令·开" : "逆势禁令·关"), "", (g_tw_on ? "趋势预警·开" : "趋势预警·关"), (g_tsm_on ? "趋势状态机·开" : "趋势状态机·关"), (g_big_on ? "大单边·开" : "大单边·关"), (g_slow_on ? "慢趋势·开" : "慢趋势·关"), (g_th_on ? "健康度·开" : "健康度·关"), (g_ex_on ? "衰竭·开" : "衰竭·关"),
                       "", "",                       // v1.228：删「补仓1笔」「11单限制」按钮，仅留宽度测量占位
                       "",                           // v1.229：删「止盈摊平」
@@ -6536,7 +6536,7 @@ void PanelUpdate(const bool force = false)
       int btn_cols = (inner + 6) / (btn_bw + 6);        // 每行能放的按钮数（含 6px 间隙）
       if(btn_cols < 1) btn_cols = 1;
       if(btn_cols > 6) btn_cols = 6;                    // 最多 6 列，避免面板过宽
-      int btn_rows = (23 + btn_cols - 1) / btn_cols;    // v1.229：22 网格按钮+1 独立明细按钮共几行
+      int btn_rows = (21 + btn_cols - 1) / btn_cols;    // v1.231：20 网格按钮+1 独立明细按钮共几行
       int btn_area_h = 8 + btn_rows * 28;               // 按钮区高（上方留 8px 间隙）
       h = pad + 10 + 26 + rows_h + btn_area_h + pad;
 
@@ -6610,19 +6610,18 @@ void PanelUpdate(const bool force = false)
    if(btn_cols > 6) btn_cols = 6;
    int by  = cy + 8;                                   // 信息区最后一行下方 8px 开始
 
-   // v1.229：22 个按钮按网格绘制。本版删除 8 个：第二层GP_BN18/止盈摊平GP_BN27/手数上限GP_BN11~14/手动追单对冲GP_BN31~32（自动GP_BN33/34保留）
-   int    bnum[22] = {1,2,3,4,6,16,7,8,5,29,9,10,17,19,20,21,22,15,33,34,37,38};
-   string btxt2[22] = {g_paused ? "继续开单" : "暂停开单", "平多单", "平空单", "全部平仓",
+   // v1.231：20 个按钮按网格绘制。本版删动态止盈多/空分开关 GP_BN9/GP_BN10，只留总开关 GP_BN5（同时管两侧）
+   int    bnum[20] = {1,2,3,4,6,16,7,8,5,29,17,19,20,21,22,15,33,34,37,38};
+   string btxt2[20] = {g_paused ? "继续开单" : "暂停开单", "平多单", "平空单", "全部平仓",
                        "解除停单", "恢复守卫", "停多单", "停空单",
                        (TrailAny() ? "动态止盈·开" : "动态止盈·关"),
                        (g_deep_on ? "深水补丁·开" : "深水补丁·关"),
-                       (g_trail_side[0] ? "动态止盈多·开" : "动态止盈多·关"), (g_trail_side[1] ? "动态止盈空·开" : "动态止盈空·关"),
                        (g_ctban_on ? "逆势禁令·开" : "逆势禁令·关"), (g_tw_on ? "趋势预警·开" : "趋势预警·关"), (g_tsm_on ? "趋势状态机·开" : "趋势状态机·关"),
                        (g_big_on ? "大单边·开" : "大单边·关"), (g_slow_on ? "慢趋势·开" : "慢趋势·关"), (g_expand_deep ? "扩距·开" : "扩距·关"),
                        (g_hedge_auto[SIDE_BUY]  ? "多单追单对冲自动·开" : "多单追单对冲自动·关"),
                        (g_hedge_auto[SIDE_SELL] ? "空单追单对冲自动·开" : "空单追单对冲自动·关"),
                        "超线解锁", "解锁硬锁"};
-   for(int i = 0; i < 22; i++)
+   for(int i = 0; i < 20; i++)
    {
       int col = i % btn_cols;
       int row = i / btn_cols;
@@ -7075,17 +7074,10 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
       // v1.226：衰竭首单闸已禁用、按钮已隐藏；g_ex_on 保持开以维持衰竭加仓闸与状态机S4。
       Print("【面板】衰竭首单闸已于 v1.226 禁用（按钮隐藏）；衰竭加仓闸与状态机S4仍照常工作");
    }
-   else if(sparam == "GP_BN9")
+   // v1.231：GP_BN9/10 动态止盈多空分开关已删（只留总开关 GP_BN5）；分支保留空操作防旧对象误触
+   else if(sparam == "GP_BN9" || sparam == "GP_BN10")
    {
-      g_trail_side[0] = !g_trail_side[0];
-      if(!g_trail_side[0]) TrailClearSide(SIDE_BUY);
-      PrintFormat("【面板】逐单追踪止盈·多单 %s", (g_trail_side[0] ? "开启" : "关闭"));
-   }
-   else if(sparam == "GP_BN10")
-   {
-      g_trail_side[1] = !g_trail_side[1];
-      if(!g_trail_side[1]) TrailClearSide(SIDE_SELL);
-      PrintFormat("【面板】逐单追踪止盈·空单 %s", (g_trail_side[1] ? "开启" : "关闭"));
+      return;
    }
 
    // v1.228：GP_BN25 补仓1笔 / GP_BN26 11单限制 / GP_BN30 单边优先 已删，分支保留空操作防旧对象误触

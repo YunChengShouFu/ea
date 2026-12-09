@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.252"
-#property description "双向网格：38档手数阶梯 + 前15单100点/之后150点间隔 + 统一止盈线 + 大单边预测停单 + v1.252慢磨单边早判(6根M15低回撤,早亮灯拦逆势首单+加仓;撤销9笔硬顶/暂停)+自动对冲跨侧配对"
+#property version   "1.253"
+#property description "双向网格：38档手数阶梯 + 前15单100点/之后150点间隔 + 统一止盈线 + 大单边预测停单 + v1.253慢磨早判提速(4根M15+回撤比例口径+反向大实体过滤,更早更准拦逆势首单+加仓)+自动对冲跨侧配对"
 
 #include <Trade\Trade.mqh>
 
@@ -229,12 +229,13 @@ input int    GridDeepMaxAddsV2     = 0;            // v1.252 暂停状态机：�
 input double GridDeepRecoveryPtsV2 = 200;          // v1.252 恢复距离（暂停已撤，此参数仅留档；改名V2重置）
 input int    GridDeepHardMaxV2     = 0;            // v1.252 笔数硬顶：已撤销(0=不启用)。改名V2强制重置图表旧值9
 
-input group "===== v1.252 慢磨单边早判（慢涨慢跌早亮灯，防被套；首单+加仓一起拦逆势侧） ====="
-input bool   EnableGrindEarly      = true;         // 慢磨早判总开关（默认开；关=回到v1.251前判据）
-input int    GrindEarlyBars        = 6;            // 回看已收盘 M15 根数（6根=1.5小时；比实时直冲的30分钟窗口长，专抓慢磨）
-input double GrindEarlyDispAtr     = 0.8;          // 净推进门槛（×M15ATR；慢涨慢跌累计够0.8ATR即判，不用等2ATR直冲）
-input double GrindEarlyRetraceAtr  = 0.5;          // 途中最大逆行容忍（×M15ATR；超过说明还在震荡来回，不判——防误拦）
-input int    GrindEarlyRunBars     = 3;            // 连续同向收盘根数门槛（配合净推进，进一步滤掉碎步震荡）
+input group "===== v1.253 慢磨单边早判·提前提速（更早判出+保准；首单+加仓一起拦逆势侧） ====="
+input bool   EnableGrindEarlyV2         = true;    // 慢磨早判总开关（V2改名重置旧值；关=回到v1.252前判据）
+input int    GrindEarlyBarsV2           = 4;       // 回看已收盘 M15 根数（6→4根=1小时；窗口越短判得越早）
+input double GrindEarlyDispAtrV2        = 0.6;     // 净推进门槛（×M15ATR；0.8→0.6，更早亮灯）
+input double GrindEarlyRetraceRatioV2   = 0.6;     // 途中最大逆行/净推进比例（0.6=回撤不超净推进6成才判；比例口径更准，慢涨回调不再卡死，震荡来回仍被滤）
+input int    GrindEarlyRunBarsV2        = 2;       // 连续同向收盘根数（3→2，更早；配合比例回撤保准）
+input double GrindEarlyReverseAtrV2     = 0.5;     // 最近一根反向实体>X ATR 则不判（防刚转向的假单边；0=不启用此保护）
 
 input group "===== v1.247 被套自动对冲（自动检测被套→自动开对冲解套） ====="
 input bool   AutoHedgeOnTrapV2      = true;          // 被套自动对冲总开关（默认开；关=回到纯手动按钮模式）
@@ -292,7 +293,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.252"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.253"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -3503,22 +3504,25 @@ bool GuardBlocksAdd(const int side)
 
 
 //==================================================================
-// v1.252 慢磨单边早判：专抓「慢涨慢跌磨出来的单边」——用户诉求「越早判出单边越好，避免被套」。
-//   背景：现有实时直冲 g_diag[12] 只看 2 根 M15（30 分钟），慢涨里 30 分钟走不到 1.2ATR；
-//   急停 A/B 看 3 根 M15 且要 1.5~2ATR；抓慢磨的判据11 又是 8 根 H1（8 小时）——全部迟到，
-//   等亮灯时逆势侧已堆到 0.08 手。本判据补上「中窗口(1.5h) + 低回撤 + 连收」的空档：
-//     ① 最近 GrindEarlyBars 根【已收盘】M15 的净推进 ≥GrindEarlyDispAtr×ATR
-//     ② 途中最大逆行 ≤GrindEarlyRetraceAtr×ATR（超过=还在震荡来回，不判，防误拦）
-//     ③ 最近连续同向收盘根数 ≥GrindEarlyRunBars（碎步震荡滤掉）
-//   三条同时满足才判单边，方向=净推进方向；走急停通道只拦逆势侧（首单+加仓），顺势照常。
+// v1.253 慢磨单边早判·提前提速：用户诉求「越早判出越好、也要判断准确」。
+//   v1.252 实测判出太晚（截图：慢涨一路堆到18笔才停）——根因是回撤用「绝对 0.5ATR」：
+//   慢涨里一波正常回调就超 0.5ATR，判据一直不成立，只能等实时直冲晚触发。
+//   v1.253 三处提速 + 一处保准：
+//     ① 窗口 6→GrindEarlyBarsV2(4) 根已收盘 M15（1.5h→1h）
+//     ② 净推进 0.8→GrindEarlyDispAtrV2(0.6) ×ATR
+//     ③ 连收 3→GrindEarlyRunBarsV2(2)
+//     ④ 回撤改为「占净推进比例」：途中最大逆行 ≤GrindEarlyRetraceRatioV2×|net|
+//        ——比例口径自适应：慢涨的正常回调占比小能过；震荡来回占比大被滤掉（保准）
+//     ⑤ 最近一根反向实体 >GrindEarlyReverseAtrV2×ATR 则不判——防刚转向的假单边
+//   全部满足才判单边，方向=净推进方向；走急停通道只拦逆势侧（首单+加仓），顺势照常。
 //   只用已收盘 K 线（shift 从 1 起），避免进行中 K 线抖动造成亮了又灭。
 //==================================================================
 bool EvalGrindEarly(int &fd)
 {
    fd = 0;
-   if(!EnableGrindEarly) return false;
+   if(!EnableGrindEarlyV2) return false;
 
-   int nb = MathMax(3, GrindEarlyBars);
+   int nb = MathMax(3, GrindEarlyBarsV2);
    double atr = BufValue(g_h_atr_m15, 0, 1);   // 已收盘 M15 的 ATR
    if(atr <= 0.0) return false;
 
@@ -3527,26 +3531,39 @@ bool EvalGrindEarly(int &fd)
    if(cEnd <= 0.0 || cBeg <= 0.0) return false;
 
    double net = cEnd - cBeg;
-   if(MathAbs(net) / atr < GrindEarlyDispAtr) return false;
+   double absnet = MathAbs(net);
+   if(absnet / atr < GrindEarlyDispAtrV2) return false;
 
-   // 途中最大逆行：从起点算，涨势看最低点回撤、跌势看最高点反抽（单位 ATR）
+   // 最近一根反向实体：涨势里收大阴线、跌势里收大阳线 → 可能刚转向，不判（保准）
+   if(GrindEarlyReverseAtrV2 > 0.0)
+   {
+      double cPrev = iClose(_Symbol, PERIOD_M15, 2);
+      if(cPrev > 0.0)
+      {
+         bool reverse = (net > 0.0 && cEnd < cPrev) || (net < 0.0 && cEnd > cPrev);
+         if(reverse && MathAbs(cEnd - cPrev) / atr >= GrindEarlyReverseAtrV2) return false;
+      }
+   }
+
+   // 途中最大逆行：涨势看最低点回撤、跌势看最高点反抽，与净推进的【比例】比较
    double mae = 0.0;
    for(int i = 1; i <= nb; i++)
    {
       double hi = iHigh(_Symbol, PERIOD_M15, i);
       double lo = iLow (_Symbol, PERIOD_M15, i);
       if(hi <= 0.0 || lo <= 0.0) return false;
-      double adv = (net > 0.0 ? (cBeg - lo) / atr : (hi - cBeg) / atr);
+      double adv = (net > 0.0 ? (cBeg - lo) : (hi - cBeg));
       if(adv > mae) mae = adv;
    }
-   if(mae > GrindEarlyRetraceAtr) return false;
+   if(absnet > 0.0 && mae / absnet > GrindEarlyRetraceRatioV2) return false;
 
    // 连续同向收盘根数（g_diag[7] 由 ComputeFeatures 每轮算好，取已收盘口径）
-   if(g_diag[7] < (double)GrindEarlyRunBars) return false;
+   if(g_diag[7] < (double)GrindEarlyRunBarsV2) return false;
 
    fd = (net > 0.0 ? 1 : -1);
    return true;
 }
+
 
 //------------------------------------------------------------------
 // 急停快线：不看总分，直接判「是不是已经在直冲」。fd 输出触发方向
@@ -4269,8 +4286,8 @@ void ManageBigTrendHalt()
                   what, (hdir > 0 ? "单边上涨" : "单边下跌"), sc, FeatText(),
                   g_diag[12], g_diag[3], MathAbs(g_diag[9]), g_diag[7], g_body_atr, GuardStopAllMinutes);
       if(fkind == 3)
-         PrintFormat("    └ 慢磨早判依据：近 %d 根已收盘 M15 净推进达标 + 途中回撤小 + 连收同向 → 逆势侧首单+加仓一起拦（分数仅 %d/10 属正常，慢磨本就低分）",
-                     GrindEarlyBars, sc);
+         PrintFormat("    └ 慢磨早判依据：近 %d 根已收盘 M15 净推进达标 + 途中回撤占比小 + 连收同向 + 无反向大实体 → 逆势侧首单+加仓一起拦（分数仅 %d/10 属正常，慢磨本就低分）",
+                     GrindEarlyBarsV2, sc);
       if(fkind == 2)
          PrintFormat("    └ 冲突急停依据：短周期 %d 个判据一边倒，净分只有 %d/10（长周期在抵消）→ 这正是逆势加仓加在最高点的形态", hfeat, sc);
       TryRushOnHalt();   // v1.183：急停首次确认 → 顺势下一笔★追单（内部已挡冲突/额度/方向不明）

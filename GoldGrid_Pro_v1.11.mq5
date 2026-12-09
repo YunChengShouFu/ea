@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.246"
-#property description "双向网格：38档手数阶梯 + 前15单100点/之后150点间隔 + 统一止盈线 + 大单边预测停单 + v1.246浮亏只减不加默认关/手数档位刹车"
+#property version   "1.247"
+#property description "双向网格：38档手数阶梯 + 前15单100点/之后150点间隔 + 统一止盈线 + 大单边预测停单 + v1.247被套自动对冲"
 
 #include <Trade\Trade.mqh>
 
@@ -221,6 +221,11 @@ input double BrakeSmallLot         = 0.02;         // 刹车后压回的小档�
 input int    BrakeMinScore         = 4;            // 单边苗头分数门槛（0-10分；≥此分视为有单边苗头）
 input int    TrimReleaseQuotaV2    = 3;            // 超线解锁放行笔数（v1.215一次性1笔→3笔小档摊平后重锁；V2规避图表旧值）
 
+input group "===== v1.247 被套自动对冲（自动检测被套→自动开对冲解套） ====="
+input bool   AutoHedgeOnTrapV2      = true;          // 被套自动对冲总开关（默认开；关=回到纯手动按钮模式）
+input double AutoHedgeTrapOffPct    = 3.0;           // 关闭线：浮亏收窄到余额该%内→自动关该侧对冲（滞回，触发线用逆势减仓的TrimLossBalancePct=6%）
+input int    AutoHedgeNoWinLogSec   = 60;            // 无盈利单可配对时的报警节流秒（防每tick刷屏；0=每次都报）
+
 input group "===== 风控与节奏 ====="
 input double MaxSpreadPoints    = 0.0;           // 点差超过该值暂停开新单（0=不限；默认0＝对齐参考EA不设点差闸）
 input double MaxSpreadToTpRatio = 0.0;           // 点差 ≥ 止盈目标该比例 → 不开新单（0=不限；默认0＝对齐参考EA）
@@ -270,7 +275,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.246"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.247"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -1283,6 +1288,10 @@ void UpdateSideTP(const int side)
 // v1.194 自动对冲开关（默认关，面板按钮点击切换）：纯每次 tick 扫描，不设冷却
 bool g_hedge_auto[2] = {false, false};   // [SIDE_BUY]=多, [SIDE_SELL]=空
 
+// v1.247 被套自动对冲：EA 自动检测被套并置位的激活状态（与手动按钮叠加，互不影响）
+bool   g_hedge_trap[2]      = {false, false};   // 该侧被套达线→自动激活对冲；浮亏收窄到关闭线内→自动撤销
+datetime g_hedge_nowin_log[2] = {0, 0};          // 无盈利单报警节流时间戳
+
 //==================================================================
 // v1.193 多对一对冲解套：手动指定侧，取【最早一笔】作解套目标，
 //   其余【盈利单】作对冲方，两下合计浮盈 > 0 才动手（含库存费，口径同全EA）。
@@ -1381,7 +1390,93 @@ bool HedgePairClose(const int side, const double min_net = 0.0)
 }
 
 //==================================================================
+// v1.247 被套自动对冲检测：每 tick 判定两侧是否「被套达线」，自动置位/撤销 g_hedge_trap。
+//   触发线：单侧网格浮亏 ≤ -余额×TrimLossBalancePct%（默认6%，与逆势减仓同一口径）
+//   关闭线：浮亏收窄到 > -余额×AutoHedgeTrapOffPct%（默认3%）→撤销（滞回，防边界反复横跳）
+//   无盈利单可配对时不动手、只按 AutoHedgeNoWinLogSec 节流报警（用户拍板：不放宽到浮亏单配对、不开锁仓）
+//==================================================================
+void CheckTrapHedge()
+{
+   if(!AutoHedgeOnTrapV2)
+   {
+      g_hedge_trap[0] = false;
+      g_hedge_trap[1] = false;
+      return;
+   }
+   double bal = AccountInfoDouble(ACCOUNT_BALANCE);
+   if(bal <= 0.0) return;
+   double onLine  = bal * TrimLossBalancePct   / 100.0;   // 触发线（6%）
+   double offLine = bal * AutoHedgeTrapOffPct   / 100.0;   // 关闭线（3%）
+   if(offLine > onLine) offLine = onLine;                  // 防关线>开线
+
+   datetime now = TimeCurrent();
+   for(int s = 0; s < 2; s++)
+   {
+      if(CountPositions(s) <= 0)
+      {
+         if(g_hedge_trap[s])
+         {
+            g_hedge_trap[s] = false;
+            PrintFormat("【被套自动对冲】%s侧已无持仓，撤销自动对冲", (s == SIDE_BUY ? "多" : "空"));
+         }
+         continue;
+      }
+      double p = SideProfitMoney(s);
+      string sname = (s == SIDE_BUY ? "多" : "空");
+
+      if(!g_hedge_trap[s])
+      {
+         // 未激活：浮亏达触发线 → 自动开启该侧对冲
+         if(p <= -onLine)
+         {
+            g_hedge_trap[s] = true;
+            PrintFormat("【被套自动对冲】%s侧浮亏 %.2f 达余额 %.1f%%（线 %.2f）→ 自动开启对冲解套",
+                        sname, p, TrimLossBalancePct, onLine);
+         }
+      }
+      else
+      {
+         // 已激活：浮亏收窄到关闭线内 → 自动撤销
+         if(p > -offLine)
+         {
+            g_hedge_trap[s] = false;
+            PrintFormat("【被套自动对冲】%s侧浮亏收窄至 %.2f（进余额 %.1f%% 关闭线内）→ 撤销自动对冲",
+                        sname, p, AutoHedgeTrapOffPct);
+         }
+      }
+
+      // 无盈利单可配对的报警节流（HedgePairClose 内已有普通日志，这里额外定时提示一次，防刷屏）
+      if(g_hedge_trap[s] && now - g_hedge_nowin_log[s] >= AutoHedgeNoWinLogSec)
+      {
+         g_hedge_nowin_log[s] = now;
+         // 只在确实无盈利单时提示（轻量检查：除最早单外是否存在盈利网格单）
+         bool hasWin = false;
+         ulong earlyTk = 0; datetime earlyT = 0;
+         for(int i = PositionsTotal() - 1; i >= 0; i--)
+         {
+            ulong t = PositionGetTicket(i);
+            if(t == 0 || !IsMine(t) || IsChainTicket(t) || IsRushTicket(t)) continue;
+            if((int)PositionGetInteger(POSITION_TYPE) != s) continue;
+            datetime ot = (datetime)PositionGetInteger(POSITION_TIME);
+            if(earlyTk == 0 || ot < earlyT) { earlyTk = t; earlyT = ot; }
+         }
+         for(int i = PositionsTotal() - 1; i >= 0 && !hasWin; i--)
+         {
+            ulong t = PositionGetTicket(i);
+            if(t == 0 || !IsMine(t) || t == earlyTk || IsChainTicket(t) || IsRushTicket(t)) continue;
+            if((int)PositionGetInteger(POSITION_TYPE) != s) continue;
+            if(!PositionSelectByTicket(t)) continue;
+            if(PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP) > 0.0) hasWin = true;
+         }
+         if(!hasWin)
+            PrintFormat("【被套自动对冲·等待】%s侧对冲已激活但无盈利单可配对，暂不对冲（等回调出现盈利单；净额≥0.05 才动手）", sname);
+      }
+   }
+}
+
+//==================================================================
 // v1.194 自动对冲：每次 tick 调用。默认关，面板按钮切换开/关。
+//   v1.247：叠加被套自动状态 g_hedge_trap（手动按钮=g_hedge_auto 强制，二者任一开即执行对冲）。
 //   撞车跳过：只在真急停/平静确认期(g_halt_until)期间不动手，下一 tick 恢复检查。
 //   v1.196：移除逆势硬锁(AdverseLocked)闸——硬锁是拦开单的，不该挡对冲平仓；
 //   否则「多单多→硬锁→不准对冲→多单更多」死锁，净额再正也平不掉。
@@ -1390,12 +1485,15 @@ bool HedgePairClose(const int side, const double min_net = 0.0)
 //==================================================================
 void AutoHedgeTick()
 {
-   if(!g_hedge_auto[SIDE_BUY] && !g_hedge_auto[SIDE_SELL]) return;
+   CheckTrapHedge();                                             // v1.247：先更新被套自动状态
+   bool doBuy  = (g_hedge_auto[SIDE_BUY]  || g_hedge_trap[SIDE_BUY]);
+   bool doSell = (g_hedge_auto[SIDE_SELL] || g_hedge_trap[SIDE_SELL]);
+   if(!doBuy && !doSell) return;
    if(g_halt_until > TimeCurrent()) return;                       // 真急停/平静期才跳过
    // v1.196：不再因逆势硬锁跳过（硬锁只拦开单；拦对冲会造成死锁）
 
-   if(g_hedge_auto[SIDE_BUY])  HedgePairClose(SIDE_BUY,  0.05);
-   if(g_hedge_auto[SIDE_SELL]) HedgePairClose(SIDE_SELL, 0.05);
+   if(doBuy)  HedgePairClose(SIDE_BUY,  0.05);
+   if(doSell) HedgePairClose(SIDE_SELL, 0.05);
 }
 
 //==================================================================
@@ -6007,8 +6105,8 @@ void PanelUpdate(const bool force = false)
                       "",                           // v1.229：删「止盈摊平」
                       "",                           // v1.240：删「深水补丁」按钮
                       "", "",                       // v1.229：删「多单追单对冲」「空单追单对冲」手动按钮
-                      (g_hedge_auto[SIDE_BUY]  ? "多单追单对冲自动·开" : "多单追单对冲自动·关"),
-                      (g_hedge_auto[SIDE_SELL] ? "空单追单对冲自动·开" : "空单追单对冲自动·关"),
+                      ((g_hedge_auto[SIDE_BUY]  || g_hedge_trap[SIDE_BUY])  ? "多对冲·开" : "多对冲·关"),
+                      ((g_hedge_auto[SIDE_SELL] || g_hedge_trap[SIDE_SELL]) ? "空对冲·开" : "空对冲·关"),
                       ""};
    int blw = 0;
    for(int i = 0; i < 33; i++) blw = MathMax(blw, TextW(btxt[i], 10));
@@ -6130,8 +6228,8 @@ void PanelUpdate(const bool force = false)
    string btxt2[10] = {g_paused ? "继续开单" : "暂停开单", "平多单", "平空单", "全部平仓",
                        "停多单", "停空单",
                        (TrailAny() ? "动态止盈·开" : "动态止盈·关"),
-                       (g_hedge_auto[SIDE_BUY]  ? "多单追单对冲自动·开" : "多单追单对冲自动·关"),
-                       (g_hedge_auto[SIDE_SELL] ? "空单追单对冲自动·开" : "空单追单对冲自动·关"),
+                       ((g_hedge_auto[SIDE_BUY]  || g_hedge_trap[SIDE_BUY])  ? "多对冲·开" : "多对冲·关"),
+                       ((g_hedge_auto[SIDE_SELL] || g_hedge_trap[SIDE_SELL]) ? "空对冲·开" : "空对冲·关"),
                        "超线解锁"};
    for(int i = 0; i < 10; i++)
    {

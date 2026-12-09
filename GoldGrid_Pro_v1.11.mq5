@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.223"
-#property description "双向网格：38档手数阶梯 + 100/150点间隔 + 统一止盈线 + 大单边预测停单 + v1.215超线解锁A+C加固 + v1.223强直冲同步趋势健康方向"
+#property version   "1.224"
+#property description "双向网格：38档手数阶梯 + 100/150点间隔 + 统一止盈线 + 大单边预测停单 + v1.215超线解锁A+C加固 + v1.224唯一权威方向收口"
 
 #include <Trade\Trade.mqh>
 
@@ -283,7 +283,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.223"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.224"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -475,6 +475,9 @@ datetime g_sc_t   = 0;
 int      g_sc_val = 0;
 int      g_sc_dir = 0;
 int      g_sc_raw = 0;   // 纯收盘判据原始分（不含实时升分）：急停闸 FastStopMinScore 专用，防止升分误复活双向停单
+// v1.224 B 语义收口：唯一权威趋势方向。每 tick 由 ResolveTrendDirection() 裁决一次，
+// 所有「判当前是否逆势」的闸统一读它；各 Compute* 的 g_xxx_dir 降级为证据/快照，仅供面板与评分燃料。
+int      g_trend_dir = 0;
 
 //==================================================================
 // 通用小工具
@@ -3123,6 +3126,23 @@ int BigTrendScore(int &dir)
 void InvalidateTrendCache() { g_sc_t = 0; }
 
 //==================================================================
+// v1.224 B 语义收口：唯一权威趋势方向 g_trend_dir
+//   BigTrendScore 的 dir 已是完整裁决（内部按优先级：实时直冲 g_diag[12] >
+//   回撤转向 g_rev_dir > 净分方向；横盘 g_stall_rel 先清 0，强直冲再覆盖回来）。
+//   这里直接取它的方向作为唯一权威，每 tick 在所有 Compute* 之后刷新一次。
+//   只服务于「判当前是否逆势」这一类闸：慢趋势 / 趋势健康 / 趋势预警 / 状态机定方向。
+//   不并入（各自方向语义独立，强行统一会破坏其正确性）：
+//     大单边急停 g_halt_dir（触发时快照）、逆势硬锁 g_adv_lock_dir（上锁时快照）、
+//     趋势衰竭 g_ex_dir（旧趋势反向语义）、秒级急冲 g_burst_dir 与回撤快闸 g_rev_dir（方向+幅度配套）。
+//==================================================================
+void ResolveTrendDirection()
+{
+   int d = 0;
+   BigTrendScore(d);          // 刷新/读取本秒裁决方向（每秒缓存，直冲/回撤/横盘/净分已在内部排序）
+   g_trend_dir = d;
+}
+
+//==================================================================
 // 逆势硬锁：大单边升分到 6 分（只停逆势那档）时，给逆势侧上一段硬锁。
 // 背景：回撤转向/慢趋势/实时升分这些判据是逐 tick 软判断，价格在阈值边缘
 // 抖动时某些 tick 会掉下来 → 守卫那一瞬间放行 → 漏开逆势单（实测 21:42 连漏 3 笔）。
@@ -4648,8 +4668,10 @@ bool SlowTrendAgainst(const int side)
 {
    if(InFreePass(side)) return false;   // 放行期：该侧未超 11 笔
    if(!CtBanActive(side)) return false;   // 面板开 或 超11笔自动启用；≤11笔自动关闭
-   if(!EnableSlowTrend || !g_slow_on || g_slow_dir == 0) return false;
-   return (DirOf(side) != g_slow_dir);      // 与该方向相反＝逆势
+   // v1.224 B：方向统一读权威 g_trend_dir；g_slow_dir 降级为证据（面板/评分燃料仍用）。
+   // 慢趋势闸的参与与否仍由 EnableSlowTrend/g_slow_on 控制，只是不再用它的滞后方向拦单。
+   if(!EnableSlowTrend || !g_slow_on || g_trend_dir == 0) return false;
+   return (DirOf(side) != g_trend_dir);      // 与权威方向相反＝逆势
 }
 
 //------------------------------------------------------------------
@@ -4896,8 +4918,9 @@ bool TwBlocksAdd(const int side)
 {
    if(InFreePass(side)) return false;   // 放行期：该侧未超 11 笔
    if(!CtBanActive(side)) return false;   // 面板开 或 超11笔自动启用；≤11笔自动关闭
-   if(!EnableTwWarn || g_tw_level < 1 || g_tw_dir == 0) return false;
-   return (DirOf(side) != g_tw_dir);
+   // v1.224 B：预警等级门槛(g_tw_level)照旧、方向改用权威 g_trend_dir。
+   if(!EnableTwWarn || g_tw_level < 1 || g_trend_dir == 0) return false;
+   return (DirOf(side) != g_trend_dir);
 }
 
 // 二级预警：再禁逆势首单（加仓已被一级拦住）
@@ -4905,13 +4928,14 @@ bool TwBlocksFirst(const int side)
 {
    if(InFreePass(side)) return false;   // 放行期：该侧未超 11 笔
    if(!CtBanActive(side)) return false;   // 面板开 或 超11笔自动启用；≤11笔自动关闭
-   if(!EnableTwWarn || g_tw_level < 2 || g_tw_dir == 0) return false;
-   if(DirOf(side) == g_tw_dir) return false;
+   // v1.224 B：方向统一读权威 g_trend_dir，仲裁也用权威方向，避免预警方向与权威打架。
+   if(!EnableTwWarn || g_tw_level < 2 || g_trend_dir == 0) return false;
+   if(DirOf(side) == g_trend_dir) return false;
    // 仲裁（2026-12-04）：大单边未确认该方向时，趋势预警降级为「只禁加仓」，不禁逆势首单。
    // 大单边是 H4/H1/M15 十判据的正式确认，M5 预警只负责抢跑；多空冲突/低分时不能单方面锁死一侧。
    int bdir = 0;
    int bsc  = BigTrendScore(bdir);
-   if(bsc < GuardBlockAddScore || bdir != g_tw_dir) return false;
+   if(bsc < GuardBlockAddScore || bdir != g_trend_dir) return false;
    return true;
 }
 
@@ -4968,8 +4992,8 @@ void ComputeTrendHealth()
       BigTrendScore(bd);
    }
 
-   int d = g_slow_dir;                                   // 评估方向：优先跟慢趋势闸门
-   if(d == 0 && MathAbs(g_score100) >= 20.0) d = (g_score100 > 0 ? 1 : -1);
+   // v1.224 B：评估方向统一读权威 g_trend_dir（已在 OnTick 早于本函数刷新）；慢趋势 g_slow_dir 降级为证据。
+   int d = g_trend_dir;
    if(d == 0) { g_th_dir = 0; g_th_state = 0; return; }
 
    // v1.223 A：强直冲（≥FastNowAtrMult×ATR）时慢趋势/摆动点结构还停在老方向，
@@ -5077,8 +5101,10 @@ bool TrendHealthAgainst(const int side)
 {
    if(InFreePass(side)) return false;   // 放行期：该侧未超 11 笔
    if(!CtBanActive(side)) return false;   // 面板开 或 超11笔自动启用；≤11笔自动关闭
-   return (EnableTrendHealth && g_th_on && g_th_state == 1 && g_th_dir != 0 &&
-           side == (g_th_dir > 0 ? SIDE_SELL : SIDE_BUY));
+   // v1.224 B：健康度门槛(g_th_state==1)照旧、方向改用权威 g_trend_dir。
+   // g_th_dir 降级为证据，不再拿它滞后的方向拦单——根治「明明在跌却按涨禁逆势」。
+   return (EnableTrendHealth && g_th_on && g_th_state == 1 && g_trend_dir != 0 &&
+           side == (g_trend_dir > 0 ? SIDE_SELL : SIDE_BUY));
 }
 
 //------------------------------------------------------------------
@@ -5212,14 +5238,13 @@ bool ExBlocksFirst(const int side)   // 衰竭≥4：解除旧趋势——首单
 void ComputeTsm()
 {
    if(!EnableTrendState || !g_tsm_on) { g_tsm_state = 0; g_tsm_dir = 0; g_tsm_lower_from = 0; return; }
-   int sc = g_sc_val, sdir = g_sc_dir;
-   int d = 0;
-   if(sdir != 0 && sc >= GuardBlockAddScore)                 d = sdir;
-   else if(g_slow_dir != 0)                                  d = g_slow_dir;
-   else if(g_tw_dir != 0 && g_tw_level >= 2)                 d = g_tw_dir;
+   // v1.224 B：状态机方向统一读权威 g_trend_dir；原先 g_sc_dir/g_slow_dir/g_tw_dir 三选一
+   // 会在快信号与慢结构分裂时定错方向（截图现场）。状态分级阈值(g_tw_level/sc/g_slow_dir)保持不动。
+   int sc = g_sc_val;
+   int d = g_trend_dir;
 
    int st = 0;
-   if(g_ex_state >= 2 && g_ex_dir != 0)      { st = 4; d = g_ex_dir; }              // 衰竭：旧趋势进入退出流程
+   if(g_ex_state >= 2 && g_ex_dir != 0)      { st = 4; d = g_ex_dir; }              // 衰竭：旧趋势进入退出流程（旧方向语义保留，不并入权威）
    else if(HaltActive() || sc >= GuardStopAllScoreV3)           st = 3;
    else if(sc >= GuardBlockFirstScore || g_tw_level >= 2 || g_slow_dir != 0)  st = 2;
    else if(sc >= GuardBlockAddScore || g_tw_level >= 1)       st = 1;
@@ -5937,6 +5962,13 @@ void PanelUpdate(const bool force = false)
    string trendTxt = gtxt;
    string blockTip = "";
    string blockTxt = "";
+   // v1.224 B：趋势短行最前面展示唯一权威方向，所有判逆势闸都按它拦单，避免各模块方向打架误导。
+   {
+      string authTxt = (g_trend_dir > 0 ? "权威方向 涨（禁逆势空）" :
+                        (g_trend_dir < 0 ? "权威方向 跌（禁逆势多）" : "权威方向 无（方向未明确）"));
+      trendTip += "\n" + authTxt + "｜v1.224 起慢趋势/健康/预警/状态机均以此方向为准";
+      trendTxt += " ｜" + (g_trend_dir > 0 ? "权威↑涨" : (g_trend_dir < 0 ? "权威↓跌" : "权威—"));
+   }
 
    // 秒级急冲：只在触发时进短行，数值与结论都进悬停
    if(EnableFastBurst)
@@ -6002,7 +6034,7 @@ void PanelUpdate(const bool force = false)
       string one = StringFormat("慢趋势闸门  近%d根M15净%s %.1f×ATR → 禁逆势开仓", SlowTrendBars,
                                 (g_slow_dir > 0 ? "涨" : "跌"), g_slow_disp);
       trendTip += "\n" + one; blockTip += "\n" + one;
-      blockTxt += "慢趋势" + (g_slow_dir > 0 ? "涨" : "跌") + "禁逆势 · ";
+      blockTxt += "慢趋势" + (g_trend_dir > 0 ? "涨" : "跌") + "禁逆势 · ";
    }
    if(EnableTrendHealth && !g_th_on)
       trendTip += "\n趋势健康 已关闭（结构健康判据不参与）";
@@ -6011,7 +6043,7 @@ void PanelUpdate(const bool force = false)
       string stTxt = (g_th_state == 1 ? "健康·禁逆势" : (g_th_state == 2 ? "衰竭观察" : "不判定"));
       string one = StringFormat("趋势健康  %s·%s（%s）", (g_th_dir > 0 ? "上涨" : "下跌"), stTxt, g_th_note);
       trendTip += "\n" + one; blockTip += "\n" + one;
-      if(g_th_state == 1) blockTxt += "健康" + (g_th_dir > 0 ? "涨" : "跌") + "禁逆势 · ";
+      if(g_th_state == 1) blockTxt += "健康" + (g_trend_dir > 0 ? "涨" : "跌") + "禁逆势 · ";
    }
    if(EnableTrendExhaust && !g_ex_on)
       trendTip += "\n趋势衰竭 已关闭（五级衰竭判据不参与）";
@@ -6797,6 +6829,7 @@ void OnTick()
    ComputeStall();           // 横盘衰竭检测：必须先算，供急冲/转向/方向三处共用
    SampleFastBurst();        // 秒级价格采样：急冲预判的数据源
    ComputeReversal();        // 峰值回撤转向：抓「涨完转跌」，治方向锁死
+   ResolveTrendDirection();  // v1.224：唯一权威方向，一次裁决全 tick 共用（在回撤/急冲/横盘算完之后）
    ManageBigTrendHalt();     // 先判大单边：认出来就立刻双向停手
    TrackHaltRelease();       // 停单解除 → 自动开逆势侧补仓窗口
    ManageGuard();
@@ -6839,6 +6872,7 @@ void OnTimer()
    ComputeStall();           // 横盘衰竭检测（与 OnTick 一致，供三处共用）
    SampleFastBurst();        // 没 tick 时也要推进价格采样，保持秒级窗口
    ComputeReversal();        // 没 tick 时也要更新转向方向
+   ResolveTrendDirection();  // v1.224：定时器里同样刷新权威方向，保持与 OnTick 一致
    ComputeExhaust();         // 没 tick 时也更新衰竭评分
    ComputeTsm();             // 没 tick 时也更新状态机
    ManageBigTrendHalt();

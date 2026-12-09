@@ -283,7 +283,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.228"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.229"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -328,7 +328,7 @@ bool     g_big_on     = true;          // 大单边预测开关（面板按钮�
 bool     g_slow_on    = true;          // 慢趋势闸门开关（面板按钮）：默认开；开=M15 累计位移判据参与
 bool     g_th_on      = true;          // 趋势健康度开关（面板按钮）：默认开；开=结构健康判据参与
 bool     g_ex_on      = true;          // 趋势衰竭开关（面板按钮）：默认开；开=五级衰竭判据参与
-bool     g_l2_on      = false;         // 第二层开关（面板按钮）：开=新单进二层独立网格/独立止盈；关=二层并回一层摊平
+bool     g_l2_on      = false;         // v1.229 第二层功能软禁用：按钮与点击分支已删，无任何赋值点→恒 false，全部单走一层统一网格（二层分支保留但不可达）
 bool     g_freepass_limit_on = true;   // v1.228 废弃：11单限制概念已删除，全单过闸。变量恒 true 仅为兼容残留引用，勿再切换
 bool     g_haltpri_on = true;          // v1.228 废弃恒开：单边优先按钮已删（放行期取消后无意义）；急停禁逆势仍由 HaltBlocksSide 执行
 bool     g_detail_folded = true;       // v1.199 明细折叠（面板按钮 GP_BN35）：默认折叠=隐藏开关/风控两段明细；点按钮展开。只折文字不折按钮
@@ -5974,6 +5974,7 @@ void PanelUpdate(const bool force = false)
    // v1.211：今日已落袋单独占一行；负数红色警示、非负蓝色（整数分拼接，不依赖浮点格式化）
    color todayClr = (todayPnl < 0.0 ? CLR_UP : CLR_KEY);
    RowAdd(t, c, f, sp, n, "今日已落袋 " + todayTxt, todayClr, 10, false, headTip);
+   int todayRow = n - 1;   // v1.229：今日已落袋行索引，明细隐藏按钮锚点（原锚大单边预测行长文字被按钮遮挡）
    // v1.180：全单模式不再单独占行显示（用户嫌醒目黄字碍眼）；非全单模式仍显示魔术号
    if(!ManageAllMagics)
       RowAdd(t, c, f, sp, n, "仅本EA · 魔术号 " + IntegerToString(MagicNumber),
@@ -6128,7 +6129,8 @@ void PanelUpdate(const bool force = false)
       blockTxt = StringSubstr(blockTxt, 0, StringLen(blockTxt) - 3);
 
    RowAdd(t, c, f, sp, n, trendTxt, gclr, 10, false, trendTip);
-   int diagAnchorRow = n - 1;   // v1.213：大单边预测行索引，明细隐藏按钮钉这一行右侧（该行恒显示，锚点稳定）
+   // v1.229：明细隐藏按钮锚点从「大单边预测」行改到「今日已落袋」行（todayRow）——那行文字短、右侧空白够，不遮任何文字
+   int diagAnchorRow = todayRow;
    // v1.178：趋势判据全部直接铺开（首行 gtxt 已显示，去掉避免重复），不再靠悬停
    // v1.213：红框那 4 行诊断明细可用面板按钮整体隐藏；默认展示（g_diag_hidden=false）
    if(!g_diag_hidden)
@@ -6250,17 +6252,15 @@ void PanelUpdate(const bool force = false)
       if(!g_trail_side[0] && !g_trail_side[1]) swTxt += "止盈关 ";
    }
    {
-      string one = StringFormat("单侧手数上限：多 %.2f / 空 %.2f · 扩距%s（±0.1 按钮调整）",
+      string one = StringFormat("单侧手数上限：多 %.2f / 空 %.2f · 扩距%s（上限启动参数固定）",
                                 g_cap_side[0], g_cap_side[1], (g_expand_deep ? "开" : "关"));
       swTip += "\n" + one;
       swTxt += StringFormat("上限%.2f/%.2f · 扩距%s · ", g_cap_side[0], g_cap_side[1], (g_expand_deep ? "开" : "关"));
    }
+   // v1.229：第二层功能已删除（按钮移除、g_l2_on 恒 false，全部单走一层统一网格）
    {
-      string one = StringFormat("第二层：%s",
-                                (g_l2_on ? "开（新单进二层·阶梯重爬·独立止盈；关闭即并回一层摊平）"
-                                         : "关（点「第二层」按钮开启）"));
+      string one = "第二层：已删除（全部单走一层统一网格；二层分支代码保留但不可达）";
       swTip += "\n" + one;
-      swTxt += (g_l2_on ? "二层开 · " : "二层关 · ");
    }
    {
       string dtx;
@@ -6483,14 +6483,15 @@ void PanelUpdate(const bool force = false)
    // v1.182：按钮全部显示、移到信息区下方横排。宽度由信息区决定，不再为右侧按钮列留空间。
    // 按钮宽取所有文案最大宽度，保证一行内等宽、不裁字
    // v1.212：删掉「顺势自动」按钮（功能已彻底禁用），数组 34→33
+   // v1.229：删「第二层」「止盈摊平」「手数上限±0.1×4」「手动追单对冲×2」——对应文案清空，避免撑宽按钮
    string btxt[33] = {"暂停开单", "平多单", "平空单", "全部平仓",
                       (TrailAny() ? "动态止盈·开" : "动态止盈·关"), "解除停单", "停多单", "停空单",
-                      (g_trail_side[0] ? "动态止盈多·开" : "动态止盈多·关"), (g_trail_side[1] ? "动态止盈空·开" : "动态止盈空·关"), "多上限+0.1", "多上限-0.1", "空上限+0.1", "空上限-0.1",
-                      "恢复守卫", (g_expand_deep ? "扩距·开" : "扩距·关"), (g_ctban_on ? "逆势禁令·开" : "逆势禁令·关"), (g_l2_on ? "第二层·开" : "第二层·关"), (g_tw_on ? "趋势预警·开" : "趋势预警·关"), (g_tsm_on ? "趋势状态机·开" : "趋势状态机·关"), (g_big_on ? "大单边·开" : "大单边·关"), (g_slow_on ? "慢趋势·开" : "慢趋势·关"), (g_th_on ? "健康度·开" : "健康度·关"), (g_ex_on ? "衰竭·开" : "衰竭·关"),
+                      (g_trail_side[0] ? "动态止盈多·开" : "动态止盈多·关"), (g_trail_side[1] ? "动态止盈空·开" : "动态止盈空·关"), "", "", "", "",
+                      "恢复守卫", (g_expand_deep ? "扩距·开" : "扩距·关"), (g_ctban_on ? "逆势禁令·开" : "逆势禁令·关"), "", (g_tw_on ? "趋势预警·开" : "趋势预警·关"), (g_tsm_on ? "趋势状态机·开" : "趋势状态机·关"), (g_big_on ? "大单边·开" : "大单边·关"), (g_slow_on ? "慢趋势·开" : "慢趋势·关"), (g_th_on ? "健康度·开" : "健康度·关"), (g_ex_on ? "衰竭·开" : "衰竭·关"),
                       "", "",                       // v1.228：删「补仓1笔」「11单限制」按钮，仅留宽度测量占位
-                      "止盈摊平",
+                      "",                           // v1.229：删「止盈摊平」
                       (g_deep_on ? "深水补丁·开" : "深水补丁·关"),
-                      "多单追单对冲", "空单追单对冲",
+                      "", "",                       // v1.229：删「多单追单对冲」「空单追单对冲」手动按钮
                       (g_hedge_auto[SIDE_BUY]  ? "多单追单对冲自动·开" : "多单追单对冲自动·关"),
                       (g_hedge_auto[SIDE_SELL] ? "空单追单对冲自动·开" : "空单追单对冲自动·关"),
                       ""};
@@ -6520,6 +6521,8 @@ void PanelUpdate(const bool force = false)
       {
          if(sp[i]) { rh[i] = sepH; continue; }
          rh[i] = MathMax(TextH(t[i], f[i]) + gapv[pass], rowmin);
+         // v1.229：「今日已落袋」行单独加高到 28px，容纳 26px 的明细隐藏按钮，按钮不压下一行长文字
+         if(i == todayRow) rh[i] = MathMax(rh[i], 28);
       }
 
       int rows_h = 0;
@@ -6533,7 +6536,7 @@ void PanelUpdate(const bool force = false)
       int btn_cols = (inner + 6) / (btn_bw + 6);        // 每行能放的按钮数（含 6px 间隙）
       if(btn_cols < 1) btn_cols = 1;
       if(btn_cols > 6) btn_cols = 6;                    // 最多 6 列，避免面板过宽
-      int btn_rows = (31 + btn_cols - 1) / btn_cols;    // v1.228：30 网格按钮+1 独立明细按钮共几行
+      int btn_rows = (23 + btn_cols - 1) / btn_cols;    // v1.229：22 网格按钮+1 独立明细按钮共几行
       int btn_area_h = 8 + btn_rows * 28;               // 按钮区高（上方留 8px 间隙）
       h = pad + 10 + 26 + rows_h + btn_area_h + pad;
 
@@ -6607,21 +6610,19 @@ void PanelUpdate(const bool force = false)
    if(btn_cols > 6) btn_cols = 6;
    int by  = cy + 8;                                   // 信息区最后一行下方 8px 开始
 
-   // v1.228：30 个按钮按网格绘制（补仓1笔GP_BN25/11单限制GP_BN26/单边优先GP_BN30 已删；健康度/衰竭早前已禁）；明细按钮 GP_BN35 单独钉在空单持仓信息右侧（见下）
-   int    bnum[30] = {1,2,3,4,6,16,7,8,5,29,9,10,11,12,13,14,17,18,19,20,21,22,15,27,31,32,33,34,37,38};
-   string btxt2[30] = {g_paused ? "继续开单" : "暂停开单", "平多单", "平空单", "全部平仓",
+   // v1.229：22 个按钮按网格绘制。本版删除 8 个：第二层GP_BN18/止盈摊平GP_BN27/手数上限GP_BN11~14/手动追单对冲GP_BN31~32（自动GP_BN33/34保留）
+   int    bnum[22] = {1,2,3,4,6,16,7,8,5,29,9,10,17,19,20,21,22,15,33,34,37,38};
+   string btxt2[22] = {g_paused ? "继续开单" : "暂停开单", "平多单", "平空单", "全部平仓",
                        "解除停单", "恢复守卫", "停多单", "停空单",
                        (TrailAny() ? "动态止盈·开" : "动态止盈·关"),
                        (g_deep_on ? "深水补丁·开" : "深水补丁·关"),
                        (g_trail_side[0] ? "动态止盈多·开" : "动态止盈多·关"), (g_trail_side[1] ? "动态止盈空·开" : "动态止盈空·关"),
-                       "多上限+0.1", "多上限-0.1", "空上限+0.1", "空上限-0.1",
-                       (g_ctban_on ? "逆势禁令·开" : "逆势禁令·关"), (g_l2_on ? "第二层·开" : "第二层·关"), (g_tw_on ? "趋势预警·开" : "趋势预警·关"), (g_tsm_on ? "趋势状态机·开" : "趋势状态机·关"),
-                       (g_big_on ? "大单边·开" : "大单边·关"), (g_slow_on ? "慢趋势·开" : "慢趋势·关"), (g_expand_deep ? "扩距·开" : "扩距·关"), "止盈摊平",
-                       "多单追单对冲", "空单追单对冲",
+                       (g_ctban_on ? "逆势禁令·开" : "逆势禁令·关"), (g_tw_on ? "趋势预警·开" : "趋势预警·关"), (g_tsm_on ? "趋势状态机·开" : "趋势状态机·关"),
+                       (g_big_on ? "大单边·开" : "大单边·关"), (g_slow_on ? "慢趋势·开" : "慢趋势·关"), (g_expand_deep ? "扩距·开" : "扩距·关"),
                        (g_hedge_auto[SIDE_BUY]  ? "多单追单对冲自动·开" : "多单追单对冲自动·关"),
                        (g_hedge_auto[SIDE_SELL] ? "空单追单对冲自动·开" : "空单追单对冲自动·关"),
                        "超线解锁", "解锁硬锁"};
-   for(int i = 0; i < 30; i++)
+   for(int i = 0; i < 22; i++)
    {
       int col = i % btn_cols;
       int row = i / btn_cols;
@@ -6636,7 +6637,7 @@ void PanelUpdate(const bool force = false)
       UI_Button("GP_BN35", x + w - pad - btn_bw, foldBtnY, btn_bw, bh,
                 (g_detail_folded ? "明细·展开" : "明细·收起"), C'42,48,60', PanelFg);
 
-   // v1.213：红框那 4 行趋势诊断明细的隐藏按钮，钉在「大单边预测」行右侧（该行恒显示，锚点不随折叠漂移）
+   // v1.229：趋势诊断明细隐藏按钮，钉在「今日已落袋」行右侧（该行文字短空白够，行高已加至 28px 容纳按钮）
    if(diagBtnY >= 0)
       UI_Button("GP_BN36", x + w - pad - btn_bw, diagBtnY, btn_bw, bh,
                 (g_diag_hidden ? "明细·显示" : "明细·隐藏"), C'42,48,60', PanelFg);
@@ -7008,17 +7009,10 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
       else
          PrintFormat("【面板】逆势禁令·关：逆势首单/加仓/补仓全部放行（大单边急停、顺势限额、衰竭禁顺势加仓仍生效）");
    }
+   // v1.229：GP_BN18「第二层」按钮已删（功能软禁用，g_l2_on 恒 false）；分支保留空操作防旧对象误触
    else if(sparam == "GP_BN18")
    {
-      g_l2_on = !g_l2_on;
-      if(g_l2_on)
-         PrintFormat("【面板】第二层·开：新单进二层（阶梯从第一档重爬、独立止盈线），一层持仓与止盈线冻结不动");
-      else
-      {
-         PrintFormat("【面板】第二层·关：二层持仓并回一层，止盈线按全部持仓摊平重算");
-         UpdateSideTP(SIDE_BUY);
-         UpdateSideTP(SIDE_SELL);
-      }
+      return;
    }
    else if(sparam == "GP_BN19")
    {
@@ -7100,9 +7094,10 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
       return;
    }
 
+   // v1.229：GP_BN27「止盈摊平」按钮已删（功能删除）；分支保留空操作防旧对象误触
    else if(sparam == "GP_BN27")
    {
-      FlattenAllTP();
+      return;
    }
 
    // v1.212：GP_BN28「顺势自动」按钮已删除（功能彻底禁用），点击分支一并移除
@@ -7125,16 +7120,10 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
       }
    }
 
-   else if(sparam == "GP_BN31")
+   // v1.229：GP_BN31/32 手动追单对冲按钮已删（保留自动对冲 GP_BN33/34）；分支保留空操作防旧对象误触
+   else if(sparam == "GP_BN31" || sparam == "GP_BN32")
    {
-      // v1.193 多对一对冲解套：多侧最早单+其余盈利单，净额>0 才平
-      HedgePairClose(SIDE_BUY);
-   }
-
-   else if(sparam == "GP_BN32")
-   {
-      // v1.193 多对一对冲解套：空侧最早单+其余盈利单，净额>0 才平
-      HedgePairClose(SIDE_SELL);
+      return;
    }
 
    else if(sparam == "GP_BN33")
@@ -7188,20 +7177,10 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
                   (had ? "多空两侧硬锁已清除" : "当前无硬锁，已设防锁冷却"), mins);
    }
 
+   // v1.229：GP_BN11~14 手数上限±0.1 按钮已删（上限仍按 MaxLotsPerSideV2 固定生效）；分支保留空操作防旧对象误触
    else if(sparam == "GP_BN11" || sparam == "GP_BN12" || sparam == "GP_BN13" || sparam == "GP_BN14")
    {
-      int    cside = (sparam == "GP_BN11" || sparam == "GP_BN12") ? SIDE_BUY : SIDE_SELL;
-      double delta = (sparam == "GP_BN11" || sparam == "GP_BN13") ? 0.1 : -0.1;
-      double nc = NormalizeDouble(MathMax(0.0, g_cap_side[cside] + delta), 2);
-      if(delta < 0.0 && MathAbs(nc - g_cap_side[cside]) < 1e-8)
-         Print("【面板】该侧上限已在 0，不能再降");
-      else
-      {
-         g_cap_side[cside] = nc;
-         double cur = SideLots(cside);
-         PrintFormat("【面板】%s侧手数上限 → %.2f 手（当前 %.2f）%s", (cside == SIDE_BUY ? "多" : "空"), nc, cur,
-                     (cur >= nc - 1e-8 ? "｜已达上限，该侧停止加仓（持仓不受影响）" : ""));
-      }
+      return;
    }
 
    PanelUpdate(true);

@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.255"
-#property description "双向网格：38档手数阶梯 + 前15单100点/之后150点间隔 + 统一止盈线 + 大单边预测停单 + v1.255单边方向明确且≥3分自动停逆势侧(面板停多单/停空单按钮亮红,首单+加仓一起拦,分数回落自动恢复)"
+#property version   "1.256"
+#property description "双向网格：38档手数阶梯 + 前15单100点/之后150点间隔 + 统一止盈线 + 大单边预测停单 + v1.256新闻窗口只拦逆势侧(顺势照常开)+单边≥3分自动停逆势侧(按钮亮红,回落自动恢复)"
 
 #include <Trade\Trade.mqh>
 
@@ -273,6 +273,8 @@ input int    NewsImportance     = 3;             // 只拦重要性≥该级别�
 input string NewsCurrencies     = "USD";         // 关注货币（逗号分隔，如 USD,EUR；空串=所有货币都拦）
 input int    NewsBeforeMin      = 15;            // 数据公布前 N 分钟停开新仓
 input int    NewsAfterMin       = 15;            // 数据公布后 N 分钟停开新仓
+// v1.256：新闻窗口只拦逆势侧，顺势侧照常开（贴合"停空单时多单照常下"）。V1后缀重置图表旧值。
+input bool   NewsBlockAdverseOnlyV1= true;        // v1.256 新闻窗口只拦逆势侧、顺势照常（true）；false=旧行为双向停
 input int    NewsLookAheadHours = 24;            // 预读未来多少小时内的日历（默认24）
 input int    NewsWarnMin        = 60;            // 提前预警：事件前N分钟在面板/日志提示（0=不预警；不影响前后拦截窗口）
 
@@ -299,7 +301,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.255"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.256"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -1860,20 +1862,27 @@ void UpdateNewsState()
 }
 
 // 开仓总闸之二：当前是否处于重要新闻禁开窗口（前/后 N 分钟）
-bool NewsBlocksOpen()
+// v1.256：默认只拦逆势侧（NewsBlockAdverseOnlyV1=true），方向明确时顺势侧照常开；
+//   方向不明(dir=0)时保守双向拦；设 false 退回旧行为（窗口内多空全停）。
+bool NewsBlocksOpen(const int side = -1)
 {
    if(!EnableNewsFilter) return false;
    UpdateNewsState();
    if(!g_news_hit) return false;
+
+   // v1.256：只拦逆势侧——方向明确且本单是顺势侧 → 放行
+   if(NewsBlockAdverseOnlyV1 && side >= 0 && g_trend_dir != 0 && DirOf(side) == g_trend_dir)
+      return false;
 
    static datetime last_log = 0;
    datetime now = TimeCurrent();
    if(now - last_log >= 30)
    {
       last_log = now;
-      PrintFormat("【新闻过滤·暂停开仓】%s %s 数据窗口（前%d/后%d分钟）→ 暂停开新仓；已有持仓照常管理",
+      PrintFormat("【新闻过滤·暂停开仓】%s %s 数据窗口（前%d/后%d分钟）→ %s；已有持仓照常管理",
                   TimeToString(g_news_next, TIME_DATE | TIME_MINUTES), g_news_title,
-                  NewsBeforeMin, NewsAfterMin);
+                  NewsBeforeMin, NewsAfterMin,
+                  (NewsBlockAdverseOnlyV1 ? "暂停逆势侧开新仓（顺势侧照常）" : "暂停开新仓"));
    }
    return true;
 }
@@ -1884,7 +1893,7 @@ bool NewsBlocksOpen()
 bool OpenPosition(const int side, const double lots, const string tag)
 {
    if(SlipPauseBlocks()) return false;   // v1.163 滑点超阈暂停
-   if(NewsBlocksOpen())  return false;   // v1.163 重要新闻窗口
+   if(NewsBlocksOpen(side)) return false;   // v1.163 重要新闻窗口
    string cmt = OrderComment + "|" + tag;
    bool ok = false;
    double req_price = (side == SIDE_BUY) ? Ask() : Bid();   // 请求价（下单前取）
@@ -1992,7 +2001,7 @@ int BuildChainLots(const double start_lot, double &out[])
 bool OpenChainLot(const int side, const double lots, const int seq, const double tp)
 {
    if(SlipPauseBlocks()) return false;   // v1.163 滑点超阈暂停
-   if(NewsBlocksOpen())  return false;   // v1.163 重要新闻窗口
+   if(NewsBlocksOpen(side)) return false;   // v1.163 重要新闻窗口
    string tag = StringFormat("★顺%s%d★", (side == SIDE_BUY ? "多" : "空"), seq);
    string cmt = OrderComment + "|" + tag;
    bool ok = false;
@@ -3991,7 +4000,7 @@ double RushTpPrice(const int side, const double ref, double &tp_out)
 bool OpenRushLot(const int side, const double lots, const double tp)
 {
    if(SlipPauseBlocks()) return false;
-   if(NewsBlocksOpen())  return false;
+   if(NewsBlocksOpen(side)) return false;
    if(!TerminalInfoInteger(TERMINAL_TRADE_ALLOWED)) return false;
    double price = (side == SIDE_BUY) ? Ask() : Bid();
    if(price <= 0.0) return false;
@@ -6415,9 +6424,11 @@ void PanelUpdate(const bool force = false)
          string when = TimeToString(g_news_next, TIME_DATE | TIME_MINUTES);
          if(g_news_hit)
          {
-            ntx = StringFormat("新闻过滤：⛔%s %s 窗口内 → 暂停开新仓（前%d/后%d分）",
-                               when, g_news_title, NewsBeforeMin, NewsAfterMin);
-            nshort = "窗口内停开";
+            ntx = StringFormat("新闻过滤：⛔%s %s 窗口内 → %s（前%d/后%d分）",
+                               when, g_news_title,
+                               (NewsBlockAdverseOnlyV1 ? "只停逆势侧·顺势照常开" : "暂停开新仓"),
+                               NewsBeforeMin, NewsAfterMin);
+            nshort = NewsBlockAdverseOnlyV1 ? "窗口内停逆势" : "窗口内停开";
          }
          else if(NewsWarnMin > 0 && mins <= NewsWarnMin && mins > NewsBeforeMin)
          {

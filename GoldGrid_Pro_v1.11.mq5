@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.245"
-#property description "双向网格：38档手数阶梯 + 前15单100点/之后150点间隔 + 统一止盈线 + 大单边预测停单 + v1.245浮亏解锁放宽/手数档位刹车"
+#property version   "1.246"
+#property description "双向网格：38档手数阶梯 + 前15单100点/之后150点间隔 + 统一止盈线 + 大单边预测停单 + v1.246浮亏只减不加默认关/手数档位刹车"
 
 #include <Trade\Trade.mqh>
 
@@ -200,8 +200,8 @@ input int    TwBreakBars         = 12;          // ⑤ 突破最近 N 根 M5 高
 input int    TwLevel1Count       = 3;           // 一级预警：命中 ≥ 该数 → 禁逆势加仓
 input int    TwLevel2Count       = 4;           // 二级预警：命中 ≥ 该数 → 禁逆势首单+准备对冲
 
-input group "===== 逆势减仓（兜底，默认只减不加） ====="
-input bool   EnableTrimWorst      = true;        // 单侧浮亏 ≥ 余额该百分比 → 该侧只减不加
+input group "===== 逆势减仓（兜底，v1.246起默认关，可在参数里开回只减不加） ====="
+input bool   EnableTrimWorstV2     = false;       // v1.246 默认关：单侧浮亏 ≥ 余额该百分比 → 该侧只减不加（改名V2强制重置图表旧值true；要恢复只减不加在参数里开回来）
 input double TrimLossBalancePct   = 6.0;         // 触发线（余额百分比；按自己账户规模调）
 input bool   TrimAutoClose        = false;       // 是否自动平掉最差的一笔（默认关＝只拦加仓）
 input int    TrimEveryMinutes     = 20;          // 自动减仓间隔（分钟，仅 TrimAutoClose 生效）
@@ -270,7 +270,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.245"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.246"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -4211,7 +4211,7 @@ void ManageTrim()
 {
    g_trim_block[0] = false;
    g_trim_block[1] = false;
-   if(!EnableTrimWorst) return;
+   if(!EnableTrimWorstV2) return;
 
    double bal = AccountInfoDouble(ACCOUNT_BALANCE);
    if(bal <= 0.0) return;

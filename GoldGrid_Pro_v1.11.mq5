@@ -69,6 +69,9 @@ input bool   EnableTpFirewall   = true;          // 已有均价盈利达标时�
 input group "===== 大单边预测（核心） ====="
 input bool   EnableBigTrendGuard  = true;        // 启用大单边预测
 input bool   StopAllOnBigTrend    = true;        // 认出来就双向停单（推荐开）
+// v1.236：震荡不拦逆势（用户拍板）。默认开=只要没判出大单边急停(HaltActive)，所有逆势闸一律放行，多空双向都能下。
+// 保险：实盘若因全放套单严重，把此项改 false 即恢复 v1.235 的分级拦截（需重挂 EA，无需再编译）。
+input bool   StallFreeAllAdverseV2 = true;        // v1.236 震荡全放逆势（默认开；关=恢复分级拦截）。用 V2 名规避图表旧值。
 input int    GuardBlockAddScore   = 5;           // ≥该分：停逆势方向加仓（10 分制）；5=小单边不拦，与急停门槛一致
 input int    GuardBlockFirstScore = 6;           // ≥该分：连逆势方向首单也不开
 input int    GuardStopAllScoreV3    = 7;           // ≥该分：多空全部停止开新单（v1.218 恢复7：撤掉v1.217的6分双向停，让顺风能下；加V3强制重置图表旧值6）
@@ -285,7 +288,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.235"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.236"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -3297,6 +3300,7 @@ void SampleFastBurst()
 // 秒级急冲是否正在冲击 side 的反方向（即 side 是逆势侧，要拦它）
 bool FastBurstAgainst(const int side, const double mult)
 {
+   if(WideStallFree()) return false;                      // v1.236：震荡期逆势放行
    if(!EnableFastBurst || g_burst_dir == 0) return false;
    if(g_stall_rel) return false;                      // 横盘放行：须过趋势三关（振幅小≠趋势结束）
    if(DirOf(side) == g_burst_dir) return false;       // 顺势，不拦
@@ -3749,7 +3753,11 @@ void TrendSelfCheck()
 
 bool GuardBlocksAdd(const int side)
 {
-   if(AdverseLocked(side))              // 逆势硬锁：优先于放行，判据抖动也不漏
+   // v1.236：手动停单锁是用户主动干预，任何放行都不绕过它——提到最前面
+   if(g_lock_until[side] > TimeCurrent()) return true;
+   // v1.236：震荡期（无大单边急停）逆势闸全放行——硬锁/回撤转向/秒级急冲/分数闸一律不拦
+   if(WideStallFree()) return false;
+   if(AdverseLocked(side))              // 逆势硬锁：急停期内拦
    {
       if(TimeCurrent() - g_adv_lock_log >= 30)
       {
@@ -3762,7 +3770,6 @@ bool GuardBlocksAdd(const int side)
    // v1.218：放行期判定后移到两道快闸之后——放行期只豁免「分数闸」，回撤转向/秒级急冲照常拦
    if(!EnableBigTrendGuard || !g_guard_on || !g_big_on) return false;
    if(TimeCurrent() < g_halt_manual) return false;   // 手动解除保护期内：分数层拦截全部放行
-   if(g_lock_until[side] > TimeCurrent()) return true;
 
    // 峰值回撤转向：现价刚从近期高点掉下来，逆势侧（下跌中的多单）立刻停加，不等分数
    if(EnableReversal && g_rev_dir != 0 && DirOf(side) != g_rev_dir)
@@ -3891,6 +3898,21 @@ bool HaltActive()
 {
    if(!StopAllOnBigTrend || !g_guard_on || !g_big_on) return false;
    return (g_halt_until > TimeCurrent());
+}
+
+//==================================================================
+// v1.236：震荡全放逆势（用户拍板「震荡就不要拦逆势」）。
+//   只要没进入大单边急停(HaltActive)，所有「拦逆势」的闸一律放行——多空双向都能开新单/加仓。
+//   进入大单边急停后，各闸照常工作（HaltBlocksSide 只拦逆势侧，顺势照常）。
+//   不误伤：手动停单锁(g_lock_until/side_off)、浮亏超线只减不加、顺势侧限额(TsmTrendCapBlock)、
+//           数据/时段/点差/滑点/新闻等底线，均不走这个放行，照常生效。
+//   逆势硬锁(AdverseLocked)也算逆势闸：震荡期一并放行；急停期仍锁。
+//   保险开关 StallFreeAllAdverseV2=false 可一键切回 v1.235 分级拦截。
+//==================================================================
+bool WideStallFree()
+{
+   if(!StallFreeAllAdverseV2) return false;   // 保险关：恢复原分级拦截
+   return !HaltActive();                      // 没大单边急停 = 震荡(宽口径) → 逆势全放行
 }
 
 //==================================================================
@@ -4095,7 +4117,8 @@ void TryRushOnHalt()
 // 单边下跌(-1)反之。冲突急停(g_halt_kind==2)多空打架、方向不明，仍双向全停。
 bool HaltBlocksSide(const int side)
 {
-   if(AdverseLocked(side)) return true; // 逆势硬锁：优先于放行，锁期内一律拦
+   if(WideStallFree()) return false;   // v1.236：震荡期（无大单边急停）逆势一律放行，含硬锁
+   if(AdverseLocked(side)) return true; // 逆势硬锁：急停期内一律拦
 
    // v1.186 单边优先：大单边急停生效时，压过 11 单放行，一律禁逆势开仓（不分笔数）。
    // 只在「急停真正生效」这一档触发（HaltActive），不含 6 分评分档——避免放行期天天失效。
@@ -4676,6 +4699,7 @@ void ComputeSlowTrend()
 
 bool SlowTrendAgainst(const int side)
 {
+   if(WideStallFree()) return false;   // v1.236：震荡期逆势放行
    if(InFreePass(side)) return false;   // 放行期：该侧未超 11 笔
    if(!CtBanActive(side)) return false;   // 面板开 或 超11笔自动启用；≤11笔自动关闭
    // v1.224 B：方向统一读权威 g_trend_dir；g_slow_dir 降级为证据（面板/评分燃料仍用）。
@@ -4926,6 +4950,7 @@ void ComputeTwWarn()
 // 一级预警：禁逆势加仓（普通加仓与 ★补仓 都拦）
 bool TwBlocksAdd(const int side)
 {
+   if(WideStallFree()) return false;   // v1.236：震荡期逆势放行
    if(InFreePass(side)) return false;   // 放行期：该侧未超 11 笔
    if(!CtBanActive(side)) return false;   // 面板开 或 超11笔自动启用；≤11笔自动关闭
    // v1.224 B：预警等级门槛(g_tw_level)照旧、方向改用权威 g_trend_dir。
@@ -4936,6 +4961,7 @@ bool TwBlocksAdd(const int side)
 // 二级预警：再禁逆势首单（加仓已被一级拦住）
 bool TwBlocksFirst(const int side)
 {
+   if(WideStallFree()) return false;   // v1.236：震荡期逆势放行
    if(InFreePass(side)) return false;   // 放行期：该侧未超 11 笔
    if(!CtBanActive(side)) return false;   // 面板开 或 超11笔自动启用；≤11笔自动关闭
    // v1.224 B：方向统一读权威 g_trend_dir，仲裁也用权威方向，避免预警方向与权威打架。
@@ -5224,6 +5250,7 @@ void ComputeExhaust()
 
 bool ExBlocksAdd(const int side)     // 衰竭≥3：原趋势方向禁加仓（含补仓）
 {
+   if(WideStallFree()) return false;   // v1.236：震荡期逆势放行
    if(InFreePass(side)) return false;   // 放行期：该侧未超 11 笔
    return (EnableTrendExhaust && g_ex_on && g_ex_state >= 2 && g_ex_dir != 0 &&
            side == (g_ex_dir > 0 ? SIDE_BUY : SIDE_SELL));
@@ -5325,6 +5352,7 @@ bool TsmIsTrendSide(const int side)
 // S4：旧趋势方向停止追单——首单和加仓都停，等待新方向确认（不自动反手）
 bool TsmBlocksOldDir(const int side)
 {
+   if(WideStallFree()) return false;   // v1.236：震荡期逆势放行
    if(InFreePass(side)) return false;   // 放行期：该侧未超 11 笔
    if(!CtBanActive(side)) return false;   // 面板开 或 超11笔自动启用；≤11笔自动关闭
    return (EnableTrendState && g_tsm_state >= 4 && TsmIsTrendSide(side));
@@ -5977,9 +6005,9 @@ void PanelUpdate(const bool force = false)
       RowAdd(t, c, f, sp, n, "仅本EA · 魔术号 " + IntegerToString(MagicNumber),
              CLR_DIM, 9, false, modeTip);
    RowAdd(t, c, f, sp, n, "", PanelFg, 6, true);
-   // v1.235：市场二态标签（纯显示，不改任何交易逻辑）。只有两种状态：
-   //   震荡 → 多空双向都能下；大单边(HaltActive) → 只顺势下、逆势侧停。
-   //   判定口径完全复用现有拦单同源的 HaltActive()/g_halt_dir，不会出现"标签说能下、实际被拦"。
+   // v1.236：市场状态标签。大单边(HaltActive) → 只顺势下、逆势侧停；
+   //   无大单边 → 逆势已全放(v1.236)，按真横盘口径再细分「震荡」与「震荡整理」提示。
+   //   判定口径复用拦单同源的 HaltActive()/g_stall_rel，不会出现"标签说能下、实际被拦"。
    {
       string stateTxt, stateTip;
       color  stateClr;
@@ -6002,11 +6030,17 @@ void PanelUpdate(const bool force = false)
          }
          stateClr = CLR_STOP;
       }
-      else
+      else if(g_stall_rel)
       {
          stateTxt = "市场状态  震荡 → 多空双向可下";
-         stateTip = "市场状态：震荡（无大单边急停）→ 多空两侧都可以开新单与加仓。\n注意：无大单边 ≠ 无拦截。分数闸/慢趋势/预警/状态机等仍按各自口径拦逆势；本标签只表示『是否处于大单边急停』这一市场状态，具体能否下某一侧请看下方的拦截行";
+         stateTip = "市场状态：真横盘（近 120 秒振幅收窄且过趋势三关）→ 多空两侧都开新单与加仓。\nv1.236 起震荡期逆势闸全部放行（慢趋势/预警/状态机/回撤转向/秒级急冲/分数闸/硬锁都不拦），只有大单边急停才恢复拦截。留意：横盘一旦转单边，急停会立即拦逆势侧";
          stateClr = CLR_KEY;
+      }
+      else
+      {
+         stateTxt = "市场状态  震荡整理 → 双向可下·留意转单边";
+         stateTip = "市场状态：震荡整理（未判出大单边急停，但也没到真横盘标准）。\nv1.236 起逆势闸已全放，多空两侧都能开；但行情有单边苗头，分数闸/慢趋势等证据在后台仍在累积，一旦判出大单边急停会立刻只留顺势侧。此时双向可下，但请注意摊平节奏";
+         stateClr = CLR_WARN;
       }
       RowAdd(t, c, f, sp, n, stateTxt, stateClr, 10, false, stateTip);
    }

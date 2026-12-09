@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.222"
-#property description "双向网格：38档手数阶梯 + 100/150点间隔 + 统一止盈线 + 大单边预测停单 + v1.215超线解锁A+C加固"
+#property version   "1.223"
+#property description "双向网格：38档手数阶梯 + 100/150点间隔 + 统一止盈线 + 大单边预测停单 + v1.215超线解锁A+C加固 + v1.223强直冲同步趋势健康方向"
 
 #include <Trade\Trade.mqh>
 
@@ -283,7 +283,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.222"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.223"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -4961,9 +4961,29 @@ void ComputeTrendHealth()
 {
    g_th_note = "";
    if(!EnableTrendHealth || !g_th_on) { g_th_dir = 0; g_th_state = 0; return; }
+
+   // 保证 g_diag[12] 是本秒实时值（BigTrendScore 内部每秒缓存一次；大单边守卫关闭时也能刷新）
+   {
+      int bd = 0;
+      BigTrendScore(bd);
+   }
+
    int d = g_slow_dir;                                   // 评估方向：优先跟慢趋势闸门
    if(d == 0 && MathAbs(g_score100) >= 20.0) d = (g_score100 > 0 ? 1 : -1);
    if(d == 0) { g_th_dir = 0; g_th_state = 0; return; }
+
+   // v1.223 A：强直冲（≥FastNowAtrMult×ATR）时慢趋势/摆动点结构还停在老方向，
+   // 会出现「显示上涨健康禁逆势」但实际正在急跌——慢趋势看 12 根 M15，直冲几秒就有读数。
+   // 这里让趋势健康方向与实时直冲一致，并强制为「不判定」：不再拿滞后结构挡顺势补仓。
+   // 只改趋势健康这一路；回撤转向/秒级急冲/分数闸等风控照常独立工作。
+   if(MathAbs(g_diag[12]) >= FastNowAtrMult)
+   {
+      d = (g_diag[12] > 0.0 ? 1 : -1);
+      g_th_dir = d;
+      g_th_state = 0;
+      g_th_note = StringFormat("实时直冲%+.1f×ATR → 不判定（方向跟快信号）", g_diag[12]);
+      return;
+   }
 
    double atr = BufValue(g_h_atr_m15, 0, 1);
    if(atr <= 0.0 || Bars(_Symbol, PERIOD_M15) < 80) { g_th_dir = 0; g_th_state = 0; return; }
@@ -5986,10 +6006,10 @@ void PanelUpdate(const bool force = false)
    }
    if(EnableTrendHealth && !g_th_on)
       trendTip += "\n趋势健康 已关闭（结构健康判据不参与）";
-   else if(EnableTrendHealth && g_th_state != 0 && g_th_dir != 0)
+   else if(EnableTrendHealth && g_th_dir != 0 && (g_th_state != 0 || g_th_note != ""))
    {
-      string one = StringFormat("趋势健康  %s·%s（%s）", (g_th_dir > 0 ? "上涨" : "下跌"),
-                                (g_th_state == 1 ? "健康·禁逆势" : "衰竭观察"), g_th_note);
+      string stTxt = (g_th_state == 1 ? "健康·禁逆势" : (g_th_state == 2 ? "衰竭观察" : "不判定"));
+      string one = StringFormat("趋势健康  %s·%s（%s）", (g_th_dir > 0 ? "上涨" : "下跌"), stTxt, g_th_note);
       trendTip += "\n" + one; blockTip += "\n" + one;
       if(g_th_state == 1) blockTxt += "健康" + (g_th_dir > 0 ? "涨" : "跌") + "禁逆势 · ";
    }

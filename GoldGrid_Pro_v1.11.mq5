@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.247"
-#property description "双向网格：38档手数阶梯 + 前15单100点/之后150点间隔 + 统一止盈线 + 大单边预测停单 + v1.247被套自动对冲"
+#property version   "1.248"
+#property description "双向网格：38档手数阶梯 + 前15单100点/之后150点间隔 + 统一止盈线 + 大单边预测停单 + v1.248被套自动对冲跨侧配对/触发线3%"
 
 #include <Trade\Trade.mqh>
 
@@ -223,8 +223,10 @@ input int    TrimReleaseQuotaV2    = 3;            // 超线解锁放行笔数�
 
 input group "===== v1.247 被套自动对冲（自动检测被套→自动开对冲解套） ====="
 input bool   AutoHedgeOnTrapV2      = true;          // 被套自动对冲总开关（默认开；关=回到纯手动按钮模式）
-input double AutoHedgeTrapOffPct    = 3.0;           // 关闭线：浮亏收窄到余额该%内→自动关该侧对冲（滞回，触发线用逆势减仓的TrimLossBalancePct=6%）
+input double AutoHedgeTrapOnPct     = 3.0;           // v1.248 触发线：单侧浮亏≥余额该%→自动开对冲（由6%改3%；独立参数不复用逆势减仓线）
+input double AutoHedgeTrapOffPct    = 1.5;           // 关闭线：浮亏收窄到余额该%内→自动关该侧对冲（滞回，须小于触发线；由3%改1.5%）
 input int    AutoHedgeNoWinLogSec   = 60;            // 无盈利单可配对时的报警节流秒（防每tick刷屏；0=每次都报）
+input bool   AutoHedgeCrossSide      = true;          // v1.248 跨侧配对：同侧凑不成时用对侧盈利单配被套侧深套单（关=退回v1.247纯同侧）
 
 input group "===== 风控与节奏 ====="
 input double MaxSpreadPoints    = 0.0;           // 点差超过该值暂停开新单（0=不限；默认0＝对齐参考EA不设点差闸）
@@ -275,7 +277,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.247"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.248"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -1300,9 +1302,10 @@ datetime g_hedge_nowin_log[2] = {0, 0};          // 无盈利单报警节流时�
 //   平仓顺序：先平盈利单锁利，再平最早那笔，避免两笔间价格跳动吃掉利润。
 //   净额未达门槛或没有盈利单参与 → 不动，只写日志；一次一组，不循环。
 //   min_net=0（手动按钮）：净额>0 即平；min_net>0（v1.194 自动）：净额 ≥ min_net 才平。
-//   返回 true = 本轮确实发出过平仓指令（供自动模式做撞车冷却）。
+//   v1.248 quiet=true：失败日志静默（自动模式每tick调用，避免刷屏；成功日志仍写）。
+//   返回 true = 本轮确实发出过平仓指令。
 //==================================================================
-bool HedgePairClose(const int side, const double min_net = 0.0)
+bool HedgePairClose(const int side, const double min_net = 0.0, const bool quiet = false)
 {
    ulong    tk_early = 0;
    datetime t_early  = 0;
@@ -1322,8 +1325,9 @@ bool HedgePairClose(const int side, const double min_net = 0.0)
    string sname = (side == SIDE_BUY ? "多" : "空");
    if(n_pool < 2)
    {
-      PrintFormat("【对冲解套】%s侧可参与单 %d 笔，不足两笔，未对冲", sname, n_pool);
+      if(!quiet) PrintFormat("【对冲解套】%s侧可参与单 %d 笔，不足两笔，未对冲", sname, n_pool);
       return false;
+      // v1.248：同侧凑不成 → 由 AutoHedgeTick 转跨侧配对（用对侧盈利单）
    }
 
    // 收集盈利单（排除最早那笔），盈亏口径：POSITION_PROFIT + POSITION_SWAP
@@ -1350,7 +1354,7 @@ bool HedgePairClose(const int side, const double min_net = 0.0)
 
    if(nwin < 1)
    {
-      PrintFormat("【对冲解套】%s侧除最早单外无盈利单参与，未对冲", sname);
+      if(!quiet) PrintFormat("【对冲解套】%s侧除最早单外无盈利单参与，未对冲（同侧凑不成，可转跨侧）", sname);
       return false;
    }
 
@@ -1368,7 +1372,7 @@ bool HedgePairClose(const int side, const double min_net = 0.0)
 
    if((min_net > 0.0 && total < min_net) || (min_net <= 0.0 && total <= 0.0))
    {
-      PrintFormat("【对冲解套】净额 %.2f 未达门槛 %.2f，不对冲", total, min_net);
+      if(!quiet) PrintFormat("【对冲解套】净额 %.2f 未达门槛 %.2f，不对冲", total, min_net);
       return false;
    }
 
@@ -1390,9 +1394,98 @@ bool HedgePairClose(const int side, const double min_net = 0.0)
 }
 
 //==================================================================
+// v1.248 跨侧配对解套：被套侧最早深套单 + 对侧盈利单，配对平仓。
+//   调用条件：同侧 HedgePairClose 凑不成（无盈利单/笔数不足/净额不够），且 AutoHedgeCrossSide=true。
+//   对侧盈利单池口径同 HedgePairClose（网格+★深+★补，排除★顺/★追），只挑盈利单。
+//   净额门槛与同侧严格一致（≥min_net，自动=0.05）；先平对侧盈利单锁利，再平被套侧最早单。
+//   注意：对侧盈利单被平会减少顺势侧仓位，故仅在同侧无解时启用；两侧互配同 tick 各最多一组。
+//==================================================================
+bool HedgeCrossClose(const int side, const double min_net = 0.05)
+{
+   int    other = (side == SIDE_BUY ? SIDE_SELL : SIDE_BUY);
+   string sname = (side == SIDE_BUY ? "多" : "空");
+   string oname = (other == SIDE_BUY ? "多" : "空");
+
+   // 被套侧最早一笔（解套目标）
+   ulong tk_early = 0;
+   datetime t_early = 0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong t = PositionGetTicket(i);
+      if(t == 0 || !IsMine(t) || IsChainTicket(t) || IsRushTicket(t)) continue;
+      if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
+      datetime ot = (datetime)PositionGetInteger(POSITION_TIME);
+      if(tk_early == 0 || ot < t_early) { t_early = ot; tk_early = t; }
+   }
+   if(tk_early == 0) return false;
+
+   // 对侧盈利单（排除链单/追势单，只挑盈利）
+   ulong  tk_win[];
+   double p_win[];
+   ArrayResize(tk_win, 0);
+   ArrayResize(p_win, 0);
+   int nwin = 0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong t = PositionGetTicket(i);
+      if(t == 0 || !IsMine(t) || IsChainTicket(t) || IsRushTicket(t)) continue;
+      if((int)PositionGetInteger(POSITION_TYPE) != other) continue;
+      if(!PositionSelectByTicket(t)) continue;
+      double p = PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
+      if(p <= 0.0) continue;
+      ArrayResize(tk_win, nwin + 1);
+      ArrayResize(p_win, nwin + 1);
+      tk_win[nwin] = t;
+      p_win[nwin] = p;
+      nwin++;
+   }
+   if(nwin < 1) return false;
+
+   double p_early = 0.0;
+   if(PositionSelectByTicket(tk_early))
+      p_early = PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
+
+   double sum_win = 0.0;
+   for(int i = 0; i < nwin; i++) sum_win += p_win[i];
+   double total = p_early + sum_win;
+
+   if((min_net > 0.0 && total < min_net) || (min_net <= 0.0 && total <= 0.0))
+   {
+      static datetime last_deny = 0;
+      if(TimeCurrent() - last_deny >= 60)
+      {
+         last_deny = TimeCurrent();
+         PrintFormat("【跨侧对冲】%s侧深套+对侧(%s)盈利单%d笔：净额%.2f 未达门槛%.2f，不对冲",
+                     sname, oname, nwin, total, min_net);
+      }
+      return false;
+   }
+
+   PrintFormat("【跨侧对冲】%s侧最早 #%I64u(%s) 盈亏%.2f + %s侧盈利单 %d 笔合计%.2f = 净额%.2f → 配对平仓",
+               sname, tk_early, TimeToString(t_early, TIME_DATE|TIME_MINUTES), p_early,
+               oname, nwin, sum_win, total);
+
+   // 先平对侧盈利单锁利，再平被套侧最早单
+   int closed = 0;
+   for(int i = 0; i < nwin; i++)
+   {
+      if(trade.PositionClose(tk_win[i])) closed++;
+      else PrintFormat("【跨侧对冲】平%s侧盈利单 #%I64u 失败 ret=%d %s",
+                       oname, tk_win[i], trade.ResultRetcode(), trade.ResultRetcodeDescription());
+   }
+   if(trade.PositionClose(tk_early)) closed++;
+   else PrintFormat("【跨侧对冲】平%s侧最早单 #%I64u 失败 ret=%d %s",
+                    sname, tk_early, trade.ResultRetcode(), trade.ResultRetcodeDescription());
+
+   PrintFormat("【跨侧对冲】完成：平掉 %d/%d 笔，兑现净额 %.2f（实际以成交价为准）",
+               closed, nwin + 1, total);
+   return (closed > 0);
+}
+
+//==================================================================
 // v1.247 被套自动对冲检测：每 tick 判定两侧是否「被套达线」，自动置位/撤销 g_hedge_trap。
-//   触发线：单侧网格浮亏 ≤ -余额×TrimLossBalancePct%（默认6%，与逆势减仓同一口径）
-//   关闭线：浮亏收窄到 > -余额×AutoHedgeTrapOffPct%（默认3%）→撤销（滞回，防边界反复横跳）
+//   触发线：单侧网格浮亏 ≤ -余额×AutoHedgeTrapOnPct%（v1.248独立参数，默认3%；原复用逆势减仓6%已弃）
+//   关闭线：浮亏收窄到 > -余额×AutoHedgeTrapOffPct%（默认1.5%）→撤销（滞回，防边界反复横跳）
 //   无盈利单可配对时不动手、只按 AutoHedgeNoWinLogSec 节流报警（用户拍板：不放宽到浮亏单配对、不开锁仓）
 //==================================================================
 void CheckTrapHedge()
@@ -1405,8 +1498,8 @@ void CheckTrapHedge()
    }
    double bal = AccountInfoDouble(ACCOUNT_BALANCE);
    if(bal <= 0.0) return;
-   double onLine  = bal * TrimLossBalancePct   / 100.0;   // 触发线（6%）
-   double offLine = bal * AutoHedgeTrapOffPct   / 100.0;   // 关闭线（3%）
+   double onLine  = bal * AutoHedgeTrapOnPct    / 100.0;   // 触发线（v1.248=3%，独立参数）
+   double offLine = bal * AutoHedgeTrapOffPct   / 100.0;   // 关闭线（v1.248=1.5%，滞回）
    if(offLine > onLine) offLine = onLine;                  // 防关线>开线
 
    datetime now = TimeCurrent();
@@ -1431,7 +1524,7 @@ void CheckTrapHedge()
          {
             g_hedge_trap[s] = true;
             PrintFormat("【被套自动对冲】%s侧浮亏 %.2f 达余额 %.1f%%（线 %.2f）→ 自动开启对冲解套",
-                        sname, p, TrimLossBalancePct, onLine);
+                        sname, p, AutoHedgeTrapOnPct, onLine);
          }
       }
       else
@@ -1477,10 +1570,11 @@ void CheckTrapHedge()
 //==================================================================
 // v1.194 自动对冲：每次 tick 调用。默认关，面板按钮切换开/关。
 //   v1.247：叠加被套自动状态 g_hedge_trap（手动按钮=g_hedge_auto 强制，二者任一开即执行对冲）。
+//   v1.248：同侧凑不成时转跨侧配对（对侧盈利单配被套侧深套单）；一 tick 只跨被套更深的一侧，防两侧互拆盈利单。
 //   撞车跳过：只在真急停/平静确认期(g_halt_until)期间不动手，下一 tick 恢复检查。
 //   v1.196：移除逆势硬锁(AdverseLocked)闸——硬锁是拦开单的，不该挡对冲平仓；
 //   否则「多单多→硬锁→不准对冲→多单更多」死锁，净额再正也平不掉。
-//   门槛：净额 ≥ 0.05（账户货币，美分账户=5美分）才动手，在 HedgePairClose 内判断。
+//   门槛：净额 ≥ 0.05（账户货币，美分账户=5美分）才动手，在 HedgePairClose/HedgeCrossClose 内判断。
 //   不设冷却（用户拍板：纯每次 tick，符合条件就连续解，直到凑不够 $0.05）。
 //==================================================================
 void AutoHedgeTick()
@@ -1492,8 +1586,17 @@ void AutoHedgeTick()
    if(g_halt_until > TimeCurrent()) return;                       // 真急停/平静期才跳过
    // v1.196：不再因逆势硬锁跳过（硬锁只拦开单；拦对冲会造成死锁）
 
-   if(doBuy)  HedgePairClose(SIDE_BUY,  0.05);
-   if(doSell) HedgePairClose(SIDE_SELL, 0.05);
+   // v1.248：同侧先试（失败静默，避免每 tick 刷屏）；两侧独立记录是否凑成
+   bool buyDone  = doBuy  ? HedgePairClose(SIDE_BUY,  0.05, true) : true;
+   bool sellDone = doSell ? HedgePairClose(SIDE_SELL, 0.05, true) : true;
+
+   // v1.248：同侧凑不成的侧，才考虑跨侧；一 tick 只处理被套更深的一侧，防两侧互拆对侧盈利单
+   if(AutoHedgeCrossSide && (!buyDone || !sellDone))
+   {
+      int trapSide = (SideProfitMoney(SIDE_BUY) <= SideProfitMoney(SIDE_SELL)) ? SIDE_BUY : SIDE_SELL;
+      if(trapSide == SIDE_BUY  && !buyDone)  HedgeCrossClose(SIDE_BUY,  0.05);
+      if(trapSide == SIDE_SELL && !sellDone) HedgeCrossClose(SIDE_SELL, 0.05);
+   }
 }
 
 //==================================================================

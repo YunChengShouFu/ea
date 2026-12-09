@@ -4,7 +4,7 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.220"
+#property version   "1.221"
 #property description "双向网格：38档手数阶梯 + 100/150点间隔 + 统一止盈线 + 大单边预测停单 + v1.215超线解锁A+C加固"
 
 #include <Trade\Trade.mqh>
@@ -34,7 +34,7 @@ input double GapAtrCap           = 2.0;          // 加仓间隔的ATR倍数上�
 
 input group "===== 手数阶梯（对齐参考EA 38档） ====="
 input string CustomLotsList     = "0.01,0.01,0.01,0.01,0.01,0.01,0.02,0.02,0.02,0.02,0.05,0.05,0.06,0.06,0.07,0.07,0.08,0.08,0.09,0.1,0.15,0.19,0.23,0.26,0.29,0.3,0.35,0.4,0.5,0.6,0.7,0.8,0.9,1.0,1.0,1.0,1.0,1.0"; // 逐笔手数列表（第1笔取第1个）
-input double MaxLotsPerSide     = 1.0;           // 单边累计手数上限（到顶即停加）
+input double MaxLotsPerSideV2     = 0.4;           // 单边累计手数上限（到顶即停加；v1.221 由1.0降到0.4硬封顶控敞口，加V2强制重置图表旧值；面板±0.1可临时加回）
 input double MaxOrderLots       = 0.2;           // 单笔手数上限
 
 input group "===== 加仓间隔 ====="
@@ -282,7 +282,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.220"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.221"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -315,7 +315,7 @@ datetime g_lock_from[2];              // 封锁开始时间
 datetime g_reopen_after[2];           // 平仓后允许重开的时间
 bool     g_paused     = false;        // 手动暂停开新单
 bool     g_side_off[2] = {false, false};   // 手动停开多/空单（面板按钮切换，重挂后恢复）
-double   g_cap_side[2] = {0, 0};           // 多/空侧各自的手数上限（面板 ±0.1 按钮调整，启动时取 MaxLotsPerSide）
+double   g_cap_side[2] = {0, 0};           // 多/空侧各自的手数上限（面板 ±0.1 按钮调整，启动时取 MaxLotsPerSideV2）
 bool     g_trail_side[2] = {false, false}; // 逐单追踪止盈开关（多/空侧独立，面板按钮切换，重挂后回到关）
 int      g_panel_right_px = 0;        // 面板右边界像素（止盈线到此为止，绝不钻到面板下面）
 int      g_panel_left_px  = 0;        // 面板左边界像素（面板在右侧时，止盈线右端退到这里）
@@ -6682,9 +6682,9 @@ int OnInit()
    PrintFormat("深水补丁：%s（面板「深水补丁」按钮切换）· 起手涨跌%.0f美元/每%.0f美元加1笔×%.2f手 · 单侧≤%d笔 · 回撤止盈%.0f美元 · 硬止损余额%.0f%%当日熔断",
                (EnableDeepPatch ? "开" : "关"), DeepStartUSD, DeepStepUSD, DeepLot,
                DeepMaxOrders, DeepRetraceUSD, DeepStopPct);
-   g_cap_side[0] = MaxLotsPerSide;
-   g_cap_side[1] = MaxLotsPerSide;
-   PrintFormat("单边上限 %.2f 手（面板 ±0.1 按钮可按侧调整），单边最多 %d 笔", MaxLotsPerSide, MaxPositionsPerSide);
+   g_cap_side[0] = MaxLotsPerSideV2;
+   g_cap_side[1] = MaxLotsPerSideV2;
+   PrintFormat("单边上限 %.2f 手（面板 ±0.1 按钮可按侧调整），单边最多 %d 笔", MaxLotsPerSideV2, MaxPositionsPerSide);
    PrintFormat("加仓间隔：前 %d 笔 %.0f 点，之后 %.0f 点%s",
                StageSwitchCount, FixedInterval1, FixedInterval2,
                EnableATRSpacing ? StringFormat("（ATR≥%.1f 时 ×%.1f）", ATRSpacingThreshold, ATRSpacingMultiplier) : "");
@@ -6730,7 +6730,7 @@ int OnInit()
       Print("⚠ 警告：当前账户不是对冲模式。网格会在同一方向合并成一笔持仓，笔数/均价/手数阶梯全部失真，请换对冲账户或改用净额版逻辑。");
    if(margin_per_lot > 0.0 && bal0 > 0.0)
       PrintFormat("按余额与 80%% 可用保证金估算：单边最多约 %.2f 手（手数阶梯名义上限 %.2f 手）",
-                  bal0 / margin_per_lot * 0.8, MaxLotsPerSide);
+                  bal0 / margin_per_lot * 0.8, MaxLotsPerSideV2);
 
    ObjectsDeleteAll(0, "GP_");   // 清掉上一版布局残留的对象，避免新旧标签叠在一起
    PanelUpdate(true);

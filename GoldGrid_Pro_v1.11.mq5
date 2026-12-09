@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.249"
-#property description "双向网格：38档手数阶梯 + 前15单100点/之后150点间隔 + 统一止盈线 + 大单边预测停单 + v1.249网格深度硬闸(第6笔起浮亏侧封顶0.02)+自动对冲跨侧配对"
+#property version   "1.250"
+#property description "双向网格：38档手数阶梯 + 前15单100点/之后150点间隔 + 统一止盈线 + 大单边预测停单 + v1.250深度闸笔数封顶(浮亏侧加3笔0.02后暂停,反向200点恢复)+自动对冲跨侧配对"
 
 #include <Trade\Trade.mqh>
 
@@ -225,6 +225,8 @@ input group "===== v1.249 网格深度硬闸（不等趋势判据，按笔数+�
 input bool   EnableGridDeepBrake   = true;         // 深度硬闸：该侧已有N笔且净浮亏→后续单笔封顶小档（保险关=false恢复v1.248）
 input int    GridDeepBrakeCount    = 6;            // 第几笔起刹车（已有N笔持仓时，下一笔开始封顶）
 input double GridDeepBrakeMaxLot   = 0.02;         // 封顶手数（小档摊平，不爬0.05+大手数）
+input int    GridDeepMaxAdds       = 3;            // v1.250 笔数封顶：闸触发后最多再加N笔0.02→暂停该侧（6+3=第9笔起停）
+input double GridDeepRecoveryPts   = 200;          // v1.250 恢复距离：暂停后价格从极值反向走够该点数→恢复加仓并重置额度
 
 input group "===== v1.247 被套自动对冲（自动检测被套→自动开对冲解套） ====="
 input bool   AutoHedgeOnTrapV2      = true;          // 被套自动对冲总开关（默认开；关=回到纯手动按钮模式）
@@ -282,7 +284,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.249"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.250"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -364,6 +366,11 @@ string   g_rush_gv_day  = "";         // 该计数对应北京时间日的全局
 bool     g_guard_on   = true;         // 面板可切守卫
 datetime g_guard_log_t[2];            // 每个方向最近一次「守卫拦单」日志时刻（限频用）
 datetime g_guard_beat_t = 0;          // 守卫心跳日志时刻（每 5 分钟一次，便于和另一套EA对比）
+
+// --- v1.250 深度闸笔数封顶：暂停状态机（每侧独立） ---
+bool   g_deep_pause[2] = {false, false};   // true=该侧已达笔数上限，暂停加仓
+double g_deep_base[2]  = {0.0, 0.0};       // 本轮允许加仓的基准笔数（0=用 GridDeepBrakeCount；恢复后=当时笔数）
+double g_deep_ext[2]   = {0.0, 0.0};       // 暂停期间记录的最不利价（多=最低Bid，空=最高Ask）
 
 // --- 大单边预测：停单状态机 ---
 datetime g_halt_until = 0;            // 全局停单截止时间（分数持续高则不断续期）
@@ -3643,6 +3650,70 @@ double GridDeepBrake(const int side, const int cnt, const double want)
 }
 
 //==================================================================
+// v1.250 深度闸笔数封顶：解决「压成0.02后仍每100点下一笔，堆到24笔0.4手」。
+//   深度闸触发（≥GridDeepBrakeCount 笔且净浮亏）后，再允许加 GridDeepMaxAdds 笔，
+//   到「基准+额度」笔数即暂停该侧加仓，直到价格从极值反向走够 GridDeepRecoveryPts。
+//   恢复时基准重置为当时笔数 → 再给 GridDeepMaxAdds 笔额度，防一次恢复永久放行。
+//   极值含义：多单记暂停后的最低 Bid、空单记最高 Ask（继续走坏就续新低/新高）。
+//==================================================================
+void ManageDeepBrake()
+{
+   if(!EnableGridDeepBrake || GridDeepMaxAdds <= 0)
+   {
+      g_deep_pause[0] = g_deep_pause[1] = false;
+      g_deep_base[0]  = g_deep_base[1]  = 0.0;
+      g_deep_ext[0]   = g_deep_ext[1]   = 0.0;
+      return;
+   }
+
+   double need = GridDeepRecoveryPts * _Point;
+   for(int s = 0; s < 2; s++)
+   {
+      int cnt = CountL(s, GL());
+      string sname = (s == SIDE_BUY ? "多" : "空");
+
+      if(cnt == 0)
+      {
+         g_deep_pause[s] = false;
+         g_deep_base[s]  = 0.0;
+         g_deep_ext[s]   = 0.0;
+         continue;
+      }
+
+      if(g_deep_pause[s])
+      {
+         // 暂停中：续记极值（多取最低 Bid，空取最高 Ask）
+         double px = (s == SIDE_BUY ? Bid() : Ask());
+         if(s == SIDE_BUY) g_deep_ext[s] = (g_deep_ext[s] <= 0.0 ? px : MathMin(g_deep_ext[s], px));
+         else              g_deep_ext[s] = (g_deep_ext[s] <= 0.0 ? px : MathMax(g_deep_ext[s], px));
+
+         // 反向走够：多单价格从最低反弹、空单从最高回落
+         double back = (s == SIDE_BUY ? (Bid() - g_deep_ext[s]) : (g_deep_ext[s] - Ask()));
+         if(back >= need)
+         {
+            g_deep_pause[s] = false;
+            g_deep_base[s]  = (double)cnt;   // 重置额度起点：再给 GridDeepMaxAdds 笔
+            g_deep_ext[s]   = 0.0;
+            PrintFormat("【深度闸·恢复】%s侧价格从极值反向走 %.0f 点（≥%.0f）→ 恢复加仓，重给 %d 笔额度",
+                        sname, back / _Point, GridDeepRecoveryPts, GridDeepMaxAdds);
+         }
+         continue;
+      }
+
+      // 未暂停：净浮亏 + 笔数达「基准+额度」→ 进入暂停
+      double base = (g_deep_base[s] > 0.0 ? g_deep_base[s] : (double)GridDeepBrakeCount);
+      if(SideProfitMoney(s) < 0.0 && cnt >= (int)(base + GridDeepMaxAdds))
+      {
+         g_deep_pause[s] = true;
+         g_deep_ext[s]   = (s == SIDE_BUY ? Bid() : Ask());
+         if(g_deep_base[s] <= 0.0) g_deep_base[s] = (double)GridDeepBrakeCount;
+         PrintFormat("【深度闸·笔数封顶】%s侧已 %d 笔且净浮亏 %.2f → 暂停加仓，等价格从极值反向走 %.0f 点恢复",
+                     sname, cnt, SideProfitMoney(s), GridDeepRecoveryPts);
+      }
+   }
+}
+
+//==================================================================
 // v1.183 大单边急停追势单（独立第四通道 ★追）
 //   触发：大单边急停「首次」确认那一刻（方向明确、非冲突急停），续期不重复开。
 //   出场：只挂 RushTpPoints 点 TP，不加回撤/状态机保护（用户拍板）。
@@ -5331,6 +5402,7 @@ void ManageSide(const int side)
    if(g_l2_on && L2MaxCount > 0 && count >= L2MaxCount) return;   // 二层独立上限：0=不限，靠单边手数上限封顶
 
    if(g_trim_block[side]) return;               // 浮亏超线：该侧只减不加
+   if(g_deep_pause[side]) return;               // v1.250 深度闸笔数封顶：暂停该侧加仓
    if(TwBlocksAdd(side)) return;                // 趋势一级预警：禁逆势加仓（含补仓）
    if(ExBlocksAdd(side)) return;                // 趋势衰竭≥3：禁加仓（含补仓）
    bool catch_up = CatchUpReady(side) && !TsmCtBlocked(side) && !g_l2_on;   // 三关全过才用补仓密间隔；二层仍不补仓
@@ -5566,6 +5638,7 @@ string AddBlockReason(const int side, const int cnt)
    if(MaxTotalLossMoney > 0.0 && TotalFloatingMoney() <= -MaxTotalLossMoney) return "总浮亏超限";
    if(CountPositions(side) >= MaxPositionsPerSide) return "笔数已满";
    if(g_trim_block[side]) return "浮亏超线只减不加";
+   if(g_deep_pause[side]) return "深度闸封顶·待反转";
    if(TwBlocksAdd(side)) return "一级预警禁加仓";
    if(ExBlocksAdd(side)) return "趋势衰竭禁加仓";
    if(GuardBlocksAdd(side)) return "分数禁加仓";
@@ -6589,6 +6662,7 @@ void OnTick()
    ComputeTwWarn();          // 趋势启动预警器：M5 五信号抢跑
    ManageTrim();             // 逆势减仓兜底：单侧浮亏超线 → 只减不加
    ManageAdverseLock();      // 逆势硬锁：6分单边确认即锁逆势侧（防判据抖动漏单）
+   ManageDeepBrake();        // v1.250 深度闸笔数封顶：达额度暂停、价格反向走够恢复
 
    ManageSide(SIDE_BUY);
    ManageSide(SIDE_SELL);

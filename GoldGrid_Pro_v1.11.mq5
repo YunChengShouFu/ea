@@ -283,7 +283,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.232"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.233"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -6050,20 +6050,7 @@ void PanelUpdate(const bool force = false)
       trendTip += "\n" + one; blockTip += "\n" + one;
       blockTxt += "慢趋势" + (g_trend_dir > 0 ? "涨" : "跌") + "禁逆势 · ";
    }
-   // v1.226：健康闸与衰竭首单闸已禁用——只显示证据，不写入拦截行，避免面板显示"健康禁逆势/衰竭禁单"误导。
-   if(EnableTrendHealth && g_th_dir != 0 && (g_th_state != 0 || g_th_note != ""))
-   {
-      string one = StringFormat("趋势健康  %s·%s（%s）· 闸已禁用仅作证据", (g_th_dir > 0 ? "上涨" : "下跌"),
-                                (g_th_state == 1 ? "健康" : (g_th_state == 2 ? "衰竭观察" : "不判定")), g_th_note);
-      trendTip += "\n" + one;
-   }
-   if(EnableTrendExhaust && g_ex_state != 0)
-   {
-      string one = StringFormat("趋势衰竭  %s %d/5·%s（%s）· 首单闸已禁用，加仓闸/状态机S4仍生效",
-                                (g_ex_dir > 0 ? "上涨" : "下跌"), g_ex_score,
-                                (g_ex_state == 1 ? "预警" : (g_ex_state == 2 ? "禁趋势加仓" : "解除旧趋势")), g_ex_note);
-      trendTip += "\n" + one;
-   }
+   // v1.233：趋势健康/衰竭首单闸已禁用，证据行整行删除（证据计算照常在后台跑，供状态机S4/反转门槛使用）
    if(EnableTrendState)
    {
       string one = (!g_tsm_on ? "趋势状态机 已关闭（按 S0 震荡处理，不受 S1~S4 限制）"
@@ -6243,11 +6230,7 @@ void PanelUpdate(const bool force = false)
       swTip += "\n" + one;
       swTxt += StringFormat("上限%.2f/%.2f · ", g_cap_side[0], g_cap_side[1]);
    }
-   // v1.229：第二层功能已删除（按钮移除、g_l2_on 恒 false，全部单走一层统一网格）
-   {
-      string one = "第二层：已删除（全部单走一层统一网格；二层分支代码保留但不可达）";
-      swTip += "\n" + one;
-   }
+   // v1.233：第二层功能已删除，说明行整行删除（按钮与分支早前已清）
    {
       string dtx;
       int dcnt = DeepCountAll();
@@ -6312,17 +6295,7 @@ void PanelUpdate(const bool force = false)
       riskTxt += "硬锁" + ls + " · ";
    }
 
-   if(g_tc_active || ChainCountAll() > 0)
-   {
-      // v1.212：功能已禁用，仅存量链单需要看状态；去掉「自动开/关」字样
-      string one = StringFormat("顺势链存量：%s %d/%d 笔 · 间隔%.0f点 · 已铺%d笔",
-                                (g_tc_side == SIDE_BUY ? "多" : "空"), ChainCountAll(),
-                                ArraySize(g_tc_lots), g_tc_gap, g_tc_step);
-      riskTip += "\n" + one;
-      riskTxt += StringFormat("顺势链%s%d/%d笔 · ", (g_tc_side == SIDE_BUY ? "多" : "空"),
-                              ChainCountAll(), ArraySize(g_tc_lots));
-   }
-
+   // v1.233：顺势链功能 v1.212 已禁用，存量显示行整行删除（存量★顺单的识别/出场逻辑保留在后台）
    // v1.201：二层 M5 动量预测显示已删除（二层改走一层全套趋势闸，见上方 riskTxt/riskTip）
 
    if(EnableSlipDiag || SlipPausePoints > 0)

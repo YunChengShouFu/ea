@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.257"
-#property description "双向网格：38档手数阶梯 + 前15单100点/之后150点间隔 + 统一止盈线 + 大单边预测停单 + v1.257统一逆势停侧(所有逆势闸汇总到停多单/停空单按钮,亮=拦/灭=放,点击强制解除冷却5分钟)"
+#property version   "1.258"
+#property description "双向网格：38档手数阶梯 + 前15单100点/之后150点间隔 + 统一止盈线 + 大单边预测停单 + v1.258默认隐藏红框8行趋势诊断明细(面板「明细·显示」按钮可恢复)"
 
 #include <Trade\Trade.mqh>
 
@@ -305,7 +305,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.257"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.258"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -363,7 +363,7 @@ bool     g_ex_on      = true;          // 趋势衰竭开关（面板按钮）�
 bool     g_l2_on      = false;         // v1.229 第二层功能软禁用：按钮与点击分支已删，无任何赋值点→恒 false，全部单走一层统一网格（二层分支保留但不可达）
 bool     g_haltpri_on = true;          // v1.228 废弃恒开：单边优先按钮已删（放行期取消后无意义）；急停禁逆势仍由 HaltBlocksSide 执行
 bool     g_detail_folded = true;       // v1.199 明细折叠（面板按钮 GP_BN35）：默认折叠=隐藏开关/风控两段明细；点按钮展开。只折文字不折按钮
-bool     g_diag_hidden  = false;       // v1.213 红框趋势诊断明细隐藏（面板按钮 GP_BN36）：默认 false=展示秒级预判/回撤转向/趋势预警/趋势状态机；点按钮隐藏。只折文字不折按钮
+bool     g_diag_hidden  = true;        // v1.258 默认隐藏红框全部8行趋势诊断明细（权威方向/秒级预判/回撤转向/判断/趋势预警/慢趋势闸门/趋势状态机/拦截汇总）；面板「明细·显示」按钮可恢复。只折文字不折按钮、不动交易逻辑
 // === 滑点检测 + 超阈暂停 ===
 datetime g_slip_pause_until = 0;       // 滑点超阈后的开仓暂停截止时刻（只停开新仓）
 double   g_slip_last = 0.0;            // 最近一笔实际滑点（点，正=对己不利）
@@ -6315,19 +6315,20 @@ void PanelUpdate(const bool force = false)
    if(StringLen(blockTxt) > 3 && StringSubstr(blockTxt, StringLen(blockTxt) - 3) == " · ")
       blockTxt = StringSubstr(blockTxt, 0, StringLen(blockTxt) - 3);
 
-   RowAdd(t, c, f, sp, n, trendTxt, gclr, 10, false, trendTip);
    // v1.229：明细隐藏按钮锚点从「大单边预测」行改到「今日已落袋」行（todayRow）——那行文字短、右侧空白够，不遮任何文字
    int diagAnchorRow = todayRow;
    // v1.178：趋势判据全部直接铺开（首行 gtxt 已显示，去掉避免重复），不再靠悬停
-   // v1.213：红框那 4 行诊断明细可用面板按钮整体隐藏；默认展示（g_diag_hidden=false）
+   // v1.258：红框内全部 8 行诊断明细统一受 g_diag_hidden 控制（原来只盖中间6行，权威方向行与拦截行漏网）；
+   //         默认隐藏=true，面板「明细·显示」按钮可一键恢复；只影响显示，不影响任何拦截/下单逻辑
    if(!g_diag_hidden)
    {
+      RowAdd(t, c, f, sp, n, trendTxt, gclr, 10, false, trendTip);
       string tdetail = trendTip;
       int p = StringFind(tdetail, "\n");
       if(p >= 0) tdetail = StringSubstr(tdetail, p + 1);
       RowAddLines(t, c, f, sp, n, tdetail, CLR_DIM, 9);
+      if(blockTxt != "") RowAdd(t, c, f, sp, n, "拦截  " + blockTxt, CLR_STOP, 10, false, blockTip);
    }
-   if(blockTxt != "") RowAdd(t, c, f, sp, n, "拦截  " + blockTxt, CLR_STOP, 10, false, blockTip);
    if(catchTxt != "") RowAdd(t, c, f, sp, n, catchTxt, C'255,205,60', 10, false, catchTxt);
    RowAdd(t, c, f, sp, n, "", PanelFg, 6, true);
 
@@ -7221,9 +7222,9 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
 
    else if(sparam == "GP_BN36")
    {
-      // v1.213 红框趋势诊断明细隐藏：只折秒级预判/回撤转向/趋势预警/趋势状态机 4 行，按钮区不受影响
+      // v1.258 红框 8 行趋势诊断明细统一隐藏：只折文字，按钮区与交易逻辑不受影响
       g_diag_hidden = !g_diag_hidden;
-      PrintFormat("【面板】红框趋势诊断明细已%s（默认展示，按钮区不受影响）", g_diag_hidden ? "隐藏" : "显示");
+      PrintFormat("【面板】红框趋势诊断明细已%s（v1.258 起默认隐藏，按钮区/交易逻辑不受影响）", g_diag_hidden ? "隐藏" : "显示");
    }
 
    else if(sparam == "GP_BN37")

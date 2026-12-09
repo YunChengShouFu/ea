@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.258"
-#property description "双向网格：38档手数阶梯 + 前15单100点/之后150点间隔 + 统一止盈线 + 大单边预测停单 + v1.258默认隐藏红框8行趋势诊断明细(面板「明细·显示」按钮可恢复)"
+#property version   "1.259"
+#property description "双向网格：38档手数阶梯 + 前15单100点/之后150点间隔 + 统一止盈线 + 大单边预测停单 + v1.259停侧按钮升级硬闸(亮红=该侧首单+加仓绝对不开,CanOpenNew/OpenPosition双保险)+修EvalUniSide时序(判据算完再定按钮)"
 
 #include <Trade\Trade.mqh>
 
@@ -305,7 +305,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.258"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.259"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -2021,6 +2021,9 @@ bool NewsBlocksOpen(const int side = -1)
 //==================================================================
 bool OpenPosition(const int side, const double lots, const string tag)
 {
+   // v1.259 最后一道保险：任何真实下单出口，只要该侧停单按钮亮红就绝对不开（强制放行期豁免）。
+   //   与 CanOpenNew 的硬闸双保险——即使将来新增下单路径忘记走 CanOpenNew，这里也拦得住。
+   if(EnableUniSideV1 && g_uni_off[side] && !UniForceActive(side)) return false;
    if(SlipPauseBlocks()) return false;   // v1.163 滑点超阈暂停
    if(NewsBlocksOpen(side)) return false;   // v1.163 重要新闻窗口
    string cmt = OrderComment + "|" + tag;
@@ -5466,6 +5469,22 @@ bool CanOpenNew(const int side, const bool l2first = false)
 {
    if(g_paused) return false;
 
+   // v1.259 统一停侧硬闸：停单按钮亮红(g_uni_off)=该侧逆势被拦 → 首单+加仓一律不开。
+   //   g_uni_off 由 EvalUniSide 汇总所有逆势闸实时刷新；强制放行期(点「停X单·放」)豁免。
+   //   这解决 v1.257 遗留问题：原按钮只是状态灯、下单链从不读它 → 出现"按钮红着却开新单"。
+   if(EnableUniSideV1 && g_uni_off[side] && !UniForceActive(side))
+   {
+      static datetime uni_log = 0;
+      if(TimeCurrent() - uni_log >= 30)
+      {
+         uni_log = TimeCurrent();
+         PrintFormat("【统一停侧·硬闸】停%s新单（首单+加仓）：按钮亮红[%s]；点「停%s单·放」可强制放行 %d 分钟",
+                     (side == SIDE_BUY ? "多" : "空"), g_uni_why[side],
+                     (side == SIDE_BUY ? "多" : "空"), UniForceOpenMinV1);
+      }
+      return false;
+   }
+
    // v1.215：超线侧减到0笔后的重开冷却——首单/加仓都走这里，冷却期内该侧一律不开（解锁额度也不豁免，防刚砍就重开又套）
    if(g_trim_flat_until[side] > TimeCurrent()) return false;
 
@@ -7013,7 +7032,6 @@ void OnTick()
    ComputeReversal();        // 峰值回撤转向：抓「涨完转跌」，治方向锁死
    ResolveTrendDirection();  // v1.224：唯一权威方向，一次裁决全 tick 共用（在回撤/急冲/横盘算完之后）
    EvalAutoSideOff();        // v1.255 单边≥3分自动停逆势侧（面板按钮亮红），分数回落自动恢复
-   EvalUniSide();            // v1.257 统一逆势停侧：汇总所有逆势闸 → 按钮状态；强制解除期让行
    ManageBigTrendHalt();     // 先判大单边：认出来就立刻双向停手
    TrackHaltRelease();       // 停单解除 → 自动开逆势侧补仓窗口
    ManageGuard();
@@ -7028,6 +7046,10 @@ void OnTick()
    ManageTrim();             // 逆势减仓兜底：单侧浮亏超线 → 只减不加
    ManageAdverseLock();      // 逆势硬锁：6分单边确认即锁逆势侧（防判据抖动漏单）
    ManageDeepBrake();        // v1.250 深度闸笔数封顶：达额度暂停、价格反向走够恢复
+
+   // v1.259：EvalUniSide 必须在所有判据算完之后、下单之前——按钮亮红用的是本 tick 最新判据，
+   //   且 CanOpenNew / OpenPosition 的硬闸读到的 g_uni_off 与下单判据同 tick，杜绝"按钮红却开新单"。
+   EvalUniSide();            // v1.257 统一逆势停侧：汇总所有逆势闸 → 按钮状态；强制解除期让行
 
    ManageSide(SIDE_BUY);
    ManageSide(SIDE_SELL);
@@ -7058,14 +7080,18 @@ void OnTimer()
    ComputeReversal();        // 没 tick 时也要更新转向方向
    ResolveTrendDirection();  // v1.224：定时器里同样刷新权威方向，保持与 OnTick 一致
    EvalAutoSideOff();        // v1.255 自动停侧：没 tick 时也要推进分数回落计时，按时自动恢复
-   EvalUniSide();            // v1.257 统一停侧：没 tick 时也刷新状态/推进强制解除冷却
-   ComputeExhaust();         // 没 tick 时也更新衰竭评分
-   ComputeTsm();             // 没 tick 时也更新状态机
    ManageBigTrendHalt();
    TrackHaltRelease();
+   ComputeSlowTrend();       // v1.259 补齐：EvalUniSide 汇总要用，与 OnTick 同一套判据
+   ComputeTrendHealth();
+   ComputeExhaust();         // 没 tick 时也更新衰竭评分
+   ComputeTsm();             // 没 tick 时也更新状态机
+   ComputeTwWarn();
+   UpdateNewsState();        // 新闻判据先刷新，供 EvalUniSide 汇总
+   // v1.259：定时器里也必须等判据算完再算按钮，否则会用旧/不全判据覆盖 g_uni_off → 硬闸误放行。
+   EvalUniSide();            // v1.257 统一停侧：没 tick 时也刷新状态/推进强制解除冷却
    ManageOrderTrail();       // 没 tick 时停滞落袋也要走
    UpdateTpLines();          // 算法交易关着时也要能清线/跟价
-   UpdateNewsState();        // 没 tick 时也要推进新闻预警
    PanelUpdate();
 }
 

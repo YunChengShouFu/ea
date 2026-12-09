@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.244"
-#property description "双向网格：38档手数阶梯 + 前15单100点/之后150点间隔 + 统一止盈线 + 大单边预测停单 + v1.244快线降档/间隔按笔数/删深水补丁/趋势闸恒开"
+#property version   "1.245"
+#property description "双向网格：38档手数阶梯 + 前15单100点/之后150点间隔 + 统一止盈线 + 大单边预测停单 + v1.245浮亏解锁放宽/手数档位刹车"
 
 #include <Trade\Trade.mqh>
 
@@ -214,6 +214,13 @@ input double TrimReleaseScoreGate  = 4.0;        // A 分数关：大单边评�
 input bool   TrimReleaseOneShot    = true;       // C 一次性：每轮转向确认只放行 1 笔补仓，下完立即重锁（关=回到多笔放行）
 input int    TrimFlatReopenMin     = 30;         // v1.215 超线侧减到0笔后重开冷却分钟（防砍光后下一tick立刻重开首单又套；0=不设冷却）
 
+input group "===== v1.245 手数档位刹车 + 浮亏解锁放宽 ====="
+input bool   EnableLotBrakeV2      = true;         // 手数档位刹车：欲开大手数且有单边苗头→压回小档摊平（保险关=false恢复v1.244）
+input double BrakeTriggerLot       = 0.05;         // 触发刹车的手数门槛（欲开手数≥此值才检查）
+input double BrakeSmallLot         = 0.02;         // 刹车后压回的小档手数（用小档摊平，不爬大手数）
+input int    BrakeMinScore         = 4;            // 单边苗头分数门槛（0-10分；≥此分视为有单边苗头）
+input int    TrimReleaseQuotaV2    = 3;            // 超线解锁放行笔数（v1.215一次性1笔→3笔小档摊平后重锁；V2规避图表旧值）
+
 input group "===== 风控与节奏 ====="
 input double MaxSpreadPoints    = 0.0;           // 点差超过该值暂停开新单（0=不限；默认0＝对齐参考EA不设点差闸）
 input double MaxSpreadToTpRatio = 0.0;           // 点差 ≥ 止盈目标该比例 → 不开新单（0=不限；默认0＝对齐参考EA）
@@ -263,7 +270,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.244"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.245"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -3369,6 +3376,42 @@ bool WideStallFree()
 }
 
 //==================================================================
+// v1.245 手数档位刹车：解决「单边判太晚、大手数套在顶部」。
+//   欲开手数 ≥BrakeTriggerLot(0.05) 且该侧是逆势侧、又已有单边苗头时，
+//   把手数压回 BrakeSmallLot(0.02) 小档摊平——卡在小档等确认，不爬 0.05+ 大手数。
+//   单边苗头 = 大单边分数≥BrakeMinScore 且方向逆着该侧，或秒级急冲逆着该侧。
+//   顺势侧、纯震荡(无苗头)、小档本就安全 → 一律不刹，照常爬阶梯。
+//   保险开关 EnableLotBrakeV2=false 恢复 v1.244 原行为。
+//==================================================================
+double BrakeLotForMomentum(const int side, const double want)
+{
+   if(!EnableLotBrakeV2) return want;
+   if(want <= 0.0 || want < BrakeTriggerLot) return want;   // 小档本就安全，不刹
+
+   int sideDir = DirOf(side);
+   int td = 0;
+   int tsc = BigTrendScore(td);
+   bool menace = false;
+   // 大单边苗头：分数够 + 方向逆着该侧（该侧是逆势侧）
+   if(td != 0 && td != sideDir && tsc >= BrakeMinScore) menace = true;
+   // 秒级急冲苗头：急冲方向逆着该侧
+   if(!menace && EnableFastBurst && g_burst_dir != 0 && g_burst_dir != sideDir &&
+      MathAbs(g_burst) >= FastBurstAtrMult) menace = true;
+   if(!menace) return want;
+
+   double small = NormalizeLots(BrakeSmallLot);
+   if(small <= 0.0 || small >= want) return want;
+   static datetime last_brake_log = 0;
+   if(TimeCurrent() - last_brake_log >= 60)
+   {
+      last_brake_log = TimeCurrent();
+      PrintFormat("【手数刹车】%s侧欲开 %.2f 手，但已有单边苗头(分数%d/秒冲%.2fATR)→ 压回 %.2f 小档摊平，不爬大手数",
+                  (side == SIDE_BUY ? "多" : "空"), want, tsc, MathAbs(g_burst), small);
+   }
+   return small;
+}
+
+//==================================================================
 // v1.183 大单边急停追势单（独立第四通道 ★追）
 //   触发：大单边急停「首次」确认那一刻（方向明确、非冲突急停），续期不重复开。
 //   出场：只挂 RushTpPoints 点 TP，不加回撤/状态机保护（用户拍板）。
@@ -4197,20 +4240,25 @@ void ManageTrim()
       {
          int tdir = 0;
          int tsc  = BigTrendScore(tdir);
-         // A 分数关：单边没熄火 → 小回调，不解锁
-         if(tsc < TrimReleaseScoreGate)
+         // v1.245 A 分数关放宽：震荡期（无大单边急停）转向确认即放行，豁免分数关，让回调能摊平；
+         //   仅大单边急停期仍守 tsc<ScoreGate（防假回调骗过解锁继续套）。
+         bool scorePass = (tsc < TrimReleaseScoreGate) || WideStallFree();
+         if(scorePass)
          {
-            // C 一次性：本轮尚未发过额度才发 1 笔（quota 被下单清零后不再重复发，直到转向消失再重来）
+            // v1.245 C：额度由 1 笔放宽到 TrimReleaseQuotaV2(默认3) 笔，下完逐笔递减（原来一下就清零）
             if(g_trim_once_quota[s] <= 0)
             {
-               g_trim_once_quota[s] = (TrimReleaseOneShot ? 1 : -1);   // -1=不限（关闭一次性）
+               g_trim_once_quota[s] = (TrimReleaseOneShot ? TrimReleaseQuotaV2 : -1);   // -1=不限
                static datetime last_rel_log = 0;
                if(now - last_rel_log >= 60)
                {
                   last_rel_log = now;
-                  PrintFormat("【超线解锁】%s侧浮亏超线·转向确认（%s）·单边分数%d<%.1f（已熄火）→ %s；本轮额度已发",
+                  PrintFormat("【超线解锁】%s侧浮亏超线·转向确认（%s）·%s→ %s；本轮额度 %d 笔",
                               (s == SIDE_BUY ? "多" : "空"), (g_rev_conf_dir > 0 ? "转涨" : "转跌"),
-                              tsc, TrimReleaseScoreGate, (TrimReleaseOneShot ? "放行1笔补仓后重锁" : "放行补仓"));
+                              (WideStallFree() ? StringFormat("震荡放行(分数%d)", tsc)
+                                               : StringFormat("分数%d<%.1f已熄火", tsc, TrimReleaseScoreGate)),
+                              (TrimReleaseOneShot ? "小档摊平" : "放行补仓"),
+                              (TrimReleaseOneShot ? TrimReleaseQuotaV2 : -1));
                }
             }
             if(g_trim_once_quota[s] != 0) continue;   // 有额度：该侧本 tick 放行补仓
@@ -5066,6 +5114,8 @@ void ManageSide(const int side)
 
    double next = NextLot(side, count, GL());
    if(catch_up) next = NormalizeLots(CatchUpLots);   // 补仓单固定 0.02，不跟阶梯爬升
+   // v1.245 手数档位刹车：逆势侧欲上大手数且有单边苗头 → 压回小档摊平（顺势/纯震荡不刹）
+   if(!catch_up) next = BrakeLotForMomentum(side, next);
    if(next <= 0.0) return;   // 手数到顶或不足最小手
    if(catch_up)
    {
@@ -5096,8 +5146,8 @@ void ManageSide(const int side)
 
    if(OpenPosition(side, next, tag))
    {
-      // v1.215 C：超线解锁放行的一笔已下出 → 额度清零，下一 tick 立即恢复只减不加（防连续补仓放大亏损）
-      if(g_trim_once_quota[side] > 0) g_trim_once_quota[side] = 0;
+      // v1.245：超线解锁放行的一笔已下出 → 额度递减 1（原 v1.215 一下清零只放1笔；现默认放3笔小档摊平）
+      if(g_trim_once_quota[side] > 0) g_trim_once_quota[side]--;
       if(catch_up)
       {
          g_catch_left[side]--;
@@ -5587,10 +5637,13 @@ void PanelUpdate(const bool force = false)
       {
          int udir = 0;
          int usc  = BigTrendScore(udir);
-         if(usc < TrimReleaseScoreGate)
-            unlockTxt += StringFormat("，转%s确认·分数%d<%.0f已解锁%s",
-                                      (g_rev_conf_dir > 0 ? "涨" : "跌"), usc, TrimReleaseScoreGate,
-                                      (TrimReleaseOneShot ? "·一次性1笔" : ""));
+         bool uPass = (usc < TrimReleaseScoreGate) || WideStallFree();   // v1.245：震荡期豁免分数关
+         if(uPass)
+            unlockTxt += StringFormat("，转%s确认·%s已解锁%s",
+                                      (g_rev_conf_dir > 0 ? "涨" : "跌"),
+                                      (WideStallFree() ? StringFormat("震荡放行(分数%d)", usc)
+                                                       : StringFormat("分数%d<%.0f熄火", usc, TrimReleaseScoreGate)),
+                                      (TrimReleaseOneShot ? StringFormat("·放%d笔", TrimReleaseQuotaV2) : ""));
          else
             unlockTxt += StringFormat("，转%s但分数%d≥%.0f未熄火·拒解锁",
                                       (g_rev_conf_dir > 0 ? "涨" : "跌"), usc, TrimReleaseScoreGate);
@@ -5664,17 +5717,21 @@ void PanelUpdate(const bool force = false)
          else if(cu)             ivtag = "（补仓）";
          double trig = LastOrderOpenPrice(side, GL()) + ((side == SIDE_BUY) ? -iv : iv) * _Point;
          string blk = AddBlockReason(side, cnt);
-         string nextTxt = (NextLot(side, cnt, GL()) > 0.0
-                          ? StringFormat("下次+%.2f@%s%.2f（%.0f点%s）%s", NextLot(side, cnt, GL()),
-                                         (side == SIDE_BUY ? "跌" : "涨"), trig, iv, ivtag,
+         double rawNext = NextLot(side, cnt, GL());                       // v1.245：面板显示的"下次手数"走与实际加仓同源的刹车
+         double showNext = (!cu && !g_l2_on) ? BrakeLotForMomentum(side, rawNext) : rawNext;
+         string brakeTag = (showNext < rawNext - 1e-8 ? "·刹车小档" : "");
+         string nextTxt = (showNext > 0.0
+                          ? StringFormat("下次+%.2f@%s%.2f（%.0f点%s%s）%s", showNext,
+                                         (side == SIDE_BUY ? "跌" : "涨"), trig, iv, ivtag, brakeTag,
                                          (blk != "" ? " ⛔" + blk : ""))
                           : StringFormat("已加满%.2f手", SideLots(side)));
          string line2 = StringFormat("止盈 %.2f(%s%.0f) · %s · 上限%.2f(可加%.2f)",
                                     tp, (side == SIDE_BUY ? "+" : "-"), tgt, nextTxt,
                                     cap, MathMax(0.0, cap - SideLots(side)));
-         string line2Tip = StringFormat("最后单 %.0f 点 · 下次 +%.2f @ %.0f 点 · %s %.2f%s%s\n止盈线 %.2f（%s %.0f 点）\n手数上限 %.2f · 还可加 %.2f",
-                                        LastOrderLossPoints(side, GL()), NextLot(side, cnt, GL()), iv,
+         string line2Tip = StringFormat("最后单 %.0f 点 · 下次 +%.2f @ %.0f 点 · %s %.2f%s%s%s\n止盈线 %.2f（%s %.0f 点）\n手数上限 %.2f · 还可加 %.2f",
+                                        LastOrderLossPoints(side, GL()), showNext, iv,
                                         (side == SIDE_BUY ? "跌到" : "涨到"), trig, ivtag,
+                                        (brakeTag != "" ? " · " + brakeTag : ""),
                                         (blk != "" ? " · ⛔" + blk : ""), tp,
                                         (side == SIDE_BUY ? "+" : "-"), tgt, cap,
                                         MathMax(0.0, cap - SideLots(side)));
@@ -5731,8 +5788,10 @@ void PanelUpdate(const bool force = false)
    }
    {
       // v1.232：扩距已删除，面板不再显示扩距状态
-      string one = StringFormat("单侧手数上限：多 %.2f / 空 %.2f（上限启动参数固定）｜加仓间隔按笔数：前%d单→%.0f / 之后→%.0f 点（固定不扩距）",
-                                g_cap_side[0], g_cap_side[1], IntervalSwitchCount, FixedInterval1, FixedInterval2);
+      string one = StringFormat("单侧手数上限：多 %.2f / 空 %.2f（上限启动参数固定）｜加仓间隔按笔数：前%d单→%.0f / 之后→%.0f 点（固定不扩距）"
+                                "\n手数档位刹车：%s（欲开≥%.2f手且有单边苗头→逆势侧压回 %.2f 小档摊平，顺势侧不刹）",
+                                g_cap_side[0], g_cap_side[1], IntervalSwitchCount, FixedInterval1, FixedInterval2,
+                                (EnableLotBrakeV2 ? "开" : "关"), BrakeTriggerLot, BrakeSmallLot);
       swTip += "\n" + one;
       swTxt += StringFormat("上限%.2f/%.2f · ", g_cap_side[0], g_cap_side[1]);
    }

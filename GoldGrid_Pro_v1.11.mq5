@@ -4,7 +4,7 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.219"
+#property version   "1.220"
 #property description "双向网格：38档手数阶梯 + 100/150点间隔 + 统一止盈线 + 大单边预测停单 + v1.215超线解锁A+C加固"
 
 #include <Trade\Trade.mqh>
@@ -23,8 +23,8 @@ input int    L2MaxCount          = 0;            // 第二层：单边笔数上�
 // v1.201：二层独立的 M5 动量预测(L2UseHaltDir/L2DirBars/L2DirDispAtr)已删除——二层改走一层全套趋势闸
 input double L2GapPoints         = 100.0;        // 第二层：固定加仓间隔（点）
 input int    FastStopMinScore    = 50;           // M15直冲急停：最低总分 0-100（50=5/10，0=不校验）
-// --- 实时强信号升分：收盘判据滞后时，把回撤转向/慢趋势/秒级急冲的幅度折算进大单边评分 ---
-// 只升分数不动方向，封顶 RealtimeBoostCap 分（默认6；v1.217 起停单线=6，故升到6分即触发双向停单）
+// --- 实时强信号升分：收盘判据滞后时，把回撤转向/慢趋势/秒级急冲/实时直冲的幅度折算进大单边评分 ---
+// 只升分数不动方向，封顶 RealtimeBoostCap 分（默认6；v1.218 起停单线恢复7，升到6只停逆势侧、不双向停）
 input bool   EnableRealtimeBoost  = true;         // 实时强信号升分（默认开）：强行情不再只判 2-3 分
 input int    RealtimeBoostCap     = 6;            // 升分封顶（≤6 只停逆势侧；7 会触发双向停，别轻易改）
 input double RtBoostAddAtr        = 2.0;          // 实时强度≥该×ATR → 至少 5 分（停逆势加仓）
@@ -282,7 +282,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.219"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.220"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -3070,6 +3070,17 @@ int BigTrendScore(int &dir)
    // 横盘衰竭：单边已停，方向归 0（分数保留供面板显示「未触发」），避免三行一直挂跌/涨
    if(g_stall_rel) dir = 0;   // 只有通过趋势三关的横盘才清方向
 
+   // v1.220 A：实时直冲方向优先。急涨/急跌时 g_rev_dir（回撤转向）会被途中的小回撤
+   // 翻成反方向（如 12-09 涨$30，途中回撤让它判"跌"），g_stall_rel 也可能误清方向；
+   // 而 g_diag[12]（现价相对 2 根 M15 前开盘）几秒就有读数、不会被小回撤翻盘。
+   // 强直冲（≥FastNowAtrMult×ATR）时强制用它定方向并给分数打底，让升分闸和逆势拦截
+   // 都认这个方向。只改 BigTrendScore 的返回值，不动 g_rev_dir 本身（转向拦截照常独立工作）。
+   if(MathAbs(g_diag[12]) >= FastNowAtrMult)
+   {
+      dir = (g_diag[12] > 0.0 ? 1 : -1);
+      sc  = MathMax(sc, 2);
+   }
+
    // 原始收盘分留档：急停闸 FastStopMinScore 必须用它，否则实时升分后会把 M15 急停"复活"→ 双向停单，
    // 违背「只停逆势侧」的设定。这里存的是含方向覆盖、但不含实时升分的分。
    g_sc_raw = sc;
@@ -3078,15 +3089,19 @@ int BigTrendScore(int &dir)
    // 但回撤转向/慢趋势/秒级急冲已经在喊单边。把这些实时强度按 ATR 幅度折算进分数：
    //   ≥RtBoostAddAtr×ATR → 至少 5 分（停逆势加仓）
    //   ≥RtBoostFirstAtr×ATR → 至少 6 分（停逆势首单+加仓）
-   // 只升分数、不改方向；封顶 RealtimeBoostCap（默认6；v1.217 起停单线=6，升到6分即双向停）。
-   // 只在方向明确（dir≠0）且非横盘放行期才升。
-   if(EnableRealtimeBoost && dir != 0 && !g_stall_rel)
+   // v1.220 A：新增「实时直冲」g_diag[12] 作为第 4 路燃料——12-09 涨$30 那波它已到 +3.1×ATR，
+   // 但旧 rt 只算回撤/慢趋势/秒级三路，中周期 -15 一抵消总分只剩 +2，分数闸永远够不到。
+   // 只升分数不改方向；封顶 RealtimeBoostCap（默认6，只停逆势侧；停单线已恢复7，不会双向停）。
+   // 方向明确即升；横盘放行期原则上不升，但强直冲（≥FastNowAtrMult）说明是真起单边，例外放行。
+   if(EnableRealtimeBoost && dir != 0 && (!g_stall_rel || MathAbs(g_diag[12]) >= FastNowAtrMult))
    {
-      // 取同向的实时强度最大值：回撤转向幅度 / 慢趋势净位移 / 秒级急冲
+      // 取同向的实时强度最大值：回撤转向幅度 / 慢趋势净位移 / 秒级急冲 / 实时直冲
       double rt = 0.0;
       if(g_rev_dir == dir)  rt = MathMax(rt, (dir > 0 ? g_rev_up : g_rev_dn));
       if(g_slow_dir == dir) rt = MathMax(rt, g_slow_disp);
       if(g_burst_dir == dir) rt = MathMax(rt, MathAbs(g_burst));
+      // v1.220 A：实时直冲计入升分燃料（与方向同向才计，避免反向信号错误加成）
+      if((g_diag[12] > 0.0 ? 1 : -1) == dir) rt = MathMax(rt, MathAbs(g_diag[12]));
 
       int boost = 0;
       if(rt >= RtBoostFirstAtr)      boost = 6;

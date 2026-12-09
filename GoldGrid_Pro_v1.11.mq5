@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.253"
-#property description "双向网格：38档手数阶梯 + 前15单100点/之后150点间隔 + 统一止盈线 + 大单边预测停单 + v1.253慢磨早判提速(4根M15+回撤比例口径+反向大实体过滤,更早更准拦逆势首单+加仓)+自动对冲跨侧配对"
+#property version   "1.254"
+#property description "双向网格：38档手数阶梯 + 前15单100点/之后150点间隔 + 统一止盈线 + 大单边预测停单 + v1.254非单边按手数列表(关压手数闸)+有单边意思就拦(4分拦加仓/5分拦首单,分级拦截恢复)"
 
 #include <Trade\Trade.mqh>
 
@@ -61,11 +61,12 @@ input bool   EnableTpFirewall   = true;          // 已有均价盈利达标时�
 input group "===== 大单边预测（核心） ====="
 input bool   EnableBigTrendGuard  = true;        // 启用大单边预测
 input bool   StopAllOnBigTrend    = true;        // 认出来就双向停单（推荐开）
-// v1.236：震荡不拦逆势（用户拍板）。默认开=只要没判出大单边急停(HaltActive)，所有逆势闸一律放行，多空双向都能下。
-// 保险：实盘若因全放套单严重，把此项改 false 即恢复 v1.235 的分级拦截（需重挂 EA，无需再编译）。
-input bool   StallFreeAllAdverseV2 = true;        // v1.236 震荡全放逆势（默认开；关=恢复分级拦截）。用 V2 名规避图表旧值。
-input int    GuardBlockAddScore   = 5;           // ≥该分：停逆势方向加仓（10 分制）；5=小单边不拦，与急停门槛一致
-input int    GuardBlockFirstScore = 6;           // ≥该分：连逆势方向首单也不开
+// v1.254：用户改口径「只要有单边的意思就拦住」——关掉震荡全放，恢复分级拦截。
+// 分数闸在震荡期也工作：≥4分拦逆势加仓、≥5分连逆势首单也不开。
+// 保险：改 StallFreeAllAdverseV3=true 可退回 v1.236「震荡全放」（需重挂 EA）。
+input bool   StallFreeAllAdverseV3 = false;       // v1.254 震荡全放总闸：默认关=恢复分级拦截（有单边意思就拦）；true=退回震荡全放。V3重置图表旧值true。
+input int    GuardBlockAddScoreV2   = 4;          // v1.254 ≥该分拦逆势加仓（5→4更早；V2重置旧值5）
+input int    GuardBlockFirstScoreV2 = 5;          // v1.254 ≥该分连逆势首单也不开（6→5更早；V2重置旧值6）
 input int    GuardStopAllScoreV3    = 7;           // ≥该分：多空全部停止开新单（v1.218 恢复7：撤掉v1.217的6分双向停，让顺风能下；加V3强制重置图表旧值6）
 input bool   GuardFastStop        = true;        // 急停：不看总分，命中任一形态即双向停单
 input double GuardFastBodyAtr     = 0.35;        // 急停 B：连收平均实体 ≥ 该倍数×M15 ATR（过滤小碎步误报）
@@ -214,15 +215,15 @@ input double TrimReleaseScoreGate  = 4.0;        // A 分数关：大单边评�
 input bool   TrimReleaseOneShot    = true;       // C 一次性：每轮转向确认只放行 1 笔补仓，下完立即重锁（关=回到多笔放行）
 input int    TrimFlatReopenMin     = 30;         // v1.215 超线侧减到0笔后重开冷却分钟（防砍光后下一tick立刻重开首单又套；0=不设冷却）
 
-input group "===== v1.245 手数档位刹车 + 浮亏解锁放宽 ====="
-input bool   EnableLotBrakeV2      = true;         // 手数档位刹车：欲开大手数且有单边苗头→压回小档摊平（保险关=false恢复v1.244）
+input group "===== v1.254 手数列表原样执行（关掉所有压手数的中间闸；单边靠判据拦逆势） ====="
+input bool   EnableLotBrakeV3      = false;        // v1.254 默认关：非单边严格按手数列表下，不再因"苗头"压0.02（改名V3重置旧值true；true=恢复旧刹车）
 input double BrakeTriggerLot       = 0.05;         // 触发刹车的手数门槛（欲开手数≥此值才检查）
 input double BrakeSmallLot         = 0.02;         // 刹车后压回的小档手数（用小档摊平，不爬大手数）
 input int    BrakeMinScore         = 4;            // 单边苗头分数门槛（0-10分；≥此分视为有单边苗头）
 input int    TrimReleaseQuotaV2    = 3;            // 超线解锁放行笔数（v1.215一次性1笔→3笔小档摊平后重锁；V2规避图表旧值）
 
-input group "===== v1.249 网格深度硬闸（不等趋势判据，按笔数+浮亏压手数） ====="
-input bool   EnableGridDeepBrake   = true;         // 深度硬闸：该侧已有N笔且净浮亏→后续单笔封顶小档（保险关=false恢复v1.248）
+input group "===== v1.254 网格深度闸已关（非单边按手数列表；单边靠判据拦逆势） ====="
+input bool   EnableGridDeepBrakeV2 = false;        // v1.254 默认关：非单边浮亏侧不再被封顶0.02，严格按列表爬（改名V2重置旧值true；true=恢复旧硬闸）
 input int    GridDeepBrakeCount    = 6;            // 第几笔起刹车（已有N笔持仓时，下一笔开始封顶）
 input double GridDeepBrakeMaxLot   = 0.02;         // 封顶手数（小档摊平，不爬0.05+大手数）
 input int    GridDeepMaxAddsV2     = 0;            // v1.252 暂停状态机：已撤销(0=不暂停)。改名V2强制重置图表旧值3
@@ -293,7 +294,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.253"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.254"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -3020,7 +3021,7 @@ int      g_rs_n = 0;
 // 以及网格最关心的两项：趋势里逆势还能加几层、预警到保护期间浮亏增加多少。
 // 趋势段口径（与慢趋势闸门一致）：未来 12 根 M15 净位移 ≥2.5×ATR，
 // 且期间对趋势方向的逆行 ≤1.0×ATR（排除 V 型反转误标）。段间不重叠。
-// 预警 = 分数 ≥GuardBlockAddScore；保护 = 分数 ≥GuardBlockFirstScore（回放无 M5/秒级数据，
+// 预警 = 分数 ≥GuardBlockAddScoreV2；保护 = 分数 ≥GuardBlockFirstScoreV2（回放无 M5/秒级数据，
 // 预警器与急停快线不在本统计内，读数时注意口径）。
 //------------------------------------------------------------------
 void TrendLeadStats()
@@ -3071,13 +3072,13 @@ void TrendLeadStats()
       int j4 = -1, j5 = -1;
       for(int j = i0; j <= i1 && j < n; j++)
       {
-         if(j4 < 0 && g_rs_s[j] >= GuardBlockAddScore   && g_rs_d[j] == D) j4 = j;
-         if(j5 < 0 && g_rs_s[j] >= GuardBlockFirstScore && g_rs_d[j] == D) j5 = j;
+         if(j4 < 0 && g_rs_s[j] >= GuardBlockAddScoreV2   && g_rs_d[j] == D) j4 = j;
+         if(j5 < 0 && g_rs_s[j] >= GuardBlockFirstScoreV2 && g_rs_d[j] == D) j5 = j;
       }
       if(j4 >= 0) { lag4 += j4 - i0; lag4n++; } else miss++;
       if(j5 >= 0) { lag5 += j5 - i0; lag5n++; }
       for(int j = MathMax(0, i0 - 3); j < i0; j++)
-         if(g_rs_s[j] >= GuardBlockAddScore && g_rs_d[j] == D) { prewarn++; break; }
+         if(g_rs_s[j] >= GuardBlockAddScoreV2 && g_rs_d[j] == D) { prewarn++; break; }
 
       // ⑤ 触发后最大逆行（没触发就量整个段：判据完全没保护的趋势段逆行必然更深）
       int jb = (j5 >= 0 ? j5 : i0);
@@ -3093,7 +3094,7 @@ void TrendLeadStats()
       // ⑥ 过早放行：保护触发后、趋势段还没走完就掉回预警线以下/方向翻走
       if(j5 >= 0)
          for(int j = j5 + 1; j <= i1; j++)
-            if(g_rs_s[j] < GuardBlockAddScore || g_rs_d[j] != D) { release_cnt++; break; }
+            if(g_rs_s[j] < GuardBlockAddScoreV2 || g_rs_d[j] != D) { release_cnt++; break; }
 
       // ⑦ 反转识别：段内峰值 → 反方向亮预警的滞后
       int p = i0;
@@ -3101,7 +3102,7 @@ void TrendLeadStats()
       else      { for(int j = i0; j <= i1; j++) if(g_rs_l[j] <= g_rs_l[p]) p = j; }
       int qend = MathMin(i1 + 12, n - 1);
       for(int q = p; q <= qend; q++)
-         if(g_rs_d[q] == -D && g_rs_s[q] >= GuardBlockAddScore) { rev_ok++; rev_lag += q - p; rev_n++; break; }
+         if(g_rs_d[q] == -D && g_rs_s[q] >= GuardBlockAddScoreV2) { rev_ok++; rev_lag += q - p; rev_n++; break; }
 
       // ⑧⑨ 网格视角：0.3×ATR 间隔下逆势可加层数，预警保护后能省几层
       double aS = g_rs_atr[i0];
@@ -3150,7 +3151,7 @@ void TrendLeadStats()
             if((g_rs_c[j] > hh && g_rs_c[z] < hh) || (g_rs_c[j] < ll && g_rs_c[z] > ll)) { back = true; break; }
          if(back) brk_false++;
       }
-      if(g_rs_s[j] >= GuardBlockFirstScore && g_rs_d[j] != 0)
+      if(g_rs_s[j] >= GuardBlockFirstScoreV2 && g_rs_d[j] != 0)
       {
          trig++;
          if(MathAbs(g_rs_c[j + 8] - g_rs_c[j]) < 1.0 * a) trig_false++;
@@ -3485,7 +3486,7 @@ bool GuardBlocksAdd(const int side)
 
    int dir = 0;
    int sc  = BigTrendScore(dir);
-   if(dir != 0 && DirOf(side) != dir && sc >= GuardBlockAddScore)
+   if(dir != 0 && DirOf(side) != dir && sc >= GuardBlockAddScoreV2)
    {
       // 限频 60 秒：拦单必须留痕，否则实盘里「为什么没加仓」无从判断
       if(TimeCurrent() - g_guard_log_t[side] >= 60)
@@ -3659,25 +3660,23 @@ bool HaltActive()
 //   不误伤：手动停单锁(g_lock_until/side_off)、浮亏超线只减不加、顺势侧限额(TsmTrendCapBlock)、
 //           数据/时段/点差/滑点/新闻等底线，均不走这个放行，照常生效。
 //   逆势硬锁(AdverseLocked)也算逆势闸：震荡期一并放行；急停期仍锁。
-//   保险开关 StallFreeAllAdverseV2=false 可一键切回 v1.235 分级拦截。
+//   v1.254：默认 StallFreeAllAdverseV3=false = 不再全放，恢复分级拦截（分数≥4拦加仓、≥5拦首单）。
+//           设 true 才退回 v1.236 震荡全放旧行为。
 //==================================================================
 bool WideStallFree()
 {
-   if(!StallFreeAllAdverseV2) return false;   // 保险关：恢复原分级拦截
+   if(!StallFreeAllAdverseV3) return false;   // 保险关：恢复原分级拦截
    return !HaltActive();                      // 没大单边急停 = 震荡(宽口径) → 逆势全放行
 }
 
 //==================================================================
-// v1.245 手数档位刹车：解决「单边判太晚、大手数套在顶部」。
-//   欲开手数 ≥BrakeTriggerLot(0.05) 且该侧是逆势侧、又已有单边苗头时，
-//   把手数压回 BrakeSmallLot(0.02) 小档摊平——卡在小档等确认，不爬 0.05+ 大手数。
-//   单边苗头 = 大单边分数≥BrakeMinScore 且方向逆着该侧，或秒级急冲逆着该侧。
-//   顺势侧、纯震荡(无苗头)、小档本就安全 → 一律不刹，照常爬阶梯。
-//   保险开关 EnableLotBrakeV2=false 恢复 v1.244 原行为。
+// v1.245 手数档位刹车：欲开≥BrakeTriggerLot 且有单边苗头时压回小档。
+//   v1.254 默认关(EnableLotBrakeV3=false)：用户要求「非单边严格按手数列表下」，
+//   这道刹车会在苗头误判时压住手数，与诉求冲突，故默认关；开=true 可恢复旧行为。
 //==================================================================
 double BrakeLotForMomentum(const int side, const double want)
 {
-   if(!EnableLotBrakeV2) return want;
+   if(!EnableLotBrakeV3) return want;
    if(want <= 0.0 || want < BrakeTriggerLot) return want;   // 小档本就安全，不刹
 
    int sideDir = DirOf(side);
@@ -3708,11 +3707,12 @@ double BrakeLotForMomentum(const int side, const double want)
 //   不依赖趋势判定——只看「该侧已有多少笔 + 该侧是否净浮亏」：
 //   已有 ≥GridDeepBrakeCount(6) 笔且该侧净浮亏 <0 → 后续单笔手数封顶 GridDeepBrakeMaxLot(0.02)。
 //   该侧回到净浮盈即自动解除（顺势侧吃满阶梯不受影响）。
-//   与 v1.245 趋势刹车叠加：谁压得更小就用谁。
+//   v1.254 默认关(EnableGridDeepBrakeV2=false)：这道闸不看单边就压0.02，
+//   与用户「非单边严格按手数列表下」冲突，故默认关；开=true 可恢复旧行为。
 //==================================================================
 double GridDeepBrake(const int side, const int cnt, const double want)
 {
-   if(!EnableGridDeepBrake) return want;
+   if(!EnableGridDeepBrakeV2) return want;
    if(want <= 0.0 || want <= GridDeepBrakeMaxLot) return want;
    if(cnt < GridDeepBrakeCount) return want;          // 笔数不够，阶梯照常
    if(SideProfitMoney(side) >= 0.0) return want;      // 未套不刹（顺势侧不误伤）
@@ -3737,7 +3737,7 @@ double GridDeepBrake(const int side, const int cnt, const double want)
 //==================================================================
 void ManageDeepBrake()
 {
-   if(!EnableGridDeepBrake || GridDeepMaxAddsV2 <= 0)
+   if(!EnableGridDeepBrakeV2 || GridDeepMaxAddsV2 <= 0)
    {
       g_deep_pause[0] = g_deep_pause[1] = false;
       g_deep_base[0]  = g_deep_base[1]  = 0.0;
@@ -4309,7 +4309,7 @@ void ManageBigTrendHalt()
                         (g_halt_dir < 0 && Bid() >= g_halt_extreme + HaltRetraceAtr * retrace_atr)));
       bool brk_still     = (g_halt_dir != 0 && g_feat[7] == g_halt_dir);
       bool stretch_still = (g_halt_dir != 0 && g_diag[9] * (double)g_halt_dir >= 1.0);
-      bool calm  = (!fast && sc < GuardBlockAddScore && !brk_still && !stretch_still);
+      bool calm  = (!fast && sc < GuardBlockAddScoreV2 && !brk_still && !stretch_still);
       bool quiet = (retraced || calm);
       if(HaltQuietHolds(quiet))
       {
@@ -4336,7 +4336,7 @@ void ManageBigTrendHalt()
                         (g_halt_dir < 0 && Bid() >= g_halt_extreme + HaltRetraceAtr * retrace_atr)));
       bool brk_still = (g_halt_dir != 0 && g_feat[7] == g_halt_dir);
       bool stretch_still = (g_halt_dir != 0 && g_diag[9] * (double)g_halt_dir >= 1.0);
-      bool calm  = (!fast && sc < GuardBlockAddScore && !brk_still && !stretch_still);
+      bool calm  = (!fast && sc < GuardBlockAddScoreV2 && !brk_still && !stretch_still);
       bool quiet = (retraced || calm);
       if(HaltQuietHolds(quiet))
       {
@@ -4827,7 +4827,7 @@ bool TwBlocksFirst(const int side)
    // 大单边是 H4/H1/M15 十判据的正式确认，M5 预警只负责抢跑；多空冲突/低分时不能单方面锁死一侧。
    int bdir = 0;
    int bsc  = BigTrendScore(bdir);
-   if(bsc < GuardBlockAddScore || bdir != g_trend_dir) return false;
+   if(bsc < GuardBlockAddScoreV2 || bdir != g_trend_dir) return false;
    return true;
 }
 
@@ -5147,8 +5147,8 @@ void ComputeTsm()
    int st = 0;
    if(g_ex_state >= 2 && g_ex_dir != 0)      { st = 4; d = g_ex_dir; }              // 衰竭：旧趋势进入退出流程（旧方向语义保留，不并入权威）
    else if(HaltActive() || sc >= GuardStopAllScoreV3)           st = 3;
-   else if(sc >= GuardBlockFirstScore || g_tw_level >= 2 || g_slow_dir != 0)  st = 2;
-   else if(sc >= GuardBlockAddScore || g_tw_level >= 1)       st = 1;
+   else if(sc >= GuardBlockFirstScoreV2 || g_tw_level >= 2 || g_slow_dir != 0)  st = 2;
+   else if(sc >= GuardBlockAddScoreV2 || g_tw_level >= 1)       st = 1;
 
    // 晋升即时；降级需连续 TsmDemoteSec 秒低于当前状态
    datetime now = TimeCurrent();
@@ -5252,7 +5252,24 @@ bool CanOpenNew(const int side, const bool l2first = false)
    }
    // v1.201：一层/二层统一走全套趋势闸（去掉 l2first 豁免）；只停逆势侧，顺势照常
    if(HaltBlocksSide(side)) return false;                 // 大单边急停/逆势硬锁
-   if(SlowTrendAgainst(side)) return false;               // 慢趋势：累计位移大、效率高 → 不逆势
+   // v1.254：首单分数闸——趋势有苗头(≥GuardBlockFirstScoreV2=5)且方向逆着该侧 → 首单也不开。
+   // 原状态机 S4 要超11笔才拦首单太晚；这条直接按分数拦，贴合「有单边意思就拦、首单+加仓一起拦」。
+   {
+      int fdir = 0;
+      int fsc  = BigTrendScore(fdir);
+      if(EnableBigTrendGuard && fdir != 0 && DirOf(side) != fdir && fsc >= GuardBlockFirstScoreV2)
+      {
+         static datetime first_log = 0;
+         if(TimeCurrent() - first_log >= 60)
+         {
+            first_log = TimeCurrent();
+            PrintFormat("【守卫·首单】停%s首单：单边%s %d/10 分（有单边意思，首单也不开）",
+                        (side == SIDE_BUY ? "多" : "空"), (fdir > 0 ? "上涨" : "下跌"), fsc);
+         }
+         return false;
+      }
+   }
+   if(SlowTrendAgainst(side)) return false;               // 慢趋势：累计位移大、效率低 → 不逆势
    if(TrendHealthAgainst(side)) return false;             // 趋势健康度：结构健康 → 不逆势
    if(ExBlocksFirst(side)) return false;                  // 趋势衰竭≥4：解除旧趋势，首单也停
    if(TsmBlocksOldDir(side)) return false;                // 状态机S4：旧趋势方向停止追单
@@ -5785,13 +5802,13 @@ void PanelUpdate(const bool force = false)
                           MathMax(1, (int)MathCeil((g_halt_manual - TimeCurrent()) / 60.0)));
       gclr = CLR_WARN;
    }
-   else if(sc >= GuardBlockFirstScore && dir != 0)
+   else if(sc >= GuardBlockFirstScoreV2 && dir != 0)
    {
       gtxt = StringFormat("大单边预测   %d/10 分   %s   停逆势首单与加仓",
                           sc, (dir > 0 ? "单边上涨" : "单边下跌"));
       gclr = CLR_WARN;
    }
-   else if(sc >= GuardBlockAddScore && dir != 0)
+   else if(sc >= GuardBlockAddScoreV2 && dir != 0)
    {
       gtxt = StringFormat("大单边预测   %d/10 分   %s   停%s加仓", sc, (dir > 0 ? "单边上涨" : "单边下跌"),
                           (dir > 0 ? "空单" : "多单"));
@@ -5940,7 +5957,7 @@ void PanelUpdate(const bool force = false)
    }
    int fu_all = 0, fd_all = 0;
    FeatSplit(fu_all, fd_all);
-   if(g_guard_on && (HaltActive() || (dir != 0 && sc >= GuardBlockAddScore) ||
+   if(g_guard_on && (HaltActive() || (dir != 0 && sc >= GuardBlockAddScoreV2) ||
                      (sc == 0 && fu_all + fd_all >= 4)))
       trendTip += "\n判据 " + FeatText();
 
@@ -6188,7 +6205,7 @@ void PanelUpdate(const bool force = false)
       string one = StringFormat("单侧手数上限：多 %.2f / 空 %.2f（上限启动参数固定）｜加仓间隔按笔数：前%d单→%.0f / 之后→%.0f 点（固定不扩距）"
                                 "\n手数档位刹车：%s（欲开≥%.2f手且有单边苗头→逆势侧压回 %.2f 小档摊平，顺势侧不刹）",
                                 g_cap_side[0], g_cap_side[1], IntervalSwitchCount, FixedInterval1, FixedInterval2,
-                                (EnableLotBrakeV2 ? "开" : "关"), BrakeTriggerLot, BrakeSmallLot);
+                                (EnableLotBrakeV3 ? "开" : "关"), BrakeTriggerLot, BrakeSmallLot);
       swTip += "\n" + one;
       swTxt += StringFormat("上限%.2f/%.2f · ", g_cap_side[0], g_cap_side[1]);
    }
@@ -6660,7 +6677,7 @@ int OnInit()
       PrintFormat("止盈：整方向一条线 = 均价 ± (%.0f - %.0f×笔数)，保底 点差+%.0f 点",
                   InitialTpPoints, DecreaseTpPoints, TpMinProfitPoints);
    PrintFormat("大单边预测：%s  逆势停加 %d/10 分 / 逆势停首单 %d/10 分 / 双向停单 %d/10 分（保持 %d 分钟）",
-               (EnableBigTrendGuard ? "开启" : "关闭"), GuardBlockAddScore, GuardBlockFirstScore,
+               (EnableBigTrendGuard ? "开启" : "关闭"), GuardBlockAddScoreV2, GuardBlockFirstScoreV2,
                GuardStopAllScoreV3, GuardStopAllMinutes);
    PrintFormat("急停快线：%s（A 三根推进≥2.0×ATR 且拉伸≥2.0×ATR 同向 / B 三根推进≥1.5×ATR 且连续≥%d 根同向收盘；命中任一即双向停单）",
                (GuardFastStop ? "开" : "关"), ConsecutiveCloses);

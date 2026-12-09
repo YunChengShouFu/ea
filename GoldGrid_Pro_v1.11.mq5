@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.228"
-#property description "双向网格：38档手数阶梯 + 100/150点间隔 + 统一止盈线 + 大单边预测停单 + v1.228全单过闸+深水默认开+删11单限制/补仓按钮"
+#property version   "1.244"
+#property description "双向网格：38档手数阶梯 + 前15单100点/之后150点间隔 + 统一止盈线 + 大单边预测停单 + v1.244快线降档/间隔按笔数/删深水补丁/趋势闸恒开"
 
 #include <Trade\Trade.mqh>
 
@@ -22,7 +22,7 @@ input int    MaxPositionsPerSide = 40;           // 单边最大笔数
 input int    L2MaxCount          = 0;            // 第二层：单边笔数上限（0=不限）
 // v1.201：二层独立的 M5 动量预测(L2UseHaltDir/L2DirBars/L2DirDispAtr)已删除——二层改走一层全套趋势闸
 input double L2GapPoints         = 100.0;        // 第二层：固定加仓间隔（点）
-input int    FastStopMinScore    = 50;           // M15直冲急停：最低总分 0-100（50=5/10，0=不校验）
+input int    FastStopMinScoreV2    = 30;           // M15直冲急停：最低总分 0-100（30=3/10；v1.244由50降30=快线早一档M15放行；0=不校验；加V2强制刷新图表旧值）
 // --- 实时强信号升分：收盘判据滞后时，把回撤转向/慢趋势/秒级急冲/实时直冲的幅度折算进大单边评分 ---
 // 只升分数不动方向，封顶 RealtimeBoostCap 分（默认6；v1.218 起停单线恢复7，升到6只停逆势侧、不双向停）
 input bool   EnableRealtimeBoost  = true;         // 实时强信号升分（默认开）：强行情不再只判 2-3 分
@@ -30,7 +30,6 @@ input int    RealtimeBoostCap     = 6;            // 升分封顶（≤6 只停�
 input double RtBoostAddAtr        = 2.0;          // 实时强度≥该×ATR → 至少 5 分（停逆势加仓）
 input double RtBoostFirstAtr      = 3.0;          // 实时强度≥该×ATR → 至少 6 分（停逆势首单+加仓）
 input double ThEffFloor          = 0.15;         // 趋势健康度：路径效率低于此值按震荡处理，不判趋势
-input double GapAtrCap           = 2.0;          // 加仓间隔的ATR倍数上限（0=不限；2.0=最多基准2倍）
 
 input group "===== 手数阶梯（对齐参考EA 38档） ====="
 input string CustomLotsList     = "0.01,0.01,0.01,0.01,0.01,0.01,0.02,0.02,0.02,0.02,0.05,0.05,0.06,0.06,0.07,0.07,0.08,0.08,0.09,0.1,0.15,0.19,0.23,0.26,0.29,0.3,0.35,0.4,0.5,0.6,0.7,0.8,0.9,1.0,1.0,1.0,1.0,1.0"; // 逐笔手数列表（第1笔取第1个）
@@ -38,24 +37,17 @@ input double MaxLotsPerSideV2     = 0.4;           // 单边累计手数上限�
 input double MaxOrderLots       = 0.2;           // 单笔手数上限
 
 input group "===== 加仓间隔 ====="
-// v1.234：间隔改为「按下一笔手数」分档，不再按笔数（StageSwitchCount 作废）
-input int    StageSwitchCount   = 15;            // 【已作废 v1.234】原前 N 笔用间隔①/其后间隔②，现按手数分档
-input double FixedInterval1     = 100.0;         // 0.01 手档的加仓间隔（点）
-input double FixedInterval2     = 150.0;         // 0.02 手档的加仓间隔（点）
-input double FixedInterval3     = 200.0;         // v1.234：≥0.05 手档的加仓间隔（点，之后所有档位都用它）
-input bool   EnableATRSpacing   = false;         // ATR 放大间隔（粗粒度开关，一般用下面的自适应）
-input double ATRSpacingThreshold = 5.5;          // H1 ATR 超过该值（价格）触发放大
-input double ATRSpacingMultiplier = 1.5;         // 放大倍数
+// v1.242：间隔改回「按笔数」分档：每侧前 IntervalSwitchCount 单用 FixedInterval1，之后一律 FixedInterval2。
+// 原来的按手数分档作废，FixedInterval3(200 点) 已删除；手数阶梯照旧爬升，只是不再决定间隔。
+input int    IntervalSwitchCount = 15;           // 前多少单用 100 点档（默认15；从下一单起用 150 点档）
+input double FixedInterval1     = 100.0;         // 前 N 单的加仓间隔（点）
+input double FixedInterval2     = 150.0;         // 第 N+1 单起的加仓间隔（点）
 // --- 波动自适应：间隔与止盈同倍数放大。100 点间隔遇上 H1 ATR=$21 的行情，一根 K 线就走穿 20 层 ---
 input bool   EnableAtrAdaptive  = false;         // 间隔/止盈按 H1 ATR 自适应放大（默认关＝对齐参考EA固定间隔）
 input double AtrAdaptRef        = 8.0;           // 基准波动：H1 ATR=该值（价格）时用原始间隔/止盈
 input double AtrAdaptMinMult    = 1.0;           // 最小倍数（波动小时不缩小，避免变成日内高频）
 input double AtrAdaptMaxMult    = 3.5;           // 最大倍数（波动极端时封顶）
 // --- 逆势越深、间隔越宽：防止一根单边行情里「涨一下就加一笔大手数」，越加越套 ---
-input bool   ExpandSpacingWhenDeep = false;      // 深水扩距的启动默认值：false=挂上默认关（面板按钮随时开）
-input bool   AutoExpandOnTrend     = false;        // 判出单边自动开扩距、退回震荡自动关回（默认关＝对齐参考EA固定间隔）
-input double DeepAdverseStartPoints = 200.0;     // 浮亏（自均价，点）超过该值开始放大
-input double DeepAdverseMaxMult     = 3.0;       // 最大放大倍数（200→2倍，400→3倍封顶）
 
 input group "===== 止盈（默认整方向统一止盈线 / 可切逐单独立） ====="
 input double InitialTpPoints    = 100.0;         // 第1笔止盈点数
@@ -82,7 +74,6 @@ input int    GuardConflictMinFeat = 5;           // 冲突急停：单向判据�
 input int    GuardConflictMaxScore= 3;           // 冲突急停：净分 ≤ 该值
 input int    GuardMaxRenew        = 18;          // 续期上限（每次 10 分钟），到顶强制解除，防止无限停
 input int    GuardStopAllMinutes  = 30;          // 停单保持分钟（分数一直高就自动续期）
-input int    FreePassMaxCountV2     = 11;          // 放行期：该侧持仓 ≤ 此笔数时，跳过全部行情拦截（分数/急停/趋势阀门全放行）；各侧独立算；0=关闭此功能始终拦截（v1.216：由12改11，少放一单）
 input double HaltRetraceAtr       = 1.0;         // 价格从停单期极值回撤该倍数 ATR → 视为单边结束，立即解除
 input int    HaltExitConfirmSec    = 120;         // 预测已无涨跌后，还需连续平静该秒数才退回震荡（0=立即放行）
 // --- 单边结束后的「补仓窗口」：停单期间逆势侧没加上，单边一结束就按当前手数继续补齐，不用等价格回到老间隔 ---
@@ -95,12 +86,9 @@ input bool   CatchUpIgnoreScore   = false;       // 补仓窗口内忽略「分�
 input bool   CatchUpRespectGuard  = true;        // 补仓也遵守「逆势禁令」（推荐开；关掉回到老行为）
 input int    CatchUpCooldownMinutes = 60;        // 补仓窗口用完后冷却（分钟）：这段时间内不再补，回到正常间隔
 // --- 手动补仓按钮：点一次补一笔，完全绕过行情拦截，只守硬上限（手数/笔数/保证金） ---
-input double ManualCatchLots       = 0.02;        // 手动补仓每次固定手数（不跟阶梯爬升）
-input int    ManualCatchMaxPerClick = 1;          // 每点一次补几笔（默认1；>1 时一次点击连补多笔，仍逐笔守硬上限）
 // --- 顺势链：逆势被套 → 顺势方向铺一条「手数递减」的单链（按钮手动 / 自动两种启动方式） ---
 input int    TrendTpPoints         = 150;         // 顺势链每笔固定止盈点数（逐单独立挂TP；0=不挂）
 input int    TrendTrailStopPoints  = 200;         // 顺势链回撤保护：价格从链内极值回撤该点数 → 全平剩余链单（0=关闭保护）
-input bool   TrendChainAuto        = true;        // 顺势链自动模式启动默认值（默认自动开）；运行时可用面板「顺势自动」按钮随时切换
 input int    TrendChainMaxOrders   = 8;           // 顺势链最多铺几笔（手数序列用完也提前结束；0=不限）
 input int    TrendChainMinScore    = 6;           // 顺势链启动最低大单边分数（6=实时升分后只停逆势首单+加仓档；7=要等到双向停单才起链）
 // --- v1.189 顺势链两项加固：方向确认 + 回撤保护只在浮盈时武装（解决假信号起链后亏损全平） ---
@@ -108,7 +96,6 @@ input int    TrendChainConfirmSec  = 60;          // 起链方向确认：评分
 input bool   TrailArmOnlyInProfit  = true;        // 回撤保护只在链整体浮盈时才武装（默认开：浮亏时冻结极值不触发回撤全平，让链有机会等TP）
 input double ChainMaxLossMoney     = 100.0;       // 单链整体浮亏硬上限（账户货币单位：美分账户100=100美分=$1；0=关闭兜底）
 // --- v1.183 大单边急停追势单：急停确认那一刻顺势下一笔轻仓长目标单（独立通道★追，不碰网格/顺势链/深水） ---
-input bool   HaltPriorityOverFreePass = true;     // 单边优先：大单边急停生效时压过11单放行，禁逆势开仓（默认开；面板可切）
 input bool   EnableRushOnHalt      = true;        // 追势单总开关（默认开；大单边急停触发且方向明确时下1笔）
 input double RushLots              = 0.1;         // 追势单固定手数（美分账户 0.1 手=0.1 盎司）
 input int    RushTpPoints          = 100;         // 追势单止盈点数（100点=$1 波动，0.1手盈利=$0.1=10美分；不加止损）
@@ -119,17 +106,6 @@ input int    RushMinScore          = 6;           // v1.191 追势单评分底�
 input group "===== 今日已落袋（面板首行） ====="
 input int    TodayCutHour          = 7;            // 切日时刻（北京时间几点，默认7=DPrime 美区0点冬令时口径；夏令时改6）
 input double TodayPnlScaleV2       = 1.0;          // v1.210 今日倍率：实测成交单原始值已是美分，固定 1（改名强制刷新，旧 TodayPnlScale=100 作废，会把 468.41 放大成 46841）
-// --- 深水区回调补丁：极端单边（涨跌≥100美元）时用极轻仓、极大间隔逆势接单，赌均值回归；独立通道，不碰网格/顺势链 ---
-input bool   EnableDeepPatchV2     = true;        // 深水回调补丁总开关（v1.228：V2后缀重置图表旧值，默认开；面板「深水补丁」按钮可切）
-input double DeepStartUSD          = 100.0;       // 起手门槛：价格从该侧最后一笔网格单逆行多少美元，开第1笔（默认100美元）
-input double DeepStepUSD           = 50.0;        // 加仓间隔：之后每再逆行多少美元加1笔（默认50美元）
-input double DeepLot               = 0.1;         // 深水单固定手数（默认0.1手；不跟网格阶梯，不受单边手数上限约束）
-input int    DeepMaxOrders         = 8;           // 单侧最多几笔深水单（0=不限；默认8笔=0.8手，防无限马丁）
-input double DeepAvgTpUSD          = 0.0;         // 均价止盈：深水单每手浮盈达多少美元 → 整批平（默认0=关，主用下面的回撤止盈）
-input double DeepRetraceUSD        = 50.0;        // 回撤止盈：浮盈后从该侧极值回撤多少美元 → 整批平（0=关）
-input double DeepStopPct           = 20.0;        // 硬止损：账户总浮亏≥余额该百分比 → 全平深水单并当日熔断（0=关）
-input int    DeepMinScore          = 0;           // 起手需大单边评分≥该值（0=不要求，纯价格驱动；默认0因黄金判据偏弱）
-input int    DeepFlatPauseSec      = 120;         // 趋势方向消失持续该秒数→暂停开新深水单（已有单照常管理；0=不暂停）
 // --- 补仓智能门控：单边结束后不再「一解除就无脑补」，必须三关全过才真补 ---
 input bool   EnableCatchUpSmart   = true;        // 补仓智能门控（推荐开：避免单边一结束就盲目补仓）
 input double CatchUpGapAtr        = 0.6;         // 关1 真缺口：停单极值偏离逆势最后一笔 ≥该倍数×ATR（没跳过档位就不补）
@@ -142,21 +118,20 @@ input double AdverseLockReleaseScore = 4.0;      // 硬锁提前解锁：分数�
 input int    AdverseLockReleaseSec = 60;         // 硬锁提前解锁：分数低于解锁线需持续平静的秒数（默认60）
 input int    AdverseLockMinHoldSec = 180;        // 最短锁定期：上锁后至少锁满这些秒才允许提前解锁（默认180=3分钟；0=不设最短期）
 input bool   AdverseLockRequireScore = false;    // 硬锁是否要求评分门槛（默认false=不看分数，方向明确+超11笔就锁；true=回到旧的≥6分门槛）
-input double AdverseLockFreePassV2  = 11.0;        // 该侧笔数 > 此值才上锁（默认11，与11单放行一致；≤此值仍放行；v1.216 由12改11）
 input int    AdverseLockManualReleaseMin = 5;      // v1.222 面板「解锁硬锁」手动解除后的不重锁冷却分钟（默认5；解后该时段内不自动重锁，其他风控闸照常）
 input double AdxStrongLevel       = 30.0;        // 判据1：H1 ADX 强度
 input double DiSeparationMin      = 6.0;         // 判据1：H1 DI+/- 最小间距
 input double DeviationAtrMult     = 2.5;         // 判据2：偏离 H1 EMA55 的 ATR 倍数
-input double ImpulseAtrMult       = 1.5;         // 判据3：连续N根 H1 累计推进的 ATR 倍数
+input double ImpulseAtrMult       = 1.5;         // 判据3：连续N根 M15 累计推进的 ATR 倍数（代码实际用 M15，旧注释写 H1 已更正）
 input int    ImpulseBars          = 3;           // 判据3：连续根数
 input double AdxStrongM15         = 25.0;        // 判据4：M15 ADX 强度
-input int    ConsecutiveCloses    = 4;           // 判据6：H1 连续同向收盘根数
+input int    ConsecutiveCloses    = 4;           // 判据6：M15 连续同向收盘根数（代码实际用 M15，旧注释写 H1 已更正）
 input double H4SlopeAtrMult       = 0.30;        // 判据5：H4 EMA50 斜率（ATR 倍数）
 input int    DonchianBars         = 20;          // 判据8：突破最近N根 H1 极值
 input double AtrExpandMult        = 1.50;        // 判据7：ATR(5) ≥ 该倍数 × ATR(20)
 input int    GrindBars            = 8;           // 判据11：低回撤推进回看的 H1 根数
 input double GrindDispStep        = 1.5;         // 判据11：每满该倍数 ATR 净推进计 1 分（上限3分）
-input double FastNowAtrMult       = 1.5;         // 急停C/方向直判：现价相对 2 根 M15 前开盘价推进 ≥该倍数 ATR → 立即急停且方向以它为准
+input double FastNowAtrMultV2       = 1.2;         // 急停C/方向直判：现价相对 2 根 M15 前开盘价推进 ≥该倍数 ATR → 立即急停且方向以它为准（v1.244由1.5降1.2；加V2强制刷新图表旧值）
 // --- 峰值回撤转向：专治判据12固定老基准导致的方向锁死（涨完转跌仍显示上涨）---
 input bool   EnableReversal       = true;         // 峰值回撤转向：现价从近期高点回撤够多 → 立即翻方向并停逆势侧加仓
 input int    ReversalLookBarsV2     = 5;            // 回看 M15 根数（高低点窗口；v1.218 由8改5=75分钟，缩短窗口让高低点更贴近现价、方向翻得更快）
@@ -166,7 +141,7 @@ input int    CtBanRevConfirmSec   = 20;          // 逆势禁令回调解锁：�
 input bool   EnableFastBurst       = true;        // 秒级急冲预判（提前拦逆势加仓+提前急停）
 input int    FastBurstSec          = 10;          // 回看窗口秒数（近 N 秒净推进，越短越灵敏）
 input double FastBurstAtrMult      = 0.35;        // 净推进≥该倍数×M15ATR → 拦逆势侧加仓（先别加，防挂树）
-input double FastBurstStopMult     = 0.55;        // 净推进≥该倍数×M15ATR → 直接急停（kind=1，只停逆势侧）
+input double FastBurstStopMultV2     = 0.45;        // 净推进≥该倍数×M15ATR → 直接急停（kind=1，只停逆势侧；v1.244由0.55降0.45；加V2强制刷新图表旧值）
 // 横盘快速放行：价格一平静就立刻清掉「急跌/转跌/单边方向」状态、恢复双向下单（秒级判定，不等K线收盘）
 input bool   EnableStallClear      = true;        // 横盘快速放行（秒级判定，平静即放行，推荐开）
 input int    StallSeconds          = 120;         // 秒级平静回看窗口：近 N 秒高低振幅收窄视为横盘（默认120秒）
@@ -184,8 +159,8 @@ input int    ExRevMin             = 4;           // ≥4：解除旧趋势（禁
 input double ExRevRelaxMult       = 0.6;         // 反转确认回撤门槛放宽倍数（×ReversalAtrMultV2）
 input bool   EnableTrendState     = true;        // 五级趋势状态机 S0~S4（统一调度，不再一组分数定所有事）
 input int    TsmDemoteSec         = 30;          // 降级需连续低于当前状态 N 秒（防来回抖）
-input double TsmCtGapMult         = 1.5;         // S1：逆势加仓间隔放大倍数（降低权限而非全禁）
-input double TsmAddGapMult        = 1.5;         // S3：顺势加仓接近上限时的限速倍数
+// v1.243：扩距/间隔放大已整体删除——S1 逆势 ×TsmCtGapMult、S3 顺势 ×TsmAddGapMult 两个倍数作废。
+// 加仓间隔严格按「前15单100点、之后150点」执行，不再被状态机放大。
 input double TsmTrendMaxLots      = 0.50;        // S3：顺势侧最大总手数（0=不限）
 input int    TsmTrendMaxCount     = 10;          // S3：顺势侧最大持仓笔数（0=不限）
 
@@ -288,7 +263,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.237"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.244"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -325,16 +300,15 @@ double   g_cap_side[2] = {0, 0};           // 多/空侧各自的手数上限（
 bool     g_trail_side[2] = {false, false}; // 逐单追踪止盈开关（多/空侧独立，面板按钮切换，重挂后回到关）
 int      g_panel_right_px = 0;        // 面板右边界像素（止盈线到此为止，绝不钻到面板下面）
 int      g_panel_left_px  = 0;        // 面板左边界像素（面板在右侧时，止盈线右端退到这里）
-// === 面板功能开关（v1.161起）：5个趋势判据默认开，逆势禁令保持自动挡（超11笔启用/回调确认放开），可点按钮切换 ===
-bool     g_ctban_on   = true;          // 逆势禁令总开关（面板按钮）：v1.227起默认开（回调不解锁，严格禁逆势）；开=慢趋势/健康度/预警/衰竭旧向/状态机逆势禁令生效
-bool     g_tw_on      = true;          // 趋势预警开关（面板按钮）：默认开；开=趋势预警器生效
-bool     g_tsm_on     = true;          // 趋势状态机开关（面板按钮）：默认开；开=S1~S4 分级限制生效
-bool     g_big_on     = true;          // 大单边预测开关（面板按钮）：默认开；开=十判据/停单/逆势拦截生效
-bool     g_slow_on    = true;          // 慢趋势闸门开关（面板按钮）：默认开；开=M15 累计位移判据参与
+// === 趋势风控（v1.238）：5道闸门恒开，面板按钮已移除，风控逻辑全部保留 ===
+const bool g_ctban_on  = true;         // 逆势禁令：恒开（回调不解锁，严格禁逆势）；慢趋势/健康度/预警/衰竭旧向/状态机逆势禁令全部生效
+const bool g_tw_on     = true;         // 趋势预警：恒开；M5 五信号抢跑器生效
+const bool g_tsm_on    = true;         // 趋势状态机：恒开；S1~S4 分级限制生效
+const bool g_big_on    = true;         // 大单边预测：恒开；十判据/停单/逆势拦截生效
+const bool g_slow_on   = true;         // 慢趋势闸门：恒开；M15 累计位移判据参与
 bool     g_th_on      = true;          // 趋势健康度开关（面板按钮）：默认开；开=结构健康判据参与
 bool     g_ex_on      = true;          // 趋势衰竭开关（面板按钮）：默认开；开=五级衰竭判据参与
 bool     g_l2_on      = false;         // v1.229 第二层功能软禁用：按钮与点击分支已删，无任何赋值点→恒 false，全部单走一层统一网格（二层分支保留但不可达）
-bool     g_freepass_limit_on = true;   // v1.228 废弃：11单限制概念已删除，全单过闸。变量恒 true 仅为兼容残留引用，勿再切换
 bool     g_haltpri_on = true;          // v1.228 废弃恒开：单边优先按钮已删（放行期取消后无意义）；急停禁逆势仍由 HaltBlocksSide 执行
 bool     g_detail_folded = true;       // v1.199 明细折叠（面板按钮 GP_BN35）：默认折叠=隐藏开关/风控两段明细；点按钮展开。只折文字不折按钮
 bool     g_diag_hidden  = false;       // v1.213 红框趋势诊断明细隐藏（面板按钮 GP_BN36）：默认 false=展示秒级预判/回撤转向/趋势预警/趋势状态机；点按钮隐藏。只折文字不折按钮
@@ -367,19 +341,6 @@ int      g_tc_auto_dir  = 0;          // 自动模式已为哪个方向起过链
 // v1.183 追势单：北京时间每日计数写进终端全局变量，重挂 EA / 换图表都不清零（同一终端内）
 string   g_rush_gv_cnt  = "";         // 当日已开笔数的全局变量名
 string   g_rush_gv_day  = "";         // 该计数对应北京时间日的全局变量名
-// v1.203 今日已落袋余额基线（v1.205 起弃用，改今日成交单汇总；变量保留仅为兼容不再读取）
-string   g_today_gv_day = "";         // 已弃用：余额基线对应的北京时间日的全局变量名
-string   g_today_gv_bal = "";         // 已弃用：今日起始余额全局变量名
-// === 深水区回调补丁状态（独立第三通道） ===
-bool     g_deep_on       = true;      // 运行时开关（v1.228 默认开；OnInit 取 EnableDeepPatchV2，面板按钮可切）
-double   g_deep_anchor[2] = {0, 0};   // 各侧锚点价：初次起手时该侧最后一笔网格单开仓价
-double   g_deep_next[2]   = {0, 0};   // 各侧下一笔触发价（不利方向；美元口径直接比价格）
-int      g_deep_cnt[2]    = {0, 0};   // 各侧已开深水笔数
-double   g_deep_peak[2]   = {0, 0};   // 各侧浮盈阶段记录的极值价（多侧最高Bid/空侧最低Ask），回撤止盈用
-bool     g_deep_was_profit[2] = {false, false}; // 该侧深水单是否曾进入整体浮盈（回撤止盈只认浮盈后回落）
-bool     g_deep_exit_tick[2]  = {false, false}; // 本 tick 刚止盈平仓的侧：当 tick 不再起手，防"平掉立刻又开"
-datetime g_deep_flat_since   = 0;     // 大单边方向消失的起算时刻（持续 DeepFlatPauseSec 秒才暂停开新单）
-long     g_deep_stop_day  = 0;        // 硬止损熔断当天（TimeCurrent 按日取整），当天不再启动任何深水单
 // v1.182：移除折叠/分页/详情抽屉状态，面板固定全展开、按钮全显示
 bool     g_guard_on   = true;         // 面板可切守卫
 datetime g_guard_log_t[2];            // 每个方向最近一次「守卫拦单」日志时刻（限频用）
@@ -397,9 +358,6 @@ int      g_halt_feat  = 0;            // 冲突急停触发时的单向判据数
 double   g_halt_extreme = 0.0;        // 停单期间的极值价（多停=最高 Bid，空停=最低 Bid）
 datetime g_halt_quiet_from = 0;      // 「已无涨跌」起算时刻；连续满 HaltExitConfirmSec 秒才解除停单（0=未在确认）
 datetime g_halt_manual  = 0;          // 手动解除后的 20 分钟全放行保护期截止
-// v1.232：扩距功能已删除——g_expand_deep 恒 false（无赋值点），IntervalForSide 恒返回基础间隔
-bool     g_expand_deep = false;
-bool     g_expand_auto = false;        // v1.232 扩距自动链路已废，保留变量仅为兼容残留引用
 // 单边解除后的补仓窗口（逐侧）：停单期间逆势侧被拦住加仓，单边一结束就按当前手数继续补
 datetime g_catch_until[2];
 int      g_catch_left[2];
@@ -479,7 +437,7 @@ bool     g_selfcheck_done = false;
 datetime g_sc_t   = 0;
 int      g_sc_val = 0;
 int      g_sc_dir = 0;
-int      g_sc_raw = 0;   // 纯收盘判据原始分（不含实时升分）：急停闸 FastStopMinScore 专用，防止升分误复活双向停单
+int      g_sc_raw = 0;   // 纯收盘判据原始分（不含实时升分）：急停闸 FastStopMinScoreV2 专用，防止升分误复活双向停单
 // v1.224 B 语义收口：唯一权威趋势方向。每 tick 由 ResolveTrendDirection() 裁决一次，
 // 所有「判当前是否逆势」的闸统一读它；各 Compute* 的 g_xxx_dir 降级为证据/快照，仅供面板与评分燃料。
 int      g_trend_dir = 0;
@@ -1315,66 +1273,6 @@ void UpdateSideTP(const int side)
    }
 }
 
-//------------------------------------------------------------------
-// 面板「止盈摊平」：一键把多/空两侧【全部持仓】强行拉回各自统一止盈线。
-// 线径刻意与每 tick 的 UpdateSideTP 完全一致（SideTpPrice，网格单口径）——
-// 否则普通单会在下一 tick 被自动重挂改回原线，摊平就不持久。
-// 与 UpdateSideTP 的唯一区别：这里【不跳过链单】，把★顺链单也摊平到同一条线。
-// 链单摊平后每 tick 的 UpdateLayerTP 仍跳过它，所以摊平结果能一直保持。
-// 遵守 broker stops level：目标价穿过现价的一侧跳过，交给防火墙市价落袋。
-// 只改 TP 不碰 SL/手数，不动持仓、不影响开单节奏。
-//------------------------------------------------------------------
-void FlattenAllTP()
-{
-   long stops = SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL);
-   double min_dist = (double)stops * _Point;
-   if(min_dist < _Point * 2.0) min_dist = _Point * 2.0;
-
-   int n_buy = 0, n_sell = 0, skip_buy = 0, skip_sell = 0;
-   double tp_buy = 0.0, tp_sell = 0.0;
-
-   for(int s = 0; s < 2; s++)
-   {
-      int side = (s == 0) ? SIDE_BUY : SIDE_SELL;
-
-      // 统一止盈线的线径：与 UpdateSideTP/UpdateLayerTP 完全同口径，保证摊平持久
-      double dummy = 0.0;
-      double tp = NormalizeDouble(SideTpPrice(side, dummy, GL()), _Digits);
-      if(tp <= 0.0) continue;
-
-      // 目标价已穿过现价（该侧均价已达标）：跳过，交给防火墙市价落袋，不强挂
-      if(side == SIDE_BUY  && tp < Bid()  + min_dist) { skip_buy++;  continue; }
-      if(side == SIDE_SELL && tp > Ask()  - min_dist) { skip_sell++; continue; }
-
-      int changed = 0;
-      for(int i = PositionsTotal() - 1; i >= 0; i--)
-      {
-         ulong t = PositionGetTicket(i);
-         if(t == 0 || !IsMine(t)) continue;
-         if(IsDeepTicket(t) || IsRushTicket(t)) continue;                       // 深水单独立出场，不摊平到网格止盈线
-         if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
-         if(MathAbs(PositionGetDouble(POSITION_TP) - tp) <= _Point * 0.5) { changed++; continue; }
-         if(!trade.PositionModify(t, 0.0, tp))
-         {
-            static datetime last_warn[2] = {0, 0};
-            if(TimeCurrent() - last_warn[s] >= 30)
-            {
-               last_warn[s] = TimeCurrent();
-               PrintFormat("【止盈摊平】%s改写失败 ticket=%I64u tp=%.*f ret=%d %s",
-                           (side == SIDE_BUY ? "多" : "空"), t, _Digits, tp,
-                           trade.ResultRetcode(), trade.ResultRetcodeDescription());
-            }
-         }
-         else changed++;
-      }
-      if(s == 0) { n_buy  = changed; tp_buy  = tp; }
-      else       { n_sell = changed; tp_sell = tp; }
-   }
-
-   PrintFormat("【止盈摊平】多侧 %d 笔→TP=%.*f，空侧 %d 笔→TP=%.*f（含链单全部拉平；跳过 %d/%d 侧因均价已达标）",
-               n_buy, _Digits, tp_buy, n_sell, _Digits, tp_sell, skip_buy, skip_sell);
-}
-
 // v1.194 自动对冲开关（默认关，面板按钮点击切换）：纯每次 tick 扫描，不设冷却
 bool g_hedge_auto[2] = {false, false};   // [SIDE_BUY]=多, [SIDE_SELL]=空
 
@@ -1579,42 +1477,15 @@ double NextLot(const int side, const int count, const int layer = 0)
    return NormalizeLots(lots);
 }
 
-double IntervalFor(const int count)
-{
-   double base = (count < StageSwitchCount) ? FixedInterval1 : FixedInterval2;
-   if(EnableATRSpacing)
-   {
-      double atr = BufValue(g_h_atr, 0, 0);
-      if(atr > 0.0 && atr >= ATRSpacingThreshold) base *= ATRSpacingMultiplier;
-   }
-   double m = AtrAdaptMult();                  // 波动自适应：ATR 越大间隔越宽
-   if(GapAtrCap > 0.0 && m > GapAtrCap) m = GapAtrCap;   // 上限：震荡里别把间隔撑到几百点
-   base *= m;
-   return base;
-}
-
-// 该侧当前逆势有多深（点）：多单=均价-现价，空单=现价-均价，正数才是浮亏
-double AdversePoints(const int side)
-{
-   int cnt = CountL(side, GL());
-   if(cnt <= 0) return 0.0;
-   double avg = AvgL(side, GL());
-   double px  = (side == SIDE_BUY ? Bid() : Ask());
-   double d   = (side == SIDE_BUY ? (avg - px) : (px - avg)) / _Point;
-   return MathMax(0.0, d);
-}
-
-// v1.234：加仓间隔改为「按下一笔手数」分档，不再按笔数（StageSwitchCount 作废）：
-//   0.01 手 → FixedInterval1(100 点)；0.02 手 → FixedInterval2(150 点)；≥0.05 手 → FixedInterval3(200 点，之后所有档位都用)。
-// 纯固定值，不乘 ATR 自适应（与面板「加仓间隔固定不扩距」口径一致；v1.232 扩距已删）。
-// side/count 参数保留免改调用点；下一笔手数由 NextLot 现算。
+// v1.242：加仓间隔改回「按笔数」分档（用户要求），不再按手数：
+//   每侧第 1~IntervalSwitchCount 单（默认15）→ FixedInterval1(100 点)；第 16 单起 → FixedInterval2(150 点)。
+// count 传的是该侧当前层网格持仓笔数：count<15 时准备开的是第 1~15 笔；count>=15 时准备开第 16 笔。
+// 手数阶梯照旧按 NextLot 爬升，只是不再决定间隔；纯固定值，不乘 ATR 自适应（v1.232 扩距已删）。
+// side 参数保留免改调用点。
 double IntervalForSide(const int side, const int count)
 {
-   double nl = NextLot(side, count, GL());
-   if(nl <= 0.0) nl = InitialLots;                // 手数到顶兜底（真正开仓路径此时 next<=0 已 return，不影响下单）
-   if(nl <= 0.01 + 1e-8) return FixedInterval1;   // 0.01 → 100 点
-   if(nl <= 0.02 + 1e-8) return FixedInterval2;   // 0.02 → 150 点
-   return FixedInterval3;                         // ≥0.05 → 200 点
+   if(count < IntervalSwitchCount) return FixedInterval1;   // 前 N 单：100 点
+   return FixedInterval2;                                   // 第 N+1 单起：150 点（原 200 点档已废）
 }
 
 //==================================================================
@@ -1802,227 +1673,6 @@ bool OpenPosition(const int side, const double lots, const string tag)
    return ok;
 }
 
-//==================================================================
-// 手动补仓（面板「补仓1笔」按钮）
-// 点一次 → 往「浮亏金额更深」的一侧补一笔，固定手数、不跟阶梯。
-// 完全绕过行情拦截（大单边急停/趋势闸门/11单规则都不参与），只守硬上限：
-//   终端允许交易 / 单边笔数上限 / 单边手数上限 / 单笔上限 / 可用保证金。
-// 补完立刻刷新该侧统一止盈线（与自动加仓一致）。
-//==================================================================
-void ManualCatchUp()
-{
-   if(!TerminalInfoInteger(TERMINAL_TRADE_ALLOWED))
-   {
-      Print("【手动补仓】算法交易未开（工具栏点绿 / Ctrl+E），未补");
-      return;
-   }
-
-   int nb = CountPositions(SIDE_BUY), ns = CountPositions(SIDE_SELL);
-   if(nb <= 0 && ns <= 0)
-   {
-      Print("【手动补仓】两侧都无持仓，不用补（等网格自己开首单）");
-      return;
-   }
-
-   // 被套侧 = 浮亏金额（含手数权重）更深的一侧；只有一侧有仓就补那一侧
-   int side;
-   if(nb <= 0)      side = SIDE_SELL;
-   else if(ns <= 0) side = SIDE_BUY;
-   else             side = (SideProfitMoney(SIDE_BUY) <= SideProfitMoney(SIDE_SELL)) ? SIDE_BUY : SIDE_SELL;
-
-   double lots = NormalizeLots(ManualCatchLots);
-   if(lots <= 0.0) { Print("【手动补仓】手数不足最小手，未补"); return; }
-   if(MaxOrderLots > 0.0 && lots > MaxOrderLots) lots = NormalizeLots(MaxOrderLots);
-
-   // 硬上限1：单边笔数
-   if(CountPositions(side) >= MaxPositionsPerSide)
-   {
-      PrintFormat("【手动补仓】%s已 %d 笔，到单边笔数上限 %d，未补",
-                  (side == SIDE_BUY ? "多" : "空"), CountPositions(side), MaxPositionsPerSide);
-      return;
-   }
-   // 硬上限2：单边累计手数（触顶向下取整，绝不超过上限）
-   double cap = (side == SIDE_BUY ? g_cap_side[0] : g_cap_side[1]);
-   if(cap > 0.0)
-   {
-      double room = cap - SideLots(side);
-      if(room <= 0.0) { PrintFormat("【手动补仓】%s手数已到上限 %.2f，未补", (side == SIDE_BUY ? "多" : "空"), cap); return; }
-      if(lots > room)
-      {
-         double st = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
-         if(st <= 0.0) st = 0.01;
-         lots = NormalizeLots(MathFloor(room / st + 1e-7) * st);
-         if(lots <= 0.0) { PrintFormat("【手动补仓】%s剩余额度不足最小手，未补", (side == SIDE_BUY ? "多" : "空")); return; }
-      }
-   }
-   // 硬上限3：保证金
-   if(!MarginOK(side, lots)) return;
-
-   int n = MathMax(1, ManualCatchMaxPerClick);
-   for(int k = 0; k < n; k++)
-   {
-      // 逐笔重算硬上限：上一笔可能已把手数/笔数推到顶
-      if(CountPositions(side) >= MaxPositionsPerSide) break;
-      double cp = (side == SIDE_BUY ? g_cap_side[0] : g_cap_side[1]);
-      if(cp > 0.0 && SideLots(side) + lots > cp + 1e-8) break;
-      if(!MarginOK(side, lots)) break;
-
-      string tag = StringFormat("★手补%s%d★", (side == SIDE_BUY ? "多" : "空"), k + 1);
-      if(!OpenPosition(side, lots, tag)) break;
-      UpdateSideTP(side);   // 统一止盈线按新均价重算
-   }
-   PrintFormat("【手动补仓】%s 补 %d 笔 × %.2f 手完成（已跳过全部行情拦截，只守硬上限）",
-               (side == SIDE_BUY ? "多单" : "空单"), n, lots);
-}
-
-//==================================================================
-// 深水区回调补丁（独立第三通道）
-//   涨跌≥DeepStartUSD 时，往逆势侧开极轻仓（0.1手）、极大间隔（50美元）的接单，
-//   赌极端单边后的均值回归。与网格/顺势链完全隔离：不占网格阶梯/手数上限/均价/止盈线。
-//   出场：① 均价止盈（每手浮盈≥DeepAvgTpUSD）② 回撤止盈（浮盈后从极值回撤 DeepRetraceUSD）
-//        ③ 硬止损（账户总浮亏≥余额×DeepStopPct%，全平深水单+当日熔断）
-//   默认关：需用时面板「深水补丁」按钮开启。
-//==================================================================
-int DeepCountSide(const int side)
-{
-   int n = 0;
-   for(int i = PositionsTotal() - 1; i >= 0; i--)
-   {
-      ulong t = PositionGetTicket(i);
-      if(t == 0 || !IsMine(t) || !IsDeepTicket(t)) continue;
-      if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
-      n++;
-   }
-   return n;
-}
-
-int DeepCountAll() { return DeepCountSide(SIDE_BUY) + DeepCountSide(SIDE_SELL); }
-
-// 该侧深水单浮盈金额（含 swap）
-double DeepProfitMoney(const int side)
-{
-   double p = 0.0;
-   for(int i = PositionsTotal() - 1; i >= 0; i--)
-   {
-      ulong t = PositionGetTicket(i);
-      if(t == 0 || !IsMine(t) || !IsDeepTicket(t)) continue;
-      if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
-      p += PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
-   }
-   return p;
-}
-
-double DeepLots(const int side)
-{
-   double v = 0.0;
-   for(int i = PositionsTotal() - 1; i >= 0; i--)
-   {
-      ulong t = PositionGetTicket(i);
-      if(t == 0 || !IsMine(t) || !IsDeepTicket(t)) continue;
-      if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
-      v += PositionGetDouble(POSITION_VOLUME);
-   }
-   return v;
-}
-
-// 该侧最后一笔深水单开仓价（重挂后据此重建锚点/下一触发价）
-double DeepLastOpenPrice(const int side)
-{
-   datetime newest = 0;
-   ulong    best   = 0;
-   double   open   = 0.0;
-   for(int i = PositionsTotal() - 1; i >= 0; i--)
-   {
-      ulong t = PositionGetTicket(i);
-      if(t == 0 || !IsMine(t) || !IsDeepTicket(t)) continue;
-      if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
-      datetime tm = (datetime)PositionGetInteger(POSITION_TIME);
-      if(tm > newest || (tm == newest && t > best))
-      {
-         newest = tm; best = t;
-         open = PositionGetDouble(POSITION_PRICE_OPEN);
-      }
-   }
-   return open;
-}
-
-// 该侧深水单均价（价格口径，美元）。均价止盈用它算价格距离，绕开美分/美元单位问题。
-double DeepAvgPrice(const int side)
-{
-   double lots = 0.0, sum = 0.0;
-   for(int i = PositionsTotal() - 1; i >= 0; i--)
-   {
-      ulong t = PositionGetTicket(i);
-      if(t == 0 || !IsMine(t) || !IsDeepTicket(t)) continue;
-      if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
-      double v = PositionGetDouble(POSITION_VOLUME);
-      lots += v;
-      sum  += PositionGetDouble(POSITION_PRICE_OPEN) * v;
-   }
-   if(lots <= 0.0) return 0.0;
-   return sum / lots;
-}
-
-// 开一笔深水单：无网格TP（出场由本模块统一管），备注★深，过滑点/新闻闸 + 保证金
-bool OpenDeepLot(const int side, const double lots, const int seq)
-{
-   if(SlipPauseBlocks()) return false;
-   if(NewsBlocksOpen())  return false;
-   if(!MarginOK(side, lots)) return false;
-   string tag = StringFormat("★深%s%d★", (side == SIDE_BUY ? "多" : "空"), seq);
-   string cmt = OrderComment + "|" + tag;
-   bool ok = false;
-   double req_price = (side == SIDE_BUY) ? Ask() : Bid();
-   if(side == SIDE_BUY) ok = trade.Buy(lots, _Symbol, 0.0, 0.0, 0.0, cmt);
-   else                 ok = trade.Sell(lots, _Symbol, 0.0, 0.0, 0.0, cmt);
-   if(ok)
-   {
-      RecordSlippage(side, req_price, "深水补丁");
-      PrintFormat("【深水补丁】第%d笔 %s %.2f 手 @%.*f（%s）", seq,
-                  (side == SIDE_BUY ? "开多" : "开空"), lots, _Digits, req_price, cmt);
-   }
-   else
-   {
-      static datetime last_fail = 0;
-      if(TimeCurrent() - last_fail >= 10)
-      {
-         last_fail = TimeCurrent();
-         PrintFormat("【深水补丁】第%d笔下单失败 ret=%d %s", seq,
-                     trade.ResultRetcode(), trade.ResultRetcodeDescription());
-      }
-   }
-   return ok;
-}
-
-// 平掉深水单：only_side=-1 平两侧，否则只平指定侧
-int CloseDeepAll(const string reason, const int only_side = -1)
-{
-   int closed = 0;
-   double profit = 0.0;
-   for(int i = PositionsTotal() - 1; i >= 0; i--)
-   {
-      ulong t = PositionGetTicket(i);
-      if(t == 0 || !IsMine(t) || !IsDeepTicket(t)) continue;
-      int s = ((int)PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY) ? SIDE_BUY : SIDE_SELL;
-      if(only_side >= 0 && s != only_side) continue;
-      profit += PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
-      if(trade.PositionClose(t)) closed++;
-   }
-   if(closed > 0)
-   {
-      PrintFormat("【深水补丁·%s】平掉 %d 笔深水单，盈亏 %.2f", reason, closed, profit);
-      for(int s = 0; s < 2; s++)
-      {
-         if(only_side >= 0 && s != only_side) continue;
-         g_deep_cnt[s] = 0;
-         g_deep_next[s] = 0.0;
-         g_deep_anchor[s] = 0.0;
-         g_deep_peak[s] = 0.0;
-         g_deep_was_profit[s] = false;
-      }
-   }
-   return closed;
-}
 
 //==================================================================
 // 顺势链：从「逆势最后手数」起，沿手数阶梯往回退，铺一条递减手数的顺势单链
@@ -2408,203 +2058,6 @@ void ManageTrendChain()
    g_tc_next_px = (g_tc_side == SIDE_BUY) ? bid : ask;
 }
 
-//==================================================================
-// 深水补丁主逻辑（每 tick）：
-//   ① 账户级硬止损（最高优先）：总浮亏≥余额×DeepStopPct% → 全平深水单 + 当日熔断
-//   ② 每侧出场：均价止盈 / 回撤止盈（只认浮盈后回落）
-//   ③ 每侧起手/加仓：价格从锚点逆行够 DeepStartUSD 起手，之后每 DeepStepUSD 加一笔
-//      锚点 = 该侧最后一笔网格单开仓价；趋势方向消失持续确认 → 暂停开新单（已有单照常出场）
-//==================================================================
-void ManageDeepPatch()
-{
-   // 没有深水单且功能关闭 → 完全不做事（默认态，零开销）
-   if(!g_deep_on && DeepCountAll() == 0) return;
-
-   datetime now = TimeCurrent();
-   double bid = Bid(), ask = Ask();
-   if(bid <= 0.0 || ask <= 0.0) return;
-   long day = (long)(now / 86400);
-
-   // ---- ① 账户级硬止损：全平深水单 + 当日熔断 ----
-   if(DeepStopPct > 0.0 && DeepCountAll() > 0)
-   {
-      double bal = AccountInfoDouble(ACCOUNT_BALANCE);
-      double eq  = AccountInfoDouble(ACCOUNT_EQUITY);
-      if(bal > 0.0 && eq <= bal * (1.0 - DeepStopPct / 100.0))
-      {
-         PrintFormat("【深水补丁·硬止损】账户浮亏 %.0f≥余额 %.0f×%.0f%% → 全平深水单，今日熔断",
-                     bal - eq, bal, DeepStopPct);
-         CloseDeepAll("硬止损当日熔断");
-         g_deep_stop_day = day;
-         return;
-      }
-   }
-   // 熔断当天：出场照常（防平仓失败残留的单无人管理），只在下面开仓处拦截
-   bool fused_today = (g_deep_stop_day == day);
-
-   // ---- 趋势方向（BigTrendScore 实时方向）与「消失持续确认」----
-   int dir = 0;
-   BigTrendScore(dir);
-   bool dir_gone = (dir == 0);
-   if(dir_gone)
-   {
-      if(g_deep_flat_since == 0) g_deep_flat_since = now;
-   }
-   else g_deep_flat_since = 0;
-   bool pause_new = (DeepFlatPauseSec > 0 && g_deep_flat_since > 0 &&
-                     now - g_deep_flat_since >= DeepFlatPauseSec);
-
-   // ---- ② 每侧出场 ----
-   for(int s = 0; s < 2; s++)
-   {
-      g_deep_exit_tick[s] = false;                 // 每 tick 先清，平仓时才置位
-      int cnt = DeepCountSide(s);
-      g_deep_cnt[s] = cnt;
-      if(cnt <= 0)
-      {
-         g_deep_was_profit[s] = false;
-         g_deep_peak[s] = 0.0;
-         g_deep_anchor[s] = 0.0;
-         g_deep_next[s] = 0.0;
-         continue;
-      }
-      // 重挂恢复：有存量深水单但锚点丢失 → 从最后一笔深水价重建锚点与下一触发价，
-      // 避免把已有深水单当"首次起手"、在原地按 DeepStartUSD 重复加仓。
-      if(g_deep_anchor[s] <= 0.0)
-      {
-         double last_deep = DeepLastOpenPrice(s);
-         if(last_deep > 0.0)
-         {
-            double step_sign = (s == SIDE_BUY) ? -1.0 : 1.0;
-            g_deep_anchor[s] = last_deep;                       // 锚点=最后一笔深水价 → need=Step
-            g_deep_next[s]   = last_deep + step_sign * DeepStepUSD;  // 下一笔在最后一笔±Step
-            PrintFormat("【深水补丁】重挂恢复：%s侧已有 %d 笔存量，锚点重建 %.*f，下一触发 %.*f",
-                        (s == SIDE_BUY ? "多" : "空"), cnt, _Digits, g_deep_anchor[s], _Digits, g_deep_next[s]);
-         }
-      }
-      double lots = DeepLots(s);
-      double money = DeepProfitMoney(s);
-
-      // 该侧有利方向的价格极值：多单取最高Bid，空单取最低Ask（初始为0，首帧建立）
-      double px = (s == SIDE_BUY) ? bid : ask;
-      if(s == SIDE_BUY)
-      {
-         if(g_deep_peak[s] <= 0.0 || px > g_deep_peak[s]) g_deep_peak[s] = px;
-      }
-      else
-      {
-         if(g_deep_peak[s] <= 0.0 || px < g_deep_peak[s]) g_deep_peak[s] = px;
-      }
-      if(money > 0.0) g_deep_was_profit[s] = true;
-
-      bool exit = false;
-      string why = "";
-      // 均价止盈（可选）：价格从深水均价朝有利方向走够 DeepAvgTpUSD 美元。
-      // 用价格距离而非 POSITION_PROFIT —— 后者是账户货币（美分账户会差100倍）。
-      if(DeepAvgTpUSD > 0.0)
-      {
-         double davg = DeepAvgPrice(s);
-         if(davg > 0.0)
-         {
-            double fav = (s == SIDE_BUY) ? (bid - davg) : (davg - ask);   // 有利方向价格距离（美元）
-            if(fav >= DeepAvgTpUSD)
-            {
-               exit = true;
-               why = StringFormat("均价止盈（价格距均价 %.2f≥%.2f美元）", fav, DeepAvgTpUSD);
-            }
-         }
-      }
-      // 回撤止盈：只在曾浮盈后，从有利极值回撤够 DeepRetraceUSD
-      if(!exit && DeepRetraceUSD > 0.0 && g_deep_was_profit[s] && g_deep_peak[s] > 0.0)
-      {
-         double retrace = (s == SIDE_BUY) ? (g_deep_peak[s] - bid) : (ask - g_deep_peak[s]);
-         if(retrace >= DeepRetraceUSD)
-         {
-            exit = true;
-            why = StringFormat("回撤止盈（极值 %.*f 回撤 %.2f≥%.2f美元）",
-                               _Digits, g_deep_peak[s], retrace, DeepRetraceUSD);
-         }
-      }
-      if(exit)
-      {
-         PrintFormat("【深水补丁】%s侧 %d 笔 %.2f 手，%s → 整批平",
-                     (s == SIDE_BUY ? "多" : "空"), cnt, lots, why);
-         CloseDeepAll(why, s);
-         g_deep_exit_tick[s] = true;               // 本 tick 不再起手，防平掉立刻又开
-      }
-   }
-
-   // ---- ③ 开新单：功能关 / 方向闸 ----
-   // 趋势消失 pause_new 只暂停「加仓」，不拦「首次起手」：
-   // 起手靠纯价格（涨跌 DeepStartUSD）触发，本身就是极端单边确认；黄金趋势判据偏弱，
-   // 拿它拦起手会让补丁形同虚设。趋势判据只用于「单边缓和后不再继续加深仓位」。
-   if(!g_deep_on) return;
-   if(fused_today) return;                         // 今日硬止损熔断：不再开新深水单
-   if(pause_new)
-   {
-      static datetime last_pause = 0;
-      if(now - last_pause >= 60)
-      {
-         last_pause = now;
-         PrintFormat("【深水补丁】大单边方向消失已持续 %d 秒 → 暂停深水单加仓（首次起手仍按价格触发，已有单照常出场）",
-                     (int)(now - g_deep_flat_since));
-      }
-   }
-   if(DeepMinScore > 0)
-   {
-      int d2 = 0;
-      int sc = BigTrendScore(d2);
-      if(d2 == 0 || sc < DeepMinScore) return;
-   }
-   if(!TerminalInfoInteger(TERMINAL_TRADE_ALLOWED)) return;
-
-   double lots = NormalizeLots(DeepLot);
-   if(lots <= 0.0) return;
-
-   // 逐侧起手/加仓：锚点=该侧最后一笔网格单开仓价，起手后固定不再变
-   for(int s = 0; s < 2; s++)
-   {
-      if(g_deep_exit_tick[s]) continue;            // 本 tick 刚止盈平仓 → 等下一 tick 再判断，防反复平开
-      if(DeepMaxOrders > 0 && g_deep_cnt[s] >= DeepMaxOrders) continue;
-
-      // 首次起手（或重挂后锚点丢失）：取网格最后一单价作锚点。之后沿用 g_deep_anchor[s]，
-      // 不再每 tick 重取——否则网格中途加单会让锚点漂移、触发价错位。
-      bool first_start = (g_deep_cnt[s] == 0 || g_deep_anchor[s] <= 0.0);
-      // 趋势消失只暂停加仓，不拦首次起手
-      if(pause_new && !first_start) continue;
-
-      if(first_start)
-      {
-         double anchor0 = LastOrderOpenPrice(s, 0);   // 网格最后一单（已排除★深/★顺）
-         if(anchor0 <= 0.0) continue;                 // 该侧无网格单 → 不接（补丁依附网格深水区）
-         g_deep_anchor[s] = anchor0;
-         g_deep_next[s]   = 0.0;
-      }
-      double anchor = g_deep_anchor[s];               // 固定锚点：need/trigger/adverse 全用它
-
-      // 触发距离：起手=DeepStartUSD，加仓=下一触发价与锚点的距离
-      double need = (g_deep_next[s] > 0.0)
-                    ? MathAbs(g_deep_next[s] - anchor) : DeepStartUSD;
-      if(need <= 0.0) need = DeepStartUSD;
-
-      // 逆行量：多侧价格下跌（anchor-ask），空侧价格上涨（bid-anchor）
-      double adverse = (s == SIDE_BUY) ? (anchor - ask) : (bid - anchor);
-      if(adverse < need) continue;                    // 还没走到触发价
-
-      // 触发价再确认一次（用固定锚点算），避免价格瞬间插针
-      double trigger = (s == SIDE_BUY) ? (anchor - need) : (anchor + need);
-      if(s == SIDE_BUY  && ask > trigger) continue;
-      if(s == SIDE_SELL && bid < trigger) continue;
-
-      int seq = g_deep_cnt[s] + 1;
-      if(OpenDeepLot(s, lots, seq))
-      {
-         g_deep_cnt[s] = seq;
-         g_deep_next[s] = anchor + ((s == SIDE_BUY)
-                            ? (-(need + DeepStepUSD)) : (need + DeepStepUSD));
-      }
-   }
-}
 
 bool CloseSide(const int side, const string reason)
 {
@@ -3017,8 +2470,8 @@ int ComputeFeatures(const int sh1, const int sh15, const int sh4,
       double o2 = iOpen(_Symbol, PERIOD_M15, sh15 + 2);
       if(o2 > 0.0) g_diag[12] = (price - o2) / atrm15;
       // 判据12「实时直冲」：急速反转时老判据还在指老方向，这一票让分数几分钟内翻转。
-      // ≥1.5×ATR 才投票，避免正常波动刷票。
-      if(MathAbs(g_diag[12]) >= 1.5)
+      // v1.241：门槛统一走 FastNowAtrMultV2，与急停 C / 方向直判用同一参数，避免改参数后口径不一致。
+      if(MathAbs(g_diag[12]) >= FastNowAtrMultV2)
          g_feat[11] = (g_diag[12] > 0.0 ? 1 : -1);
    }
 
@@ -3034,10 +2487,10 @@ int ComputeFeatures(const int sh1, const int sh15, const int sh4,
    int score = (int)MathRound(MathAbs(tot) / 10.0);    // 折算回 0~10 分制，下游阈值(4/5/6)与面板口径不变
    if(score > 10) score = 10;
 
-   // 方向直判：实时推进与净分方向相反且 ≥FastNowAtrMult×ATR → 急速反转正在进行，
+   // 方向直判：实时推进与净分方向相反且 ≥FastNowAtrMultV2×ATR → 急速反转正在进行，
    // 方向立刻以实时推进为准。老判据（ADX/排列/8小时推进）衰减太慢，压着方向会
    // 让 EA 在急跌里继续按"上涨"加多单——实测 23:19 一波砸下来还在按"上涨"加仓。
-   if(g_feat[11] != 0 && MathAbs(g_diag[12]) >= FastNowAtrMult)
+   if(g_feat[11] != 0 && MathAbs(g_diag[12]) >= FastNowAtrMultV2)
    {
       dir   = (g_diag[12] > 0.0 ? 1 : -1);
       score = MathMax(score, 2);
@@ -3075,15 +2528,15 @@ int BigTrendScore(int &dir)
    // v1.220 A：实时直冲方向优先。急涨/急跌时 g_rev_dir（回撤转向）会被途中的小回撤
    // 翻成反方向（如 12-09 涨$30，途中回撤让它判"跌"），g_stall_rel 也可能误清方向；
    // 而 g_diag[12]（现价相对 2 根 M15 前开盘）几秒就有读数、不会被小回撤翻盘。
-   // 强直冲（≥FastNowAtrMult×ATR）时强制用它定方向并给分数打底，让升分闸和逆势拦截
+   // 强直冲（≥FastNowAtrMultV2×ATR）时强制用它定方向并给分数打底，让升分闸和逆势拦截
    // 都认这个方向。只改 BigTrendScore 的返回值，不动 g_rev_dir 本身（转向拦截照常独立工作）。
-   if(MathAbs(g_diag[12]) >= FastNowAtrMult)
+   if(MathAbs(g_diag[12]) >= FastNowAtrMultV2)
    {
       dir = (g_diag[12] > 0.0 ? 1 : -1);
       sc  = MathMax(sc, 2);
    }
 
-   // 原始收盘分留档：急停闸 FastStopMinScore 必须用它，否则实时升分后会把 M15 急停"复活"→ 双向停单，
+   // 原始收盘分留档：急停闸 FastStopMinScoreV2 必须用它，否则实时升分后会把 M15 急停"复活"→ 双向停单，
    // 违背「只停逆势侧」的设定。这里存的是含方向覆盖、但不含实时升分的分。
    g_sc_raw = sc;
 
@@ -3094,8 +2547,8 @@ int BigTrendScore(int &dir)
    // v1.220 A：新增「实时直冲」g_diag[12] 作为第 4 路燃料——12-09 涨$30 那波它已到 +3.1×ATR，
    // 但旧 rt 只算回撤/慢趋势/秒级三路，中周期 -15 一抵消总分只剩 +2，分数闸永远够不到。
    // 只升分数不改方向；封顶 RealtimeBoostCap（默认6，只停逆势侧；停单线已恢复7，不会双向停）。
-   // 方向明确即升；横盘放行期原则上不升，但强直冲（≥FastNowAtrMult）说明是真起单边，例外放行。
-   if(EnableRealtimeBoost && dir != 0 && (!g_stall_rel || MathAbs(g_diag[12]) >= FastNowAtrMult))
+   // 方向明确即升；横盘放行期原则上不升，但强直冲（≥FastNowAtrMultV2）说明是真起单边，例外放行。
+   if(EnableRealtimeBoost && dir != 0 && (!g_stall_rel || MathAbs(g_diag[12]) >= FastNowAtrMultV2))
    {
       // 取同向的实时强度最大值：回撤转向幅度 / 慢趋势净位移 / 秒级急冲 / 实时直冲
       double rt = 0.0;
@@ -3858,10 +3311,10 @@ bool EvalFastStop(int &fd, const int sc, int &kind)
       return true;
    }
 
-   // S 秒级急冲（最快，纯 tick）：近 FastBurstSec 秒净推进 ≥FastBurstStopMult×ATR，
+   // S 秒级急冲（最快，纯 tick）：近 FastBurstSec 秒净推进 ≥FastBurstStopMultV2×ATR，
    // 不等 K 线收盘、不等分数，抢在逆势单被加上去之前停手。方向与急冲一致。
    // 横盘放行期不算（微抖不触发急停）；真单边由 ComputeStall 的急冲唤醒提前解除放行。
-   if(EnableFastBurst && !g_stalled && MathAbs(g_burst) >= FastBurstStopMult)
+   if(EnableFastBurst && !g_stalled && MathAbs(g_burst) >= FastBurstStopMultV2)
    {
       fd   = g_burst_dir;
       kind = 1;
@@ -3870,10 +3323,10 @@ bool EvalFastStop(int &fd, const int sc, int &kind)
 
    if(!GuardFastStop) return false;
 
-   // C 实时直冲（次快）：现价相对 2 根 M15 前的开盘价急速推进 ≥FastNowAtrMult×ATR。
+   // C 实时直冲（次快）：现价相对 2 根 M15 前的开盘价急速推进 ≥FastNowAtrMultV2×ATR。
    // 含正在走的 K 线，几秒内就有读数——专抓「刚涨完就开始急跌」这种急速反转，
    // 等收盘判据翻转要 15~30 分钟，来不及。
-   if(MathAbs(g_diag[12]) >= FastNowAtrMult)
+   if(MathAbs(g_diag[12]) >= FastNowAtrMultV2)
    {
       fd   = Sign(g_diag[12]);
       kind = 1;
@@ -4320,30 +3773,14 @@ void TrackHaltRelease()
 }
 
 //------------------------------------------------------------------
-// 单边期自动扩距：判出单边（停单触发那一刻）自动打开扩距，
-// 平静确认通过、真正退回震荡时自动关回。只关自己开的，用户手动开的不动。
-//------------------------------------------------------------------
-// v1.232：扩距功能已删除——自动开/关链路空操作，保留函数体免改调用点
-void HaltExpandOn()
-{
-   return;
-}
-
-void HaltExpandOff()
-{
-   return;
-}
-
-//------------------------------------------------------------------
 // 单边解除的「平静确认」：
 // 预测到单边后，即便判据显示「已无涨跌」，也不立刻退回震荡——
 // 必须连续 HaltExitConfirmSec 秒保持平静（无急停、净分回落、突破与拉伸回归），
 // 期间任何一次新的方向性推进都会把计时清零、继续停单。
 // 目的：单边刚歇一口气就放进来、随即被下一波打穿；给 2 分钟确认期，退出更稳。
 //------------------------------------------------------------------
-void ClearHaltState(const bool restoreExpand = true)
+void ClearHaltState()
 {
-   if(restoreExpand) HaltExpandOff();   // 真正退回震荡时，把「单边自动开的扩距」关回去
    g_halt_until = 0;
    g_halt_dir   = 0;
    g_halt_score = 0;
@@ -4382,7 +3819,7 @@ void ManageBigTrendHalt()
 {
    if(!EnableBigTrendGuard || !g_guard_on || !g_big_on)
    {
-      ClearHaltState(false);
+      ClearHaltState();
       return;
    }
 
@@ -4392,55 +3829,37 @@ void ManageBigTrendHalt()
 
    int  fdir = 0, fkind = 0;
    bool fast = EvalFastStop(fdir, sc, fkind);
-   // FastStopMinScore 是0-100制(50=5/10)，用 g_sc_raw 原始收盘分比较：
+   // FastStopMinScoreV2 是0-100制(50=5/10)，用 g_sc_raw 原始收盘分比较：
    // 实时升分后 sc 可能到5-6，若用升分后的 sc 会把 M15 急停"复活"→ 触发双向停单，
    // 违背「只停逆势侧」的设定。故这里锁在原始分上，升分只影响 GuardBlocksAdd/First。
-   if(fast && fkind == 1 && FastStopMinScore > 0 && g_sc_raw * 10 < FastStopMinScore) fast = false;
+   if(fast && fkind == 1 && FastStopMinScoreV2 > 0 && g_sc_raw * 10 < FastStopMinScoreV2) fast = false;
    int  hdir = (fast ? fdir : dir);          // 急停用推进方向，不用净分方向
    int  hfeat = 0;
    if(fkind == 2) { int u = 0, d = 0; FeatSplit(u, d); hfeat = MathMax(u, d); }
 
-   if(StopAllOnBigTrend && hdir != 0 && (fast || sc >= GuardStopAllScoreV3) && now >= g_halt_manual)
+   // v1.241 bug 修复：高分分支只在「尚未停单」时首次触发。
+   // 原代码在停单期间也每 tick 把 g_halt_until 续满，导致下方「到期续期」分支永远进不去，
+   // GuardMaxRenew 安全阀失效——行情一直不走就能无限停单。停单中的复评/回撤解除统一交给下面两个分支。
+   if(StopAllOnBigTrend && hdir != 0 && (fast || sc >= GuardStopAllScoreV3) &&
+      now >= g_halt_manual && g_halt_until <= now)
    {
-      // 已在停单中：价格从极值回撤够多 → 单边大概率走完；但仍要过「平静确认」才真正解除
-      if(g_halt_until > now && g_halt_extreme > 0)
-      {
-         double retrace_atr0 = (g_diag[8] > 0 ? g_diag[8] : 1.0);
-         bool retraced0 = ((g_halt_dir > 0 && Bid() <= g_halt_extreme - HaltRetraceAtr * retrace_atr0) ||
-                           (g_halt_dir < 0 && Bid() >= g_halt_extreme + HaltRetraceAtr * retrace_atr0));
-         if(retraced0)
-         {
-            if(HaltQuietHolds(true))
-            {
-               PrintFormat("【大单边·解除】价格已从极值 %.2f 回撤 %.1f×ATR（现 %.2f），且已连续平静 %d 秒 → 退回震荡，双向恢复开新单",
-                           g_halt_extreme, HaltRetraceAtr, Bid(), HaltExitConfirmSec);
-               ClearHaltState();
-            }
-            return;   // 平静确认期内继续停单，不放行
-         }
-         g_halt_quiet_from = 0;   // 又创新极值/仍在推进 → 平静计时清零
-      }
-      bool first = (g_halt_until <= now);
       g_halt_until = now + GuardStopAllMinutes * 60;
       g_halt_from  = now;
       g_halt_dir   = hdir;
       g_halt_score = sc;
       g_halt_kind  = fkind;
       g_halt_feat  = hfeat;
-      if(first) { g_halt_renew = 0; g_halt_extreme = Bid(); g_halt_quiet_from = 0; }
-      else if(hdir > 0) g_halt_extreme = MathMax(g_halt_extreme, Bid());
-      else if(hdir < 0) g_halt_extreme = (g_halt_extreme > 0 ? MathMin(g_halt_extreme, Bid()) : Bid());
-      if(first)
-      {
-         HaltExpandOn();               // 判出单边：自动打开扩距
-         string what = (fkind == 2 ? "冲突急停" : (fkind == 1 ? "M15急停" : "停单"));
-         PrintFormat("【大单边·%s】%s %d/10 分｜%s｜实时推进 %+.1f×ATR、M15 三根推进 %.1f×ATR、拉伸 %.1f×ATR、连收 %.0f 根（实体 %.2f×ATR）｜双向停止开新单 %d 分钟，持仓照常跑止盈",
-                     what, (hdir > 0 ? "单边上涨" : "单边下跌"), sc, FeatText(),
-                     g_diag[12], g_diag[3], MathAbs(g_diag[9]), g_diag[7], g_body_atr, GuardStopAllMinutes);
-         if(fkind == 2)
-            PrintFormat("    └ 冲突急停依据：短周期 %d 个判据一边倒，净分只有 %d/10（长周期在抵消）→ 这正是逆势加仓加在最高点的形态", hfeat, sc);
-         TryRushOnHalt();   // v1.183：急停首次确认 → 顺势下一笔★追单（内部已挡冲突/额度/方向不明）
-      }
+      g_halt_renew = 0;
+      g_halt_extreme = Bid();
+      g_halt_quiet_from = 0;
+
+      string what = (fkind == 2 ? "冲突急停" : (fkind == 1 ? "M15急停" : "停单"));
+      PrintFormat("【大单边·%s】%s %d/10 分｜%s｜实时推进 %+.1f×ATR、M15 三根推进 %.1f×ATR、拉伸 %.1f×ATR、连收 %.0f 根（实体 %.2f×ATR）｜双向停止开新单 %d 分钟，持仓照常跑止盈",
+                  what, (hdir > 0 ? "单边上涨" : "单边下跌"), sc, FeatText(),
+                  g_diag[12], g_diag[3], MathAbs(g_diag[9]), g_diag[7], g_body_atr, GuardStopAllMinutes);
+      if(fkind == 2)
+         PrintFormat("    └ 冲突急停依据：短周期 %d 个判据一边倒，净分只有 %d/10（长周期在抵消）→ 这正是逆势加仓加在最高点的形态", hfeat, sc);
+      TryRushOnHalt();   // v1.183：急停首次确认 → 顺势下一笔★追单（内部已挡冲突/额度/方向不明）
       return;
    }
 
@@ -4449,6 +3868,7 @@ void ManageBigTrendHalt()
    //   ② 行情「停住」（无急停信号、净分回落到加仓线以下、突破与拉伸都已回归震荡）。
    if(g_halt_until > now)
    {
+      g_halt_score = sc;                 // 停单中分数回落也反映到面板，避免一直显示触发时的旧分
       if(g_halt_dir > 0)      g_halt_extreme = MathMax(g_halt_extreme, Bid());
       else if(g_halt_dir < 0) g_halt_extreme = (g_halt_extreme > 0 ? MathMin(g_halt_extreme, Bid()) : Bid());
 
@@ -5032,11 +4452,11 @@ void ComputeTrendHealth()
    int d = g_trend_dir;
    if(d == 0) { g_th_dir = 0; g_th_state = 0; return; }
 
-   // v1.223 A：强直冲（≥FastNowAtrMult×ATR）时慢趋势/摆动点结构还停在老方向，
+   // v1.223 A：强直冲（≥FastNowAtrMultV2×ATR）时慢趋势/摆动点结构还停在老方向，
    // 会出现「显示上涨健康禁逆势」但实际正在急跌——慢趋势看 12 根 M15，直冲几秒就有读数。
    // 这里让趋势健康方向与实时直冲一致，并强制为「不判定」：不再拿滞后结构挡顺势补仓。
    // 只改趋势健康这一路；回撤转向/秒级急冲/分数闸等风控照常独立工作。
-   if(MathAbs(g_diag[12]) >= FastNowAtrMult)
+   if(MathAbs(g_diag[12]) >= FastNowAtrMultV2)
    {
       d = (g_diag[12] > 0.0 ? 1 : -1);
       g_th_dir = d;
@@ -5272,7 +4692,7 @@ bool ExBlocksFirst(const int side)   // v1.226：已禁用（原衰竭≥4解旧
 // 五级趋势状态机：把分数/预警器/慢趋势/衰竭评分统一成一个状态，
 // 每级只做该级该做的事；晋升即时、降级需连续 TsmDemoteSec 秒（防抖）。
 //   S0 正常震荡：双向正常交易
-//   S1 趋势预警：停止扩大逆势风险——逆势加仓间隔×TsmCtGapMult、逆势补仓停（降低权限而非全禁）
+//   S1 趋势预警：停止扩大逆势风险——逆势补仓停（降低权限而非全禁；v1.243 间隔放大已删）
 //   S2 趋势形成：禁逆势加仓/首单（既有判据链），开始对冲评估（只评估不下单）
 //   S3 强单边：顺势侧独立限额（最大手数/最大笔数），接近上限限速；逆势最差持仓减仓评估
 //   S4 趋势衰竭/反转：旧趋势方向停止追单（首单+加仓全停），检查对冲，等待新方向确认
@@ -5313,10 +4733,10 @@ void ComputeTsm()
    {
       static string names[5] = {"S0 正常震荡", "S1 趋势预警", "S2 趋势形成", "S3 强单边", "S4 趋势衰竭/反转"};
       string act = "";
-      if(g_tsm_state == 1)      act = "逆势降低权限：加仓间隔×1.5、逆势补仓停";
+      if(g_tsm_state == 1)      act = "逆势降低权限：逆势补仓停（间隔放大已删）";
       else if(g_tsm_state == 2) act = "禁逆势加仓/首单；开始对冲评估（只评估不下单）";
-      else if(g_tsm_state == 3) act = StringFormat("顺势限额：手数≤%.2f·笔数≤%d，接近上限限速×%.1f；逆势减仓评估",
-                                                    TsmTrendMaxLots, TsmTrendMaxCount, TsmAddGapMult);
+      else if(g_tsm_state == 3) act = StringFormat("顺势限额：手数≤%.2f·笔数≤%d；逆势减仓评估",
+                                                    TsmTrendMaxLots, TsmTrendMaxCount);
       else if(g_tsm_state == 4) act = "旧趋势方向停止追单（首单+加仓全停）；等待新方向确认";
       else                      act = "双向正常交易";
       PrintFormat("【趋势状态机】%s%s → %s",
@@ -5365,21 +4785,6 @@ bool TsmTrendCapBlock(const int side)
    if(TsmTrendMaxLots > 0 && SideLots(side) >= TsmTrendMaxLots - 0.0001) return true;
    if(TsmTrendMaxCount > 0 && CountPositions(side) >= TsmTrendMaxCount) return true;
    return false;
-}
-
-// 状态机附加间隔倍数：S3 顺势接近上限限速；S1 逆势降低权限（放宽间隔）
-double TsmGapMult(const int side)
-{
-   if(!EnableTrendState || g_tsm_state < 1 || g_tsm_dir == 0) return 1.0;
-   if(g_tsm_state >= 3 && TsmIsTrendSide(side))
-   {
-      bool near = false;
-      if(TsmTrendMaxLots  > 0 && SideLots(side)       >= TsmTrendMaxLots  * 0.8) near = true;
-      if(TsmTrendMaxCount > 0 && CountPositions(side) >= (int)(TsmTrendMaxCount * 0.8)) near = true;
-      if(near) return TsmAddGapMult;
-   }
-   if(g_tsm_state == 1 && !TsmIsTrendSide(side)) return TsmCtGapMult;
-   return 1.0;
 }
 
 // S1 起：逆势补仓停（降低逆势风险的第一步）
@@ -5552,7 +4957,7 @@ void TryOpenFirst(const int side)
                                                                    (int)MathCeil((g_lock_until[side] - TimeCurrent()) / 60.0));
    // 秒级强急冲（1.2×ATR 门槛，比加仓的 0.8 严格）：单边刚起头时不逆势开第一单
    // v1.218 C：去掉 !InFreePass——放行期也拦逆势首单（FastBurstAgainst 内部已判顺势不拦，不误伤顺势侧）
-   else if(FastBurstAgainst(side, FastBurstStopMult))
+   else if(FastBurstAgainst(side, FastBurstStopMultV2))
                                                  why = StringFormat("近 %d 秒急%s %.1f×ATR，暂缓逆势首单",
                                                                    FastBurstSec, (g_burst_dir > 0 ? "涨" : "跌"), MathAbs(g_burst));
    else if(SlowTrendAgainst(side))
@@ -5654,8 +5059,7 @@ void ManageSide(const int side)
    bool cu_ignore = (catch_up && CatchUpIgnoreScore && !CatchUpRespectGuard);
    if(!cu_ignore && GuardBlocksAdd(side)) return;   // 分数禁加仓
 
-   double interval = g_l2_on ? L2GapPoints
-                             : IntervalForSide(side, count) * TsmGapMult(side);   // 二层固定间隔；一层含扩距+状态机限速
+   double interval = g_l2_on ? L2GapPoints : IntervalForSide(side, count);   // v1.243：扩距已删，间隔严格按笔数 100/150
    if(catch_up) interval = MathMin(interval, CatchUpSpacing());
    double loss     = LastOrderLossPoints(side, GL());
    if(loss < interval) return;
@@ -6073,7 +5477,7 @@ void PanelUpdate(const bool force = false)
       string one = StringFormat("秒级预判  %d 秒 %s %.1f×ATR%s", FastBurstSec, bs, ab,
                                 (bFree ? "" :
                                  (quiet ? "" :
-                                  (ab >= FastBurstStopMult ? " → 已触发急停" :
+                                  (ab >= FastBurstStopMultV2 ? " → 已触发急停" :
                                    (ab >= FastBurstAtrMult ? " → 拦逆势加仓" : "")))));
       trendTip += "\n" + one;
       if(quiet || ab >= FastBurstAtrMult)
@@ -6250,8 +5654,7 @@ void PanelUpdate(const bool force = false)
          head += StringFormat(" · 均价 %.2f · 浮盈 %s(%+.0f点)", avg, SignText(pf), pp);
          RowAdd(t, c, f, sp, n, head, (pf >= 0 ? CLR_UP : CLR_DOWN), 10, false, headTip);
 
-         double iv  = g_l2_on ? L2GapPoints : IntervalForSide(side, cnt) * TsmGapMult(side);
-         double ivb = IntervalForSide(side, cnt);   // v1.234：基准也按手数分档，避免误报"放宽×"
+         double iv = g_l2_on ? L2GapPoints : IntervalForSide(side, cnt);   // v1.243：扩距已删，按笔数固定间隔
          bool   cuw = CatchUpActive(side);
          bool   cu  = cuw && CatchUpReady(side) && !TsmCtBlocked(side) && !g_l2_on;
          if(cu) iv = MathMin(iv, CatchUpSpacing());
@@ -6259,7 +5662,6 @@ void PanelUpdate(const bool force = false)
          if(g_l2_on && cuw)      ivtag = "（二层开·不补仓）";
          else if(cuw && !cu)     ivtag = (TsmCtBlocked(side) ? "（补仓窗口开·状态机拦）" : "（补仓窗口开·三关未过）");
          else if(cu)             ivtag = "（补仓）";
-         else if(iv > ivb + 0.5) ivtag = StringFormat("（放宽×%.1f）", iv / MathMax(1.0, ivb));
          double trig = LastOrderOpenPrice(side, GL()) + ((side == SIDE_BUY) ? -iv : iv) * _Point;
          string blk = AddBlockReason(side, cnt);
          string nextTxt = (NextLot(side, cnt, GL()) > 0.0
@@ -6329,32 +5731,13 @@ void PanelUpdate(const bool force = false)
    }
    {
       // v1.232：扩距已删除，面板不再显示扩距状态
-      string one = StringFormat("单侧手数上限：多 %.2f / 空 %.2f（上限启动参数固定）｜加仓间隔按手数：0.01→%.0f / 0.02→%.0f / ≥0.05→%.0f 点（固定不扩距）",
-                                g_cap_side[0], g_cap_side[1], FixedInterval1, FixedInterval2, FixedInterval3);
+      string one = StringFormat("单侧手数上限：多 %.2f / 空 %.2f（上限启动参数固定）｜加仓间隔按笔数：前%d单→%.0f / 之后→%.0f 点（固定不扩距）",
+                                g_cap_side[0], g_cap_side[1], IntervalSwitchCount, FixedInterval1, FixedInterval2);
       swTip += "\n" + one;
       swTxt += StringFormat("上限%.2f/%.2f · ", g_cap_side[0], g_cap_side[1]);
    }
    // v1.233：第二层功能已删除，说明行整行删除（按钮与分支早前已清）
-   {
-      string dtx;
-      int dcnt = DeepCountAll();
-      if(!g_deep_on && dcnt == 0)
-         dtx = "深水补丁：关（点「深水补丁」按钮开启；极端单边逆势轻仓接回调）";
-      else
-      {
-         string pause = "";
-         if(g_deep_stop_day == today) pause = " · 今日已熔断（停开）";
-         else if(DeepFlatPauseSec > 0 && g_deep_flat_since > 0 &&
-                 TimeCurrent() - g_deep_flat_since >= DeepFlatPauseSec)
-            pause = " · 趋势消失暂停开新单";
-         dtx = StringFormat("深水补丁：%s · 多%d/空%d笔（上限%d/侧）· 回撤%.0f美元平 · 起手涨跌%.0f/每%.0f加一笔%s",
-                            (g_deep_on ? "开" : "关(仅管存量)"),
-                            DeepCountSide(SIDE_BUY), DeepCountSide(SIDE_SELL), DeepMaxOrders,
-                            DeepRetraceUSD, DeepStartUSD, DeepStepUSD, pause);
-      }
-      swTip += "\n" + dtx;
-      swTxt += (g_deep_on ? "深水开 · " : "深水关 · ");
-   }
+   // v1.240：深水补丁已删除，原说明行整行移除
    // v1.228：11单限制/单边优先概念已删，全单过闸；顺势链 v1.212 起已禁用
    swTxt += "全单过闸（首单起过全部行情闸门）";
    // v1.199 明细折叠：记下开关段起点。折叠时把 n 回退到这里 → 开关段+风控段文字全不画；
@@ -6546,7 +5929,7 @@ void PanelUpdate(const bool force = false)
       "今日已落袋 -99999999.99",
       "新闻过滤：⛔2026-12-05 14:00 美国非农就业人数（30分钟后，前15/后15分停）",
       "逆势下单拦截：⛔多单 · 硬锁剩1200秒（首单/加仓全拦）",
-      "深水补丁：开(仅管存量) · 多8/空8笔(上限8/侧) · 回撤50美元平 · 起手涨跌100/每50加一笔"
+      "全单过闸：首单起过全部行情闸门"
    };
    int textw = 0;
    for(int ri = 0; ri < 5; ri++) textw = MathMax(textw, TextW(twRef[ri], PanelFontSize));
@@ -6560,10 +5943,10 @@ void PanelUpdate(const bool force = false)
    string btxt[33] = {"暂停开单", "平多单", "平空单", "全部平仓",
                       (TrailAny() ? "动态止盈·开" : "动态止盈·关"), "解除停单", "停多单", "停空单",
                       "", "", "", "", "", "",   // v1.231：删「动态止盈多/空」分开关，只留总开关 GP_BN5（上面已含）
-                      "恢复守卫", "", (g_ctban_on ? "逆势禁令·开" : "逆势禁令·关"), "", (g_tw_on ? "趋势预警·开" : "趋势预警·关"), (g_tsm_on ? "趋势状态机·开" : "趋势状态机·关"), (g_big_on ? "大单边·开" : "大单边·关"), (g_slow_on ? "慢趋势·开" : "慢趋势·关"), (g_th_on ? "健康度·开" : "健康度·关"), (g_ex_on ? "衰竭·开" : "衰竭·关"),
+                      "恢复守卫", "", "", "", "", "", "", "", (g_th_on ? "健康度·开" : "健康度·关"), (g_ex_on ? "衰竭·开" : "衰竭·关"),
                       "", "",                       // v1.228：删「补仓1笔」「11单限制」按钮，仅留宽度测量占位
                       "",                           // v1.229：删「止盈摊平」
-                      (g_deep_on ? "深水补丁·开" : "深水补丁·关"),
+                      "",                           // v1.240：删「深水补丁」按钮
                       "", "",                       // v1.229：删「多单追单对冲」「空单追单对冲」手动按钮
                       (g_hedge_auto[SIDE_BUY]  ? "多单追单对冲自动·开" : "多单追单对冲自动·关"),
                       (g_hedge_auto[SIDE_SELL] ? "空单追单对冲自动·开" : "空单追单对冲自动·关"),
@@ -6683,18 +6066,15 @@ void PanelUpdate(const bool force = false)
    if(btn_cols > 6) btn_cols = 6;
    int by  = cy + 8;                                   // 信息区最后一行下方 8px 开始
 
-   // v1.232：19 个按钮按网格绘制。本版删扩距按钮 GP_BN15（扩距功能已彻底删除）
-   int    bnum[19] = {1,2,3,4,6,16,7,8,5,29,17,19,20,21,22,33,34,37,38};
-   string btxt2[19] = {g_paused ? "继续开单" : "暂停开单", "平多单", "平空单", "全部平仓",
-                       "解除停单", "恢复守卫", "停多单", "停空单",
+   // v1.240：10 个按钮按网格绘制。趋势类 5 按钮 + 手动干预 3 按钮 + 深水补丁GP_BN29 已移除
+   int    bnum[10] = {1,2,3,4,7,8,5,33,34,37};
+   string btxt2[10] = {g_paused ? "继续开单" : "暂停开单", "平多单", "平空单", "全部平仓",
+                       "停多单", "停空单",
                        (TrailAny() ? "动态止盈·开" : "动态止盈·关"),
-                       (g_deep_on ? "深水补丁·开" : "深水补丁·关"),
-                       (g_ctban_on ? "逆势禁令·开" : "逆势禁令·关"), (g_tw_on ? "趋势预警·开" : "趋势预警·关"), (g_tsm_on ? "趋势状态机·开" : "趋势状态机·关"),
-                       (g_big_on ? "大单边·开" : "大单边·关"), (g_slow_on ? "慢趋势·开" : "慢趋势·关"),
                        (g_hedge_auto[SIDE_BUY]  ? "多单追单对冲自动·开" : "多单追单对冲自动·关"),
                        (g_hedge_auto[SIDE_SELL] ? "空单追单对冲自动·开" : "空单追单对冲自动·关"),
-                       "超线解锁", "解锁硬锁"};
-   for(int i = 0; i < 19; i++)
+                       "超线解锁"};
+   for(int i = 0; i < 10; i++)
    {
       int col = i % btn_cols;
       int row = i / btn_cols;
@@ -6803,32 +6183,17 @@ int OnInit()
       ladd += (k > 1 ? "、" : "") + DoubleToString(L, 2);
    }
    PrintFormat("手数序列（前14笔）：%s", ladd);
-   g_expand_deep = false;                // v1.232：扩距已删除，恒关（不再取 ExpandSpacingWhenDeep）
    g_tc_auto_on  = false;                // v1.212：顺势链彻底禁用，运行时开关恒关（入口已 return false 双保险）
    // v1.183 追势单：全局变量名按 magic+品种隔离，重挂 EA / 换图表都保留当日计数
    g_rush_gv_cnt = "GP_RUSH_CNT_" + IntegerToString(MagicNumber) + "_" + _Symbol;
    g_rush_gv_day = "GP_RUSH_DAY_" + IntegerToString(MagicNumber) + "_" + _Symbol;
-   // v1.203 今日已落袋余额基线全局变量（v1.205 起弃用，保留初始化不再读取）
-   g_today_gv_day = "GP_TDAY_DAY_" + IntegerToString(MagicNumber) + "_" + _Symbol;
-   g_today_gv_bal = "GP_TDAY_BAL_" + IntegerToString(MagicNumber) + "_" + _Symbol;
    // v1.212：追势单已彻底禁用，不再打印开单参数（存量单的全局变量初始化保留）
    Print("追势单：已彻底禁用（v1.212）；存量单照常管理出场");
-   g_deep_on     = EnableDeepPatchV2;    // 深水补丁：v1.228 取参数初值（V2默认开），面板按钮可切
-   g_deep_stop_day = 0;
-   g_deep_flat_since = 0;
-   for(int s = 0; s < 2; s++)
-   {
-      g_deep_anchor[s] = 0.0; g_deep_next[s] = 0.0; g_deep_cnt[s] = 0;
-      g_deep_peak[s] = 0.0; g_deep_was_profit[s] = false;
-   }
-   PrintFormat("深水补丁：%s（面板「深水补丁」按钮切换）· 起手涨跌%.0f美元/每%.0f美元加1笔×%.2f手 · 单侧≤%d笔 · 回撤止盈%.0f美元 · 硬止损余额%.0f%%当日熔断",
-               (EnableDeepPatchV2 ? "开" : "关"), DeepStartUSD, DeepStepUSD, DeepLot,
-               DeepMaxOrders, DeepRetraceUSD, DeepStopPct);
    g_cap_side[0] = MaxLotsPerSideV2;
    g_cap_side[1] = MaxLotsPerSideV2;
    PrintFormat("单边上限 %.2f 手（面板 ±0.1 按钮可按侧调整），单边最多 %d 笔", MaxLotsPerSideV2, MaxPositionsPerSide);
-   PrintFormat("加仓间隔（v1.234 按下一笔手数分档）：0.01手 %.0f 点 / 0.02手 %.0f 点 / ≥0.05手 %.0f 点（之后全用此档）",
-               FixedInterval1, FixedInterval2, FixedInterval3);
+   PrintFormat("加仓间隔（v1.242 按笔数分档）：每侧前 %d 单 %.0f 点 / 第 %d 单起 %.0f 点（固定不扩距；原按手数的 200 点档已废）",
+               IntervalSwitchCount, FixedInterval1, IntervalSwitchCount + 1, FixedInterval2);
    PrintFormat("滑点检测：%s，超阈%d点暂停%d秒；新闻过滤：%s（%s 重要性≥%d 前%d/后%d分，提前%d分预警，取不到日历自动不拦）",
                (EnableSlipDiag ? "开" : "关"), SlipPausePoints, SlipPauseSec,
                (EnableNewsFilter ? "开" : "关"), NewsCurrencies, NewsImportance, NewsBeforeMin, NewsAfterMin, NewsWarnMin);
@@ -6935,7 +6300,6 @@ void OnTick()
    ManageSide(SIDE_BUY);
    ManageSide(SIDE_SELL);
    ManageTrendChain();       // 顺势链：自动模式启动 + 回撤保护 + 按间隔铺下一笔
-   ManageDeepPatch();        // 深水补丁：极端单边逆势轻仓接回调（默认关，面板按钮开启）
    ManageOrderTrail();       // 动态止盈·追踪档：逐单记峰值、回落/停滞落袋
    UpdateTpLines();          // 多/空止盈线跟均价走
    UpdateNewsState();        // 新闻状态/预警：面板与开仓闸共用同一份最新状态
@@ -6966,7 +6330,6 @@ void OnTimer()
    ManageBigTrendHalt();
    TrackHaltRelease();
    ManageOrderTrail();       // 没 tick 时停滞落袋也要走
-   ManageDeepPatch();        // 深水补丁出场（回撤止盈/硬止损）没 tick 时也要走；开仓受算法交易总闸约束
    UpdateTpLines();          // 算法交易关着时也要能清线/跟价
    UpdateNewsState();        // 没 tick 时也要推进新闻预警
    PanelUpdate();
@@ -7018,37 +6381,18 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
       g_side_off[1] = !g_side_off[1];
       PrintFormat("【面板】%s空单开单（首单+加仓）", g_side_off[1] ? "手动停止" : "恢复");
    }
+   // v1.239：GP_BN6「解除停单」按钮已删（原实现有 bug：清硬锁却把 g_adv_release_at 清零导致下一 tick 重锁）。
+   // 停单改由自动解除逻辑处理（平静确认 / 续期到顶强制放行）；分支保留空操作防旧对象误触
    else if(sparam == "GP_BN6")
    {
-      if(HaltActive())
-      {
-         g_halt_until   = 0;
-         g_halt_dir     = 0;
-         g_halt_score   = 0;
-         g_halt_kind    = 0;
-         g_halt_feat    = 0;
-         g_halt_renew   = 0;
-         g_halt_extreme = 0;
-         g_halt_quiet_from = 0;
-         HaltExpandOff();           // 手动放开守卫 = 单边结束，自动扩距也一并关回
-      }
-      // 无论是否处于停单，都启动 20 分钟全放行保护期（分数层拦截也放行）
-      g_halt_manual = TimeCurrent() + 1200;
-      g_adv_lock_until[0] = 0; g_adv_lock_until[1] = 0; g_adv_lock_from[0] = 0; g_adv_lock_from[1] = 0; g_adv_lock_dir = 0;   // 手动放行同时也解除逆势硬锁
-      g_adv_calm_from = 0; g_adv_release_at = 0;
-      PrintFormat("【面板】手动放开守卫 20 分钟：急停/双向停单/逆势停加仓全部放行（包括急跌急涨），到期自动恢复");
+      Print("【面板】解除停单按钮已于 v1.239 移除；停单由自动解除逻辑处理，无需手动");
+      return;
    }
+   // v1.239：GP_BN16「恢复守卫」按钮已删（手动放行保护期功能一并移除）；分支保留空操作防旧对象误触
    else if(sparam == "GP_BN16")
    {
-      // 提前恢复守卫：结束手动放行保护期，守卫立即重新生效（不用等倒计时走完）
-      if(TimeCurrent() < g_halt_manual)
-      {
-         int left = (int)MathCeil((g_halt_manual - TimeCurrent()) / 60.0);
-         g_halt_manual = 0;
-         PrintFormat("【面板】提前恢复守卫：结束剩余 %d 分钟放行期，单边预测/急停/逆势拦截立即重新生效", left);
-      }
-      else
-         PrintFormat("【面板】当前不在放行期，守卫本就在生效，无需恢复");
+      Print("【面板】恢复守卫按钮已于 v1.239 移除；守卫始终生效，无需手动恢复");
+      return;
    }
    else if(sparam == "GP_BN5")
    {
@@ -7070,69 +6414,22 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
    {
       return;
    }
+   // v1.238：GP_BN17「逆势禁令」按钮已删（禁令恒开，逻辑保留）；分支保留空操作防旧对象误触
    else if(sparam == "GP_BN17")
    {
-      g_ctban_on = !g_ctban_on;
-      if(g_ctban_on)
-         PrintFormat("【面板】逆势禁令·开：慢趋势/趋势健康度/预警/衰竭旧向/状态机逆势禁令全部重新生效");
-      else
-         PrintFormat("【面板】逆势禁令·关：逆势首单/加仓/补仓全部放行（大单边急停、顺势限额、衰竭禁顺势加仓仍生效）");
+      Print("【面板】逆势禁令已于 v1.238 恒开，按钮移除；如需关闭请改源码");
+      return;
    }
    // v1.229：GP_BN18「第二层」按钮已删（功能软禁用，g_l2_on 恒 false）；分支保留空操作防旧对象误触
    else if(sparam == "GP_BN18")
    {
       return;
    }
-   else if(sparam == "GP_BN19")
+   // v1.238：GP_BN19/20/21/22（趋势预警/状态机/大单边/慢趋势）按钮已删，闸门恒开、逻辑保留
+   else if(sparam == "GP_BN19" || sparam == "GP_BN20" || sparam == "GP_BN21" || sparam == "GP_BN22")
    {
-      g_tw_on = !g_tw_on;
-      if(!g_tw_on)
-      {
-         g_tw_level = 0;            // 关掉立即清状态，下一 tick 就放行，不用等信号消退
-         g_tw_dir   = 0;
-         g_tw_cnt   = 0;
-         Print("【面板】趋势预警·关：M5 抢跑器整条失效（不再禁逆势加仓/首单）；大单边、慢趋势、健康度、状态机仍独立生效");
-      }
-      else
-         Print("【面板】趋势预警·开：M5 五信号抢跑器恢复，命中≥3 禁逆势加仓、≥4 禁逆势首单（需大单边同向确认）");
-   }
-   else if(sparam == "GP_BN20")
-   {
-      g_tsm_on = !g_tsm_on;
-      if(!g_tsm_on)
-      {
-         g_tsm_state = 0;           // 立即回 S0，S1~S4 的分级限制当场解除
-         g_tsm_dir   = 0;
-         g_tsm_lower_from = 0;
-         Print("【面板】趋势状态机·关：S0 正常震荡（不再按 S1~S4 限速/禁加仓/禁首单/顺势限额/禁追旧向）；大单边、预警、慢趋势、健康度、衰竭仍独立生效");
-      }
-      else
-         Print("【面板】趋势状态机·开：五级状态机恢复（S1 限速 / S2 禁逆势 / S3 顺势限额 / S4 禁追旧向）");
-   }
-   else if(sparam == "GP_BN21")
-   {
-      g_big_on = !g_big_on;
-      if(!g_big_on)
-      {
-         ClearHaltState(false);      // 立即解停单
-         g_lock_until[0] = 0;
-         g_lock_until[1] = 0;
-         Print("【面板】大单边·关：十判据/双向停单/逆势首单+加仓拦截整体失效（分数仍计算，仅面板显示）；慢趋势、健康度、衰竭、预警、状态机仍独立生效");
-      }
-      else
-         Print("【面板】大单边·开：H4/H1/M15 十判据恢复（≥4 停逆势加仓 / ≥5 停逆势首单 / ≥6 或急停 双向停单）");
-   }
-   else if(sparam == "GP_BN22")
-   {
-      g_slow_on = !g_slow_on;
-      if(!g_slow_on)
-      {
-         g_slow_dir  = 0;
-         g_slow_disp = 0.0;
-         Print("【面板】慢趋势·关：M15 累计位移+效率判据不参与（不再因慢爬坡禁逆势开仓）；健康度失去方向来源时会跟着失效，大单边/预警/衰竭/状态机仍独立生效");
-      }
-      else
-         Print("【面板】慢趋势·开：近 SlowTrendBars 根 M15 净位移≥SlowTrendDispAtr×ATR 且效率达标 → 禁该方向逆势开仓");
+      Print("【面板】趋势风控按钮已于 v1.238 移除（趋势预警/状态机/大单边/慢趋势恒开）；如需关闭请改源码");
+      return;
    }
    else if(sparam == "GP_BN23")
    {
@@ -7164,23 +6461,8 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
 
    // v1.212：GP_BN28「顺势自动」按钮已删除（功能彻底禁用），点击分支一并移除
 
-   else if(sparam == "GP_BN29")
-   {
-      g_deep_on = !g_deep_on;
-      if(g_deep_on)
-      {
-         // 开启时清掉暂停状态，从当前持仓重新起算（已有深水单不动）
-         g_deep_flat_since = 0;
-         long today = (long)(TimeCurrent() / 86400);
-         if(g_deep_stop_day == today) Print("【面板】深水补丁已开启（今日曾硬止损熔断，当天仍不会开新单，明日自动恢复）");
-         else PrintFormat("【面板】深水补丁已开启：涨跌%.0f美元起手，每%.0f美元加1笔×%.2f手，单侧≤%d笔，回撤%.0f美元/硬止损%.0f%%",
-                          DeepStartUSD, DeepStepUSD, DeepLot, DeepMaxOrders, DeepRetraceUSD, DeepStopPct);
-      }
-      else
-      {
-         Print("【面板】深水补丁已关闭：不再开新深水单，已有深水单仍按自己的出场规则管理（回撤止盈/硬止损）");
-      }
-   }
+   // v1.240：GP_BN29「深水补丁」按钮已删除（功能彻底移除），分支保留空操作防旧对象误触
+   else if(sparam == "GP_BN29") {}
 
    // v1.229：GP_BN31/32 手动追单对冲按钮已删（保留自动对冲 GP_BN33/34）；分支保留空操作防旧对象误触
    else if(sparam == "GP_BN31" || sparam == "GP_BN32")
@@ -7223,20 +6505,12 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
       PrintFormat("【面板】手动解除超线只减不加：多空两侧放行 %d 分钟（到点自动恢复）；当前多%s/空%s",
                   mins, (g_trim_block[SIDE_BUY] ? "超线" : "正常"), (g_trim_block[SIDE_SELL] ? "超线" : "正常"));
    }
+   // v1.239：GP_BN38「解锁硬锁」按钮已删；硬锁改由自动解除逻辑处理（分数回落+平静确认→提前解锁）
+   // 分支保留空操作防旧对象误触
    else if(sparam == "GP_BN38")
    {
-      // v1.222 手动解锁逆势硬锁：只清硬锁标志 + 设冷却期防立刻重锁，其他风控闸（分数/回撤转向/秒级急冲）照常。
-      // 关键：必须设 g_adv_release_at 冷却，否则 ManageAdverseLock 下一 tick 又按「方向明确+超11笔」重锁——
-      // 这正是 GP_BN6「解除停单」注释说解硬锁、实际却解不掉的原因（它把 g_adv_release_at 清零了）。
-      bool had = (AdverseLocked(SIDE_BUY) || AdverseLocked(SIDE_SELL));
-      int mins = (AdverseLockManualReleaseMin > 0 ? AdverseLockManualReleaseMin : 5);
-      g_adv_lock_until[0] = 0; g_adv_lock_until[1] = 0;
-      g_adv_lock_from[0]  = 0; g_adv_lock_from[1]  = 0;
-      g_adv_lock_dir      = 0;
-      g_adv_calm_from     = 0;
-      g_adv_release_at    = TimeCurrent() + mins * 60;   // 冷却期内 ManageAdverseLock 不上锁（3207 行判断）
-      PrintFormat("【面板】手动解除逆势硬锁：%s，%d 分钟内不自动重锁（分数/回撤转向/秒级急冲等风控闸照常；逆势单仍需过这些闸）",
-                  (had ? "多空两侧硬锁已清除" : "当前无硬锁，已设防锁冷却"), mins);
+      Print("【面板】解锁硬锁按钮已于 v1.239 移除；硬锁由自动解除逻辑处理，无需手动");
+      return;
    }
 
    // v1.229：GP_BN11~14 手数上限±0.1 按钮已删（上限仍按 MaxLotsPerSideV2 固定生效）；分支保留空操作防旧对象误触

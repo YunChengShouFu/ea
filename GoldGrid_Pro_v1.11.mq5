@@ -4,7 +4,7 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.221"
+#property version   "1.222"
 #property description "双向网格：38档手数阶梯 + 100/150点间隔 + 统一止盈线 + 大单边预测停单 + v1.215超线解锁A+C加固"
 
 #include <Trade\Trade.mqh>
@@ -138,6 +138,7 @@ input int    AdverseLockReleaseSec = 60;         // 硬锁提前解锁：分数�
 input int    AdverseLockMinHoldSec = 180;        // 最短锁定期：上锁后至少锁满这些秒才允许提前解锁（默认180=3分钟；0=不设最短期）
 input bool   AdverseLockRequireScore = false;    // 硬锁是否要求评分门槛（默认false=不看分数，方向明确+超11笔就锁；true=回到旧的≥6分门槛）
 input double AdverseLockFreePassV2  = 11.0;        // 该侧笔数 > 此值才上锁（默认11，与11单放行一致；≤此值仍放行；v1.216 由12改11）
+input int    AdverseLockManualReleaseMin = 5;      // v1.222 面板「解锁硬锁」手动解除后的不重锁冷却分钟（默认5；解后该时段内不自动重锁，其他风控闸照常）
 input double AdxStrongLevel       = 30.0;        // 判据1：H1 ADX 强度
 input double DiSeparationMin      = 6.0;         // 判据1：H1 DI+/- 最小间距
 input double DeviationAtrMult     = 2.5;         // 判据2：偏离 H1 EMA55 的 ATR 倍数
@@ -282,7 +283,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.221"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.222"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -6462,7 +6463,7 @@ void PanelUpdate(const bool force = false)
       int btn_cols = (inner + 6) / (btn_bw + 6);        // 每行能放的按钮数（含 6px 间隙）
       if(btn_cols < 1) btn_cols = 1;
       if(btn_cols > 6) btn_cols = 6;                    // 最多 6 列，避免面板过宽
-      int btn_rows = (35 + btn_cols - 1) / btn_cols;    // v1.214：34 网格按钮+1 独立明细按钮共几行
+      int btn_rows = (36 + btn_cols - 1) / btn_cols;    // v1.222：35 网格按钮+1 独立明细按钮共几行
       int btn_area_h = 8 + btn_rows * 28;               // 按钮区高（上方留 8px 间隙）
       h = pad + 10 + 26 + rows_h + btn_area_h + pad;
 
@@ -6536,9 +6537,9 @@ void PanelUpdate(const bool force = false)
    if(btn_cols > 6) btn_cols = 6;
    int by  = cy + 8;                                   // 信息区最后一行下方 8px 开始
 
-   // v1.214：34 个按钮按网格绘制（新增 GP_BN37 超线解锁）；明细按钮 GP_BN35 单独钉在空单持仓信息右侧（见下）
-   int    bnum[34] = {1,2,3,4,6,16,7,8,5,25,26,30,29,9,10,11,12,13,14,17,18,19,20,21,22,23,24,15,27,31,32,33,34,37};
-   string btxt2[34] = {g_paused ? "继续开单" : "暂停开单", "平多单", "平空单", "全部平仓",
+   // v1.222：35 个按钮按网格绘制（新增 GP_BN38 解锁硬锁）；明细按钮 GP_BN35 单独钉在空单持仓信息右侧（见下）
+   int    bnum[35] = {1,2,3,4,6,16,7,8,5,25,26,30,29,9,10,11,12,13,14,17,18,19,20,21,22,23,24,15,27,31,32,33,34,37,38};
+   string btxt2[35] = {g_paused ? "继续开单" : "暂停开单", "平多单", "平空单", "全部平仓",
                        "解除停单", "恢复守卫", "停多单", "停空单",
                        (TrailAny() ? "动态止盈·开" : "动态止盈·关"), "补仓1笔",
                        (g_freepass_limit_on ? "11单限制·开" : "11单限制·关"),
@@ -6551,8 +6552,8 @@ void PanelUpdate(const bool force = false)
                        "多单追单对冲", "空单追单对冲",
                        (g_hedge_auto[SIDE_BUY]  ? "多单追单对冲自动·开" : "多单追单对冲自动·关"),
                        (g_hedge_auto[SIDE_SELL] ? "空单追单对冲自动·开" : "空单追单对冲自动·关"),
-                       "超线解锁"};
-   for(int i = 0; i < 34; i++)
+                       "超线解锁", "解锁硬锁"};
+   for(int i = 0; i < 35; i++)
    {
       int col = i % btn_cols;
       int row = i / btn_cols;
@@ -7132,6 +7133,21 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
       g_trim_manual_until[SIDE_SELL] = until;
       PrintFormat("【面板】手动解除超线只减不加：多空两侧放行 %d 分钟（到点自动恢复）；当前多%s/空%s",
                   mins, (g_trim_block[SIDE_BUY] ? "超线" : "正常"), (g_trim_block[SIDE_SELL] ? "超线" : "正常"));
+   }
+   else if(sparam == "GP_BN38")
+   {
+      // v1.222 手动解锁逆势硬锁：只清硬锁标志 + 设冷却期防立刻重锁，其他风控闸（分数/回撤转向/秒级急冲）照常。
+      // 关键：必须设 g_adv_release_at 冷却，否则 ManageAdverseLock 下一 tick 又按「方向明确+超11笔」重锁——
+      // 这正是 GP_BN6「解除停单」注释说解硬锁、实际却解不掉的原因（它把 g_adv_release_at 清零了）。
+      bool had = (AdverseLocked(SIDE_BUY) || AdverseLocked(SIDE_SELL));
+      int mins = (AdverseLockManualReleaseMin > 0 ? AdverseLockManualReleaseMin : 5);
+      g_adv_lock_until[0] = 0; g_adv_lock_until[1] = 0;
+      g_adv_lock_from[0]  = 0; g_adv_lock_from[1]  = 0;
+      g_adv_lock_dir      = 0;
+      g_adv_calm_from     = 0;
+      g_adv_release_at    = TimeCurrent() + mins * 60;   // 冷却期内 ManageAdverseLock 不上锁（3207 行判断）
+      PrintFormat("【面板】手动解除逆势硬锁：%s，%d 分钟内不自动重锁（分数/回撤转向/秒级急冲等风控闸照常；逆势单仍需过这些闸）",
+                  (had ? "多空两侧硬锁已清除" : "当前无硬锁，已设防锁冷却"), mins);
    }
 
    else if(sparam == "GP_BN11" || sparam == "GP_BN12" || sparam == "GP_BN13" || sparam == "GP_BN14")

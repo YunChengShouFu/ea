@@ -38,9 +38,11 @@ input double MaxLotsPerSideV2     = 0.4;           // 单边累计手数上限�
 input double MaxOrderLots       = 0.2;           // 单笔手数上限
 
 input group "===== 加仓间隔 ====="
-input int    StageSwitchCount   = 15;            // 前 N 笔用间隔①，第 N+1 笔起用间隔②
-input double FixedInterval1     = 100.0;         // 间隔①（点）
-input double FixedInterval2     = 150.0;         // 间隔②（点）
+// v1.234：间隔改为「按下一笔手数」分档，不再按笔数（StageSwitchCount 作废）
+input int    StageSwitchCount   = 15;            // 【已作废 v1.234】原前 N 笔用间隔①/其后间隔②，现按手数分档
+input double FixedInterval1     = 100.0;         // 0.01 手档的加仓间隔（点）
+input double FixedInterval2     = 150.0;         // 0.02 手档的加仓间隔（点）
+input double FixedInterval3     = 200.0;         // v1.234：≥0.05 手档的加仓间隔（点，之后所有档位都用它）
 input bool   EnableATRSpacing   = false;         // ATR 放大间隔（粗粒度开关，一般用下面的自适应）
 input double ATRSpacingThreshold = 5.5;          // H1 ATR 超过该值（价格）触发放大
 input double ATRSpacingMultiplier = 1.5;         // 放大倍数
@@ -283,7 +285,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.233"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.234"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -1599,11 +1601,17 @@ double AdversePoints(const int side)
    return MathMax(0.0, d);
 }
 
-// v1.232：扩距功能已删除——加仓间隔恒为基础间隔，不再因浮亏加深而放大。
-// 保留 side 参数免改调用点；扩距倍数逻辑移除。
+// v1.234：加仓间隔改为「按下一笔手数」分档，不再按笔数（StageSwitchCount 作废）：
+//   0.01 手 → FixedInterval1(100 点)；0.02 手 → FixedInterval2(150 点)；≥0.05 手 → FixedInterval3(200 点，之后所有档位都用)。
+// 纯固定值，不乘 ATR 自适应（与面板「加仓间隔固定不扩距」口径一致；v1.232 扩距已删）。
+// side/count 参数保留免改调用点；下一笔手数由 NextLot 现算。
 double IntervalForSide(const int side, const int count)
 {
-   return IntervalFor(count);
+   double nl = NextLot(side, count, GL());
+   if(nl <= 0.0) nl = InitialLots;                // 手数到顶兜底（真正开仓路径此时 next<=0 已 return，不影响下单）
+   if(nl <= 0.01 + 1e-8) return FixedInterval1;   // 0.01 → 100 点
+   if(nl <= 0.02 + 1e-8) return FixedInterval2;   // 0.02 → 150 点
+   return FixedInterval3;                         // ≥0.05 → 200 点
 }
 
 //==================================================================
@@ -4121,6 +4129,8 @@ double CatchUpSpacing()
 
 bool CatchUpActive(const int side)
 {
+   // v1.234：补仓窗口用户确认彻底关闭——代码级恒关，不受图表旧参数 EnableHaltCatchUp 影响
+   return false;
    if(!EnableHaltCatchUp) return false;
    if(g_catch_left[side] <= 0) return false;
    if(g_catch_until[side] <= TimeCurrent()) return false;
@@ -4177,6 +4187,8 @@ string CatchUpWaitHint(const int side)
 
 void ArmCatchUp(const int halt_dir, const int kind, const double halt_extreme)
 {
+   // v1.234：补仓彻底关闭——开窗入口直接返回，永不再触发密补
+   return;
    if(!EnableHaltCatchUp || CatchUpMaxOrders <= 0) return;
 
    int s0 = -1, s1 = -1;
@@ -6133,7 +6145,7 @@ void PanelUpdate(const bool force = false)
       if(cnt <= 0)
       {
          string one = StringFormat("● %s 空仓 · 首单 %.2f 手 · 间隔 %.0f 点",
-                                   sname, NextLot(side, 0, GL()), g_l2_on ? L2GapPoints : IntervalFor(0));
+                                   sname, NextLot(side, 0, GL()), g_l2_on ? L2GapPoints : IntervalForSide(side, 0));
          RowAdd(t, c, f, sp, n, one, sclr, 11, false, one);
       }
       else
@@ -6147,7 +6159,7 @@ void PanelUpdate(const bool force = false)
          RowAdd(t, c, f, sp, n, head, (pf >= 0 ? CLR_UP : CLR_DOWN), 10, false, headTip);
 
          double iv  = g_l2_on ? L2GapPoints : IntervalForSide(side, cnt) * TsmGapMult(side);
-         double ivb = IntervalFor(cnt);
+         double ivb = IntervalForSide(side, cnt);   // v1.234：基准也按手数分档，避免误报"放宽×"
          bool   cuw = CatchUpActive(side);
          bool   cu  = cuw && CatchUpReady(side) && !TsmCtBlocked(side) && !g_l2_on;
          if(cu) iv = MathMin(iv, CatchUpSpacing());
@@ -6194,7 +6206,7 @@ void PanelUpdate(const bool force = false)
                                       stars, cu_used, CatchUpMaxOrders, CatchUpLots, CatchUpSpacing(),
                                       MathMax(1, (int)MathCeil((g_catch_until[side] - TimeCurrent()) / 60.0)))
                        : StringFormat("补仓 %s 已补满 %d 层 · 恢复 %.0f 点间隔（%d 分内不补）",
-                                      stars, cu_used, IntervalFor(cnt),
+                                      stars, cu_used, IntervalForSide(side, cnt),
                                       MathMax(1, (int)MathCeil((g_catch_cool[side] - TimeCurrent()) / 60.0)));
             RowAdd(t, c, f, sp, n, cst, (CatchUpActive(side) ? C'255,205,60' : CLR_DIM), 9, false, cst);
          }
@@ -6225,8 +6237,8 @@ void PanelUpdate(const bool force = false)
    }
    {
       // v1.232：扩距已删除，面板不再显示扩距状态
-      string one = StringFormat("单侧手数上限：多 %.2f / 空 %.2f（上限启动参数固定；加仓间隔固定不扩距）",
-                                g_cap_side[0], g_cap_side[1]);
+      string one = StringFormat("单侧手数上限：多 %.2f / 空 %.2f（上限启动参数固定）｜加仓间隔按手数：0.01→%.0f / 0.02→%.0f / ≥0.05→%.0f 点（固定不扩距）",
+                                g_cap_side[0], g_cap_side[1], FixedInterval1, FixedInterval2, FixedInterval3);
       swTip += "\n" + one;
       swTxt += StringFormat("上限%.2f/%.2f · ", g_cap_side[0], g_cap_side[1]);
    }
@@ -6713,9 +6725,8 @@ int OnInit()
    g_cap_side[0] = MaxLotsPerSideV2;
    g_cap_side[1] = MaxLotsPerSideV2;
    PrintFormat("单边上限 %.2f 手（面板 ±0.1 按钮可按侧调整），单边最多 %d 笔", MaxLotsPerSideV2, MaxPositionsPerSide);
-   PrintFormat("加仓间隔：前 %d 笔 %.0f 点，之后 %.0f 点%s",
-               StageSwitchCount, FixedInterval1, FixedInterval2,
-               EnableATRSpacing ? StringFormat("（ATR≥%.1f 时 ×%.1f）", ATRSpacingThreshold, ATRSpacingMultiplier) : "");
+   PrintFormat("加仓间隔（v1.234 按下一笔手数分档）：0.01手 %.0f 点 / 0.02手 %.0f 点 / ≥0.05手 %.0f 点（之后全用此档）",
+               FixedInterval1, FixedInterval2, FixedInterval3);
    PrintFormat("滑点检测：%s，超阈%d点暂停%d秒；新闻过滤：%s（%s 重要性≥%d 前%d/后%d分，提前%d分预警，取不到日历自动不拦）",
                (EnableSlipDiag ? "开" : "关"), SlipPausePoints, SlipPauseSec,
                (EnableNewsFilter ? "开" : "关"), NewsCurrencies, NewsImportance, NewsBeforeMin, NewsAfterMin, NewsWarnMin);

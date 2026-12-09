@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.225"
-#property description "双向网格：38档手数阶梯 + 100/150点间隔 + 统一止盈线 + 大单边预测停单 + v1.215超线解锁A+C加固 + v1.225权威方向收口补齐"
+#property version   "1.226"
+#property description "双向网格：38档手数阶梯 + 100/150点间隔 + 统一止盈线 + 大单边预测停单 + v1.215超线解锁A+C加固 + v1.226禁用健康/衰竭首单闸"
 
 #include <Trade\Trade.mqh>
 
@@ -283,7 +283,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.225"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.226"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -5120,10 +5120,12 @@ void ComputeTrendHealth()
 
 bool TrendHealthAgainst(const int side)
 {
+   // v1.226：应用户要求禁用趋势健康闸（与慢趋势闸收口后高度重叠、边际贡献≈0）。
+   // ComputeTrendHealth 照常运行，g_th_dir/g_th_state/g_th_note 仅作面板证据保留。
+   // 需恢复时把下面 return 删掉即可，原判定逻辑完整保留在下方。
+   return false;
    if(InFreePass(side)) return false;   // 放行期：该侧未超 11 笔
    if(!CtBanActive(side)) return false;   // 面板开 或 超11笔自动启用；≤11笔自动关闭
-   // v1.224 B：健康度门槛(g_th_state==1)照旧、方向改用权威 g_trend_dir。
-   // g_th_dir 降级为证据，不再拿它滞后的方向拦单——根治「明明在跌却按涨禁逆势」。
    return (EnableTrendHealth && g_th_on && g_th_state == 1 && g_trend_dir != 0 &&
            side == (g_trend_dir > 0 ? SIDE_SELL : SIDE_BUY));
 }
@@ -5238,8 +5240,12 @@ bool ExBlocksAdd(const int side)     // 衰竭≥3：原趋势方向禁加仓（
            side == (g_ex_dir > 0 ? SIDE_BUY : SIDE_SELL));
 }
 
-bool ExBlocksFirst(const int side)   // 衰竭≥4：解除旧趋势——首单也停（反转须另行确认，不自动反手）
+bool ExBlocksFirst(const int side)   // v1.226：已禁用（原衰竭≥4解旧趋势、首单也停）
 {
+   // v1.226：应用户要求禁用衰竭首单闸——它被状态机 S4（g_ex_state>=2→st=4，同侧同门控）完全覆盖，属重复拦单。
+   // ExBlocksAdd（衰竭加仓闸）、ComputeExhaust（喂状态机S4/反转门槛）、面板证据全部照常保留。
+   // 需恢复时把下面 return 删掉即可，原判定逻辑完整保留在下方。
+   return false;
    if(InFreePass(side)) return false;   // 放行期：该侧未超 11 笔
    if(!CtBanActive(side)) return false;   // 面板开 或 超11笔自动启用；≤11笔自动关闭
    return (EnableTrendExhaust && g_ex_on && g_ex_state >= 3 && g_ex_dir != 0 &&
@@ -6066,23 +6072,19 @@ void PanelUpdate(const bool force = false)
       trendTip += "\n" + one; blockTip += "\n" + one;
       blockTxt += "慢趋势" + (g_trend_dir > 0 ? "涨" : "跌") + "禁逆势 · ";
    }
-   if(EnableTrendHealth && !g_th_on)
-      trendTip += "\n趋势健康 已关闭（结构健康判据不参与）";
-   else if(EnableTrendHealth && g_th_dir != 0 && (g_th_state != 0 || g_th_note != ""))
+   // v1.226：健康闸与衰竭首单闸已禁用——只显示证据，不写入拦截行，避免面板显示"健康禁逆势/衰竭禁单"误导。
+   if(EnableTrendHealth && g_th_dir != 0 && (g_th_state != 0 || g_th_note != ""))
    {
-      string stTxt = (g_th_state == 1 ? "健康·禁逆势" : (g_th_state == 2 ? "衰竭观察" : "不判定"));
-      string one = StringFormat("趋势健康  %s·%s（%s）", (g_th_dir > 0 ? "上涨" : "下跌"), stTxt, g_th_note);
-      trendTip += "\n" + one; blockTip += "\n" + one;
-      if(g_th_state == 1) blockTxt += "健康" + (g_trend_dir > 0 ? "涨" : "跌") + "禁逆势 · ";
+      string one = StringFormat("趋势健康  %s·%s（%s）· 闸已禁用仅作证据", (g_th_dir > 0 ? "上涨" : "下跌"),
+                                (g_th_state == 1 ? "健康" : (g_th_state == 2 ? "衰竭观察" : "不判定")), g_th_note);
+      trendTip += "\n" + one;
    }
-   if(EnableTrendExhaust && !g_ex_on)
-      trendTip += "\n趋势衰竭 已关闭（五级衰竭判据不参与）";
-   else if(EnableTrendExhaust && g_ex_state != 0)
+   if(EnableTrendExhaust && g_ex_state != 0)
    {
-      string one = StringFormat("趋势衰竭  %s %d/5·%s（%s）", (g_ex_dir > 0 ? "上涨" : "下跌"), g_ex_score,
+      string one = StringFormat("趋势衰竭  %s %d/5·%s（%s）· 首单闸已禁用，加仓闸/状态机S4仍生效",
+                                (g_ex_dir > 0 ? "上涨" : "下跌"), g_ex_score,
                                 (g_ex_state == 1 ? "预警" : (g_ex_state == 2 ? "禁趋势加仓" : "解除旧趋势")), g_ex_note);
-      trendTip += "\n" + one; blockTip += "\n" + one;
-      if(g_ex_state > 0) blockTxt += "衰竭" + IntegerToString(g_ex_score) + "/5 · ";
+      trendTip += "\n" + one;
    }
    if(EnableTrendState)
    {
@@ -6545,7 +6547,7 @@ void PanelUpdate(const bool force = false)
       int btn_cols = (inner + 6) / (btn_bw + 6);        // 每行能放的按钮数（含 6px 间隙）
       if(btn_cols < 1) btn_cols = 1;
       if(btn_cols > 6) btn_cols = 6;                    // 最多 6 列，避免面板过宽
-      int btn_rows = (36 + btn_cols - 1) / btn_cols;    // v1.222：35 网格按钮+1 独立明细按钮共几行
+      int btn_rows = (34 + btn_cols - 1) / btn_cols;    // v1.226：33 网格按钮+1 独立明细按钮共几行
       int btn_area_h = 8 + btn_rows * 28;               // 按钮区高（上方留 8px 间隙）
       h = pad + 10 + 26 + rows_h + btn_area_h + pad;
 
@@ -6619,9 +6621,9 @@ void PanelUpdate(const bool force = false)
    if(btn_cols > 6) btn_cols = 6;
    int by  = cy + 8;                                   // 信息区最后一行下方 8px 开始
 
-   // v1.222：35 个按钮按网格绘制（新增 GP_BN38 解锁硬锁）；明细按钮 GP_BN35 单独钉在空单持仓信息右侧（见下）
-   int    bnum[35] = {1,2,3,4,6,16,7,8,5,25,26,30,29,9,10,11,12,13,14,17,18,19,20,21,22,23,24,15,27,31,32,33,34,37,38};
-   string btxt2[35] = {g_paused ? "继续开单" : "暂停开单", "平多单", "平空单", "全部平仓",
+   // v1.226：33 个按钮按网格绘制（健康度GP_BN23/衰竭GP_BN24已禁用并隐藏）；明细按钮 GP_BN35 单独钉在空单持仓信息右侧（见下）
+   int    bnum[33] = {1,2,3,4,6,16,7,8,5,25,26,30,29,9,10,11,12,13,14,17,18,19,20,21,22,15,27,31,32,33,34,37,38};
+   string btxt2[33] = {g_paused ? "继续开单" : "暂停开单", "平多单", "平空单", "全部平仓",
                        "解除停单", "恢复守卫", "停多单", "停空单",
                        (TrailAny() ? "动态止盈·开" : "动态止盈·关"), "补仓1笔",
                        (g_freepass_limit_on ? "11单限制·开" : "11单限制·关"),
@@ -6630,12 +6632,12 @@ void PanelUpdate(const bool force = false)
                        (g_trail_side[0] ? "动态止盈多·开" : "动态止盈多·关"), (g_trail_side[1] ? "动态止盈空·开" : "动态止盈空·关"),
                        "多上限+0.1", "多上限-0.1", "空上限+0.1", "空上限-0.1",
                        (g_ctban_on ? "逆势禁令·开" : "逆势禁令·关"), (g_l2_on ? "第二层·开" : "第二层·关"), (g_tw_on ? "趋势预警·开" : "趋势预警·关"), (g_tsm_on ? "趋势状态机·开" : "趋势状态机·关"),
-                       (g_big_on ? "大单边·开" : "大单边·关"), (g_slow_on ? "慢趋势·开" : "慢趋势·关"), (g_th_on ? "健康度·开" : "健康度·关"), (g_ex_on ? "衰竭·开" : "衰竭·关"), (g_expand_deep ? "扩距·开" : "扩距·关"), "止盈摊平",
+                       (g_big_on ? "大单边·开" : "大单边·关"), (g_slow_on ? "慢趋势·开" : "慢趋势·关"), (g_expand_deep ? "扩距·开" : "扩距·关"), "止盈摊平",
                        "多单追单对冲", "空单追单对冲",
                        (g_hedge_auto[SIDE_BUY]  ? "多单追单对冲自动·开" : "多单追单对冲自动·关"),
                        (g_hedge_auto[SIDE_SELL] ? "空单追单对冲自动·开" : "空单追单对冲自动·关"),
                        "超线解锁", "解锁硬锁"};
-   for(int i = 0; i < 35; i++)
+   for(int i = 0; i < 33; i++)
    {
       int col = i % btn_cols;
       int row = i / btn_cols;
@@ -7087,30 +7089,13 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
    }
    else if(sparam == "GP_BN23")
    {
-      g_th_on = !g_th_on;
-      if(!g_th_on)
-      {
-         g_th_dir   = 0;
-         g_th_state = 0;
-         g_th_note  = "";
-         Print("【面板】健康度·关：结构健康判据（效率/回撤深度/新高幅度/EMA21斜率）不参与，不再据此拦逆势；大单边/慢趋势/预警/衰竭/状态机仍独立生效");
-      }
-      else
-         Print("【面板】健康度·开：结构健康时即使 ADX 低也拦逆势开仓");
+      // v1.226：健康度闸已禁用、按钮已隐藏；保留分支仅防旧图表残留对象误触，不再切换状态。
+      Print("【面板】健康度闸已于 v1.226 禁用（按钮隐藏），如需恢复请改回源码");
    }
    else if(sparam == "GP_BN24")
    {
-      g_ex_on = !g_ex_on;
-      if(!g_ex_on)
-      {
-         g_ex_dir   = 0;
-         g_ex_score = 0;
-         g_ex_state = 0;
-         g_ex_note  = "";
-         Print("【面板】衰竭·关：五级衰竭判据不参与（不再逐步解除旧趋势权限、不再放宽反转确认门槛）；大单边/慢趋势/健康度/预警/状态机仍独立生效");
-      }
-      else
-         Print("【面板】衰竭·开：≥2 预警 / ≥3 原趋势禁加仓 / ≥4 解除旧趋势+反转门槛放宽");
+      // v1.226：衰竭首单闸已禁用、按钮已隐藏；g_ex_on 保持开以维持衰竭加仓闸与状态机S4。
+      Print("【面板】衰竭首单闸已于 v1.226 禁用（按钮隐藏）；衰竭加仓闸与状态机S4仍照常工作");
    }
    else if(sparam == "GP_BN9")
    {

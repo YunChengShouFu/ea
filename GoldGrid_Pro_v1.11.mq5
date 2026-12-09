@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.224"
-#property description "双向网格：38档手数阶梯 + 100/150点间隔 + 统一止盈线 + 大单边预测停单 + v1.215超线解锁A+C加固 + v1.224唯一权威方向收口"
+#property version   "1.225"
+#property description "双向网格：38档手数阶梯 + 100/150点间隔 + 统一止盈线 + 大单边预测停单 + v1.215超线解锁A+C加固 + v1.225权威方向收口补齐"
 
 #include <Trade\Trade.mqh>
 
@@ -283,7 +283,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.224"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.225"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -478,6 +478,11 @@ int      g_sc_raw = 0;   // 纯收盘判据原始分（不含实时升分）：�
 // v1.224 B 语义收口：唯一权威趋势方向。每 tick 由 ResolveTrendDirection() 裁决一次，
 // 所有「判当前是否逆势」的闸统一读它；各 Compute* 的 g_xxx_dir 降级为证据/快照，仅供面板与评分燃料。
 int      g_trend_dir = 0;
+// v1.225 P2：横盘放行期 BigTrendScore 会故意把方向清 0（避免面板挂方向/分数闸升分），
+// 但权威方向不能跟着消失——否则超 11 笔侧的慢趋势/健康/预警/状态机全部放假。
+// 这里记住横盘前最后一个有效方向，横盘期兜底用；≤11 笔侧仍由各闸 InFreePass 放行，不受影响。
+int      g_trend_last_dir = 0;
+bool     g_trend_stale = false;     // 权威方向是否来自横盘兜底（面板标注用，避免横盘仍挂旧方向误导）
 
 //==================================================================
 // 通用小工具
@@ -3139,6 +3144,22 @@ void ResolveTrendDirection()
 {
    int d = 0;
    BigTrendScore(d);          // 刷新/读取本秒裁决方向（每秒缓存，直冲/回撤/横盘/净分已在内部排序）
+   // v1.225 P2：BigTrendScore 在横盘放行(g_stall_rel)时会把方向清 0。
+   // 那是给「分数闸升分/面板三行挂方向」用的语义，不该让拦单方向一起消失：
+   // ≤11 笔侧本来就由各闸的 InFreePass(side) 放行；超 11 笔侧必须继续受方向闸保护。
+   // 这里横盘期沿用最后有效方向兜底；真出现强直冲时 BigTrendScore 已覆盖成新方向，不受影响。
+   if(d != 0)
+   {
+      g_trend_last_dir = d;
+      g_trend_stale = false;
+   }
+   else if(g_stall_rel && g_trend_last_dir != 0)
+   {
+      d = g_trend_last_dir;
+      g_trend_stale = true;
+   }
+   else
+      g_trend_stale = false;
    g_trend_dir = d;
 }
 
@@ -5239,7 +5260,9 @@ void ComputeTsm()
 {
    if(!EnableTrendState || !g_tsm_on) { g_tsm_state = 0; g_tsm_dir = 0; g_tsm_lower_from = 0; return; }
    // v1.224 B：状态机方向统一读权威 g_trend_dir；原先 g_sc_dir/g_slow_dir/g_tw_dir 三选一
-   // 会在快信号与慢结构分裂时定错方向（截图现场）。状态分级阈值(g_tw_level/sc/g_slow_dir)保持不动。
+   // 会在快信号与慢结构分裂时定错方向（截图现场）。状态分级阈值(sc/g_tw_level/g_slow_dir)保持不动。
+   // v1.225 P0：晋升/降级两条路径统一写 g_tsm_dir = d，杜绝「等级在、方向空/旧」的下游闸放假。
+   // 方向不缺值由 v1.225 P2 的 g_trend_last_dir 横盘兜底保证；升 S2 的门槛仍用 g_slow_dir 证据，不放宽。
    int sc = g_sc_val;
    int d = g_trend_dir;
 
@@ -5256,7 +5279,7 @@ void ComputeTsm()
    {
       g_tsm_lower_from = 0;
       g_tsm_state = st;
-      if(d != 0 || st == 0) g_tsm_dir = d;
+      g_tsm_dir = d;                                                                // v1.225 P0：与降级路径一致
    }
    else
    {
@@ -5465,8 +5488,8 @@ string CanOpenDetail(const int side, const bool l2first)
    if(TsmBlocksOldDir(side))        return "状态机S4禁追旧向";
    if(TsmTrendCapBlock(side))       return "顺势限额触顶（手数/笔数）";
    if(TwBlocksFirst(side))
-      return StringFormat("趋势预警二级 %d/%d 指%s（大单边已同向确认）", g_tw_cnt, TwLevel2Count,
-                          (g_tw_dir > 0 ? "涨" : "跌"));
+      return StringFormat("趋势预警二级 %d/%d 权威%s（大单边已同向确认）", g_tw_cnt, TwLevel2Count,
+                          (g_trend_dir > 0 ? "涨" : "跌"));
    int b15 = Bars(_Symbol, PERIOD_M15), b1 = Bars(_Symbol, PERIOD_H1), b4 = Bars(_Symbol, PERIOD_H4);
    if(!l2first && (b15 < 60 || b1 < 60 || b4 < 20))
       return StringFormat("历史K线不足 M15 %d / H1 %d / H4 %d（下限 60/60/20）", b15, b1, b4);
@@ -5510,14 +5533,15 @@ void TryOpenFirst(const int side)
                                                  why = StringFormat("近 %d 秒急%s %.1f×ATR，暂缓逆势首单",
                                                                    FastBurstSec, (g_burst_dir > 0 ? "涨" : "跌"), MathAbs(g_burst));
    else if(SlowTrendAgainst(side))
-                                                 why = StringFormat("慢趋势闸门：近 %d 根 M15 净%s %.1f×ATR → 不逆势开仓",
-                                                                   SlowTrendBars, (g_slow_dir > 0 ? "涨" : "跌"), g_slow_disp);
+                                                 why = StringFormat("慢趋势闸门：权威方向%s → 不逆势开仓（M15 证据 净%s %.1f×ATR）",
+                                                                   (g_trend_dir > 0 ? "涨" : "跌"),
+                                                                   (g_slow_dir > 0 ? "涨" : "跌"), g_slow_disp);
    else if(TrendHealthAgainst(side))
-                                                 why = StringFormat("趋势健康度：%s结构仍健康（%s）→ 不逆势开仓",
-                                                                   (g_th_dir > 0 ? "上涨" : "下跌"), g_th_note);
+                                                 why = StringFormat("趋势健康度：权威方向%s 结构仍健康（%s）→ 不逆势开仓",
+                                                                   (g_trend_dir > 0 ? "上涨" : "下跌"), g_th_note);
    else if(TwBlocksFirst(side))
-                                                 why = StringFormat("趋势预警二级：%d/%d 信号指%s → 禁逆势首单（准备对冲）",
-                                                                   g_tw_cnt, TwLevel2Count, (g_tw_dir > 0 ? "涨" : "跌"));
+                                                 why = StringFormat("趋势预警二级：%d/%d 权威%s → 禁逆势首单（准备对冲）",
+                                                                   g_tw_cnt, TwLevel2Count, (g_trend_dir > 0 ? "涨" : "跌"));
    else if(!InFreePass(side) && EnableChaseGuard && g_burst_dir == DirOf(side) && MathAbs(g_burst) >= ChaseBurstAtr)
                                                  why = StringFormat("近 %d 秒同向已%s %.1f×ATR，追高风险 → 等回撤再开",
                                                                    FastBurstSec, (g_burst_dir > 0 ? "涨" : "跌"), MathAbs(g_burst));
@@ -5964,10 +5988,12 @@ void PanelUpdate(const bool force = false)
    string blockTxt = "";
    // v1.224 B：趋势短行最前面展示唯一权威方向，所有判逆势闸都按它拦单，避免各模块方向打架误导。
    {
+      string staleTag = (g_trend_stale ? "（横盘沿用·仅保超11笔侧）" : "");
       string authTxt = (g_trend_dir > 0 ? "权威方向 涨（禁逆势空）" :
-                        (g_trend_dir < 0 ? "权威方向 跌（禁逆势多）" : "权威方向 无（方向未明确）"));
-      trendTip += "\n" + authTxt + "｜v1.224 起慢趋势/健康/预警/状态机均以此方向为准";
-      trendTxt += " ｜" + (g_trend_dir > 0 ? "权威↑涨" : (g_trend_dir < 0 ? "权威↓跌" : "权威—"));
+                        (g_trend_dir < 0 ? "权威方向 跌（禁逆势多）" : "权威方向 无（方向未明确）")) + staleTag;
+      trendTip += "\n" + authTxt + "｜v1.224 起慢趋势/健康/预警/状态机均以此方向为准；横盘期沿用最后方向，≤11笔侧仍放行";
+      trendTxt += " ｜" + (g_trend_dir > 0 ? "权威↑涨" : (g_trend_dir < 0 ? "权威↓跌" : "权威—")) +
+                  (g_trend_stale ? "·横盘沿用" : "");
    }
 
    // 秒级急冲：只在触发时进短行，数值与结论都进悬停
@@ -6021,18 +6047,22 @@ void PanelUpdate(const bool force = false)
       trendTip += "\n趋势预警 已关闭（M5 抢跑器不参与判断）";
    else if(EnableTwWarn && g_tw_level > 0)
    {
-      string one = StringFormat("趋势预警%s级 %s（%d/5 信号）→ %s",
-                                (g_tw_level >= 2 ? "二" : "一"), (g_tw_dir > 0 ? "上涨" : "下跌"), g_tw_cnt,
+      // v1.225 P1：拦单方向读权威；预警器自身方向降级为「证据」，不再冒充拦截方向
+      string one = StringFormat("趋势预警%s级 权威%s·禁逆势（%d/5 信号，预警器证据指%s）→ %s",
+                                (g_tw_level >= 2 ? "二" : "一"),
+                                (g_trend_dir > 0 ? "涨" : (g_trend_dir < 0 ? "跌" : "无")), g_tw_cnt,
+                                (g_tw_dir > 0 ? "涨" : (g_tw_dir < 0 ? "跌" : "无")),
                                 (g_tw_level >= 2 ? "禁逆势首单·准备对冲" : "禁逆势加仓"));
       trendTip += "\n" + one; blockTip += "\n" + one;
       blockTxt += "预警" + (g_tw_level >= 2 ? "二级禁首单" : "一级禁加仓") + " · ";
    }
    if(EnableSlowTrend && !g_slow_on)
       trendTip += "\n慢趋势闸门 已关闭（M15 位移判据不参与）";
-   else if(EnableSlowTrend && g_slow_dir != 0)
+   // v1.225 P1：触发条件由 g_slow_dir != 0 改为权威 g_trend_dir != 0，与 SlowTrendAgainst 拦单同源
+   else if(EnableSlowTrend && g_trend_dir != 0)
    {
-      string one = StringFormat("慢趋势闸门  近%d根M15净%s %.1f×ATR → 禁逆势开仓", SlowTrendBars,
-                                (g_slow_dir > 0 ? "涨" : "跌"), g_slow_disp);
+      string one = StringFormat("慢趋势闸门  权威%s·禁逆势（近%d根M15 净%.1f×ATR 证据）→ 禁逆势开仓",
+                                (g_trend_dir > 0 ? "涨" : "跌"), SlowTrendBars, g_slow_disp);
       trendTip += "\n" + one; blockTip += "\n" + one;
       blockTxt += "慢趋势" + (g_trend_dir > 0 ? "涨" : "跌") + "禁逆势 · ";
    }

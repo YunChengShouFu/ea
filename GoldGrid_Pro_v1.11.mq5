@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.261"
-#property description "双向网格：38档手数阶梯 + 前15单100点/之后150点间隔 + 统一止盈线 + 大单边预测停单 + v1.261短周期方向翻转(M15持续同向净推进翻权威方向,修H4锁涨慢跌被判顺势多单满仓;带效率/反向实体/确认秒数防抖)"
+#property version   "1.262"
+#property description "双向网格：38档手数阶梯 + 前15单100点/之后150点间隔 + 统一止盈线 + 大单边预测停单 + v1.262单边顺势侧0.02起逐笔拉大间隔(200→300→400不封顶,0.01照旧,逆势侧维持全拦)"
 
 #include <Trade\Trade.mqh>
 
@@ -51,6 +51,13 @@ input group "===== 加仓间隔 ====="
 input int    IntervalSwitchCount = 15;           // 前多少单用 100 点档（默认15；从下一单起用 150 点档）
 input double FixedInterval1     = 100.0;         // 前 N 单的加仓间隔（点）
 input double FixedInterval2     = 150.0;         // 第 N+1 单起的加仓间隔（点）
+// v1.262：单边顺势侧「0.02起逐笔拉大间隔」——没单边照旧(100/150)，单边时只让顺势侧从0.02那笔起拉大。
+// 判据复用现有分数闸 BigTrendScore(dir) 的 dir≠0 且 sc≥AutoSideOffScoreV1(=3)：与自动停侧同一时刻、同一判据，最早触发。
+// 手数阶梯 0.01×7 → 0.02×4 → …：前7笔0.01照旧(100/150)，第8笔(首笔0.02)起 = Base + (已铺0.02+笔数)×Step，不封顶。
+// 用 V1 后缀重置图表旧值；改这些参数免重编译，重挂即生效。
+input bool   EnableWideGapTrendV1   = true;      // v1.262 单边顺势侧0.02起逐笔拉大间隔总开关
+input double WideGapTrendBaseV1     = 200.0;     // v1.262 首笔0.02的间隔（点）：200
+input double WideGapTrendStepV1     = 100.0;     // v1.262 之后每多一笔0.02+再加的点数：100（200→300→400…不封顶）
 // --- 波动自适应：间隔与止盈同倍数放大。100 点间隔遇上 H1 ATR=$21 的行情，一根 K 线就走穿 20 层 ---
 input bool   EnableAtrAdaptive  = false;         // 间隔/止盈按 H1 ATR 自适应放大（默认关＝对齐参考EA固定间隔）
 input double AtrAdaptRef        = 8.0;           // 基准波动：H1 ATR=该值（价格）时用原始间隔/止盈
@@ -314,7 +321,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.261"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.262"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -1860,15 +1867,47 @@ double NextLot(const int side, const int count, const int layer = 0)
    return NormalizeLots(lots);
 }
 
+// v1.262：单边顺势侧「0.02 起逐笔拉大间隔」。
+//   判据完全复用自动停侧的每秒缓存 g_sc_dir/g_sc_val（BigTrendScore 在 OnTick 早段刷新，EvalAutoSideOff 同源）：
+//   方向明确(g_sc_dir≠0) 且 分数≥AutoSideOffScoreV1(=3) 才算单边；只作用顺势侧(DirOf(side)==g_sc_dir)。
+//   手数阶梯 0.01×7 → 0.02×4 → …：准备开的下一笔仍是 0.01 → 返回 0（用原 100/150 档，照旧）。
+//   从首笔 0.02 起：间隔 = Base + (该侧已铺 0.02+ 笔数)×Step，即 200→300→400…，不封顶。
+//   已铺 0.02+ 笔数口径与 NextLot 阶梯一致（排除链/深水/追势/补仓单、按 GL() 分层）。
+//   没单边、逆势侧、功能关 → 一律返回 0，调用方走原间隔。
+double WideTrendGapForSide(const int side, const int count)
+{
+   if(!EnableWideGapTrendV1) return 0.0;
+   if(g_sc_dir == 0 || g_sc_val < AutoSideOffScoreV1) return 0.0;   // 没到单边分数闸（与自动停侧同一判据）
+   if(DirOf(side) != g_sc_dir) return 0.0;                          // 只拉大顺势侧，逆势侧照旧/本就被拦
+
+   double nl = NextLot(side, count, GL());                          // 下一笔要开的手数
+   if(nl <= 0.0 || nl < 0.02 - 1e-8) return 0.0;                   // 还是 0.01 → 正常间隔
+
+   int big = 0;                                                     // 该侧已铺 0.02+ 的网格笔数
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong t = PositionGetTicket(i);
+      if(t == 0 || !IsMine(t)) continue;
+      if(IsChainTicket(t) || IsDeepTicket(t) || IsRushTicket(t)) continue;
+      if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
+      if(!PosInLayer(t, GL())) continue;
+      if(IsCatchUpPosition()) continue;
+      if(PositionGetDouble(POSITION_VOLUME) >= 0.02 - 1e-8) big++;
+   }
+   return WideGapTrendBaseV1 + big * WideGapTrendStepV1;            // 200 + big*100，不封顶
+}
+
 // v1.242：加仓间隔改回「按笔数」分档（用户要求），不再按手数：
 //   每侧第 1~IntervalSwitchCount 单（默认15）→ FixedInterval1(100 点)；第 16 单起 → FixedInterval2(150 点)。
 // count 传的是该侧当前层网格持仓笔数：count<15 时准备开的是第 1~15 笔；count>=15 时准备开第 16 笔。
 // 手数阶梯照旧按 NextLot 爬升，只是不再决定间隔；纯固定值，不乘 ATR 自适应（v1.232 扩距已删）。
+// v1.262：叠加「单边顺势侧 0.02 起拉大间隔」，没单边/逆势侧/0.01 阶段仍走原 100/150 档。
 // side 参数保留免改调用点。
 double IntervalForSide(const int side, const int count)
 {
-   if(count < IntervalSwitchCount) return FixedInterval1;   // 前 N 单：100 点
-   return FixedInterval2;                                   // 第 N+1 单起：150 点（原 200 点档已废）
+   double base = (count < IntervalSwitchCount) ? FixedInterval1 : FixedInterval2;   // 前 N 单 100 点 / 之后 150 点
+   double wg   = WideTrendGapForSide(side, count);                  // v1.262 单边顺势侧拉大（返回 0=不拉）
+   return (wg > base) ? wg : base;
 }
 
 //==================================================================
@@ -6558,9 +6597,10 @@ void PanelUpdate(const bool force = false)
    }
    {
       // v1.232：扩距已删除，面板不再显示扩距状态
-      string one = StringFormat("单侧手数上限：多 %.2f / 空 %.2f（上限启动参数固定）｜加仓间隔按笔数：前%d单→%.0f / 之后→%.0f 点（固定不扩距）"
+      string one = StringFormat("单侧手数上限：多 %.2f / 空 %.2f（上限启动参数固定）｜加仓间隔：前%d单→%.0f / 之后→%.0f 点\n单边顺势侧0.02起逐笔拉大：%s（%.0f→+%.0f/笔，不封顶；0.01照旧）"
                                 "\n手数档位刹车：%s（欲开≥%.2f手且有单边苗头→逆势侧压回 %.2f 小档摊平，顺势侧不刹）",
                                 g_cap_side[0], g_cap_side[1], IntervalSwitchCount, FixedInterval1, FixedInterval2,
+                                (EnableWideGapTrendV1 ? "开" : "关"), WideGapTrendBaseV1, WideGapTrendStepV1,
                                 (EnableLotBrakeV3 ? "开" : "关"), BrakeTriggerLot, BrakeSmallLot);
       swTip += "\n" + one;
       swTxt += StringFormat("上限%.2f/%.2f · ", g_cap_side[0], g_cap_side[1]);
@@ -7035,8 +7075,10 @@ int OnInit()
    g_cap_side[0] = MaxLotsPerSideV2;
    g_cap_side[1] = MaxLotsPerSideV2;
    PrintFormat("单边上限 %.2f 手（面板 ±0.1 按钮可按侧调整），单边最多 %d 笔", MaxLotsPerSideV2, MaxPositionsPerSide);
-   PrintFormat("加仓间隔（v1.242 按笔数分档）：每侧前 %d 单 %.0f 点 / 第 %d 单起 %.0f 点（固定不扩距；原按手数的 200 点档已废）",
+   PrintFormat("加仓间隔（v1.242 按笔数分档）：每侧前 %d 单 %.0f 点 / 第 %d 单起 %.0f 点",
                IntervalSwitchCount, FixedInterval1, IntervalSwitchCount + 1, FixedInterval2);
+   PrintFormat("v1.262 单边顺势侧0.02起逐笔拉大间隔：%s（首笔0.02→%.0f点，之后每多一笔+%.0f，不封顶；0.01照旧、逆势侧维持全拦）",
+               (EnableWideGapTrendV1 ? "开" : "关"), WideGapTrendBaseV1, WideGapTrendStepV1);
    PrintFormat("滑点检测：%s，超阈%d点暂停%d秒；新闻过滤：%s（%s 重要性≥%d 前%d/后%d分，提前%d分预警，取不到日历自动不拦）",
                (EnableSlipDiag ? "开" : "关"), SlipPausePoints, SlipPauseSec,
                (EnableNewsFilter ? "开" : "关"), NewsCurrencies, NewsImportance, NewsBeforeMin, NewsAfterMin, NewsWarnMin);

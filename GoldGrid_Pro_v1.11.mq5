@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.260"
-#property description "双向网格：38档手数阶梯 + 前15单100点/之后150点间隔 + 统一止盈线 + 大单边预测停单 + v1.260默认魔术号改999(MagicNumberV2强制重置图表旧值20261202,仅标记新单不影响认单)"
+#property version   "1.261"
+#property description "双向网格：38档手数阶梯 + 前15单100点/之后150点间隔 + 统一止盈线 + 大单边预测停单 + v1.261短周期方向翻转(M15持续同向净推进翻权威方向,修H4锁涨慢跌被判顺势多单满仓;带效率/反向实体/确认秒数防抖)"
 
 #include <Trade\Trade.mqh>
 
@@ -29,6 +29,15 @@ input bool   EnableRealtimeBoost  = true;         // 实时强信号升分（默
 input int    RealtimeBoostCap     = 6;            // 升分封顶（≤6 只停逆势侧；7 会触发双向停，别轻易改）
 input double RtBoostAddAtr        = 2.0;          // 实时强度≥该×ATR → 至少 5 分（停逆势加仓）
 input double RtBoostFirstAtr      = 3.0;          // 实时强度≥该×ATR → 至少 6 分（停逆势首单+加仓）
+// v1.261 短周期方向翻转：修「H4背景把权威方向锁死在涨、但M15持续净跌→多单当顺势加到满仓」。
+//   用已收盘 M15 的累计净推进+路径效率+确认秒数，直接翻权威方向（早、且不依赖 g_slow_dir 的30秒时序）。
+input bool   EnableShortFlipV1    = true;         // v1.261 短周期方向翻转总开关（关=退回旧方向裁决；V1重置图表旧值）
+input int    ShortFlipBarsV1      = 5;            // 回看已收盘 M15 根数（5根=1h15；越小越早）
+input double ShortFlipDispAtrV1   = 0.8;          // 净推进门槛×ATR（0.8=有苗头就翻；过大会判晚，过小震荡误翻）
+input double ShortFlipEffMinV1    = 0.5;          // 路径效率下限（净位移/总路程，过滤来回震荡）
+input double ShortFlipRevAtrV1    = 0.5;          // 最近一根反向实体≥该×ATR 则不翻（防刚转向假翻转；0=关此保护）
+input int    ShortFlipConfirmSecV1= 20;           // 新方向持续确认秒数（防边缘抖动来回翻；0=立即）
+input int    ShortFlipMinScoreV1  = 4;            // 翻转时分数打底到该值（4=拦逆势加仓；0=只翻方向不打底）
 input double ThEffFloor          = 0.15;         // 趋势健康度：路径效率低于此值按震荡处理，不判趋势
 
 input group "===== 手数阶梯（对齐参考EA 38档） ====="
@@ -305,7 +314,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.260"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.261"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -494,6 +503,10 @@ bool     g_selfcheck_done = false;
 datetime g_sc_t   = 0;
 int      g_sc_val = 0;
 int      g_sc_dir = 0;
+// v1.261 短周期方向翻转确认状态（仅 BigTrendScore 每秒裁决时用，防边缘抖动来回翻）
+int      g_sf_dir      = 0;       // 已确认的短周期方向 +1/-1/0
+int      g_sf_raw      = 0;       // 上一秒的原始短周期方向（用于判定"方向刚变化"）
+datetime g_sf_since    = 0;       // 原始方向起始时间（确认秒数用）
 int      g_sc_raw = 0;   // 纯收盘判据原始分（不含实时升分）：急停闸 FastStopMinScoreV2 专用，防止升分误复活双向停单
 // v1.224 B 语义收口：唯一权威趋势方向。每 tick 由 ResolveTrendDirection() 裁决一次，
 // 所有「判当前是否逆势」的闸统一读它；各 Compute* 的 g_xxx_dir 降级为证据/快照，仅供面板与评分燃料。
@@ -2879,6 +2892,69 @@ int ComputeFeatures(const int sh1, const int sh15, const int sh4,
    return score;
 }
 
+//==================================================================
+// v1.261 短周期方向翻转：H4/H1 大周期背景把净分方向锁死在 +1（涨），
+//   但 M15 已持续同向净跌（如 12-10 慢跌 3841→3826）时，净分方向翻不动，
+//   导致多单被当"顺势"一路加到满仓、空单（真顺势）反被慢趋势闸拦。
+//   本判据用已收盘 M15 的累计净推进 + 路径效率 + 最近一根反向实体保护，
+//   直接裁决一个短周期方向，持续确认够秒数后翻转权威 dir。
+//   自包含读 K 线，不依赖 g_slow_dir 的 30 秒刷新时序。
+//   只用已收盘 K（shift 从 1 起），避免进行中 K 线抖动造成方向来回翻。
+// 返回：+1 翻涨 / -1 翻跌 / 0 不翻（含参数关、数据不足、震荡、未确认）。
+//==================================================================
+int ShortSwingFlipDir()
+{
+   if(!EnableShortFlipV1) return 0;
+   int nb = MathMax(3, ShortFlipBarsV1);
+   if(Bars(_Symbol, PERIOD_M15) < nb + 5) return 0;
+
+   double atr = BufValue(g_h_atr_m15, 0, 1);   // 已收盘 M15 的 ATR
+   if(atr <= 0.0) return 0;
+
+   double cEnd = iClose(_Symbol, PERIOD_M15, 1);        // 最近一根已收盘
+   double cBeg = iClose(_Symbol, PERIOD_M15, 1 + nb);   // nb 根前
+   if(cEnd <= 0.0 || cBeg <= 0.0) return 0;
+
+   double net = cEnd - cBeg;
+   double absnet = MathAbs(net);
+   if(absnet / atr < ShortFlipDispAtrV1) return 0;      // 净推进不够 → 不翻
+
+   // 路径效率：净位移 / 总路程，过滤来回震荡（效率太低=震荡，别翻）
+   double path = 0.0;
+   double prev = cEnd;
+   for(int i = 1; i <= nb; i++)
+   {
+      double ci = iClose(_Symbol, PERIOD_M15, i);
+      if(ci <= 0.0) return 0;
+      path += MathAbs(prev - ci);
+      prev = ci;
+   }
+   if(path <= 0.0 || absnet / path < ShortFlipEffMinV1) return 0;
+
+   int raw = (net > 0.0 ? 1 : -1);
+
+   // 最近一根反向实体保护：刚出现大反向 K（可能转势）→ 不急着翻
+   if(ShortFlipRevAtrV1 > 0.0)
+   {
+      double cPrev = iClose(_Symbol, PERIOD_M15, 2);
+      if(cPrev > 0.0)
+      {
+         bool rev = (raw > 0 && cEnd < cPrev) || (raw < 0 && cEnd > cPrev);
+         if(rev && MathAbs(cEnd - cPrev) / atr >= ShortFlipRevAtrV1) raw = 0;
+      }
+   }
+   if(raw == 0) { g_sf_raw = 0; g_sf_since = 0; g_sf_dir = 0; return 0; }
+
+   // 确认秒数：新方向要持续够秒数才算数（防价格在阈值边缘反复横跳）
+   datetime now = TimeCurrent();
+   if(raw != g_sf_raw) { g_sf_raw = raw; g_sf_since = now; }
+   if(ShortFlipConfirmSecV1 > 0 && now - g_sf_since < ShortFlipConfirmSecV1)
+      return (g_sf_dir != 0 ? g_sf_dir : 0);   // 未确认：沿用旧确认方向，不立即翻
+
+   g_sf_dir = raw;
+   return g_sf_dir;
+}
+
 int BigTrendScore(int &dir)
 {
    // 每秒缓存一次：一个 tick 内会被守卫、停单、面板、CSV 多处调用。
@@ -2906,6 +2982,22 @@ int BigTrendScore(int &dir)
    // 横盘衰竭：单边已停，方向归 0（分数保留供面板显示「未触发」），避免三行一直挂跌/涨
    if(g_stall_rel) dir = 0;   // 只有通过趋势三关的横盘才清方向
 
+   //    v1.261 短周期方向翻转：H4背景把净分锁死在涨、但 M15 已持续同向净推进时，
+   //   让权威方向跟随短周期（慢跌→翻跌→多单变逆势被拦）。分数打底放到 g_sc_raw 存档之后，
+   //   避免污染急停闸用的原始分 g_sc_raw（翻转只是方向证据，不该虚增急停原始分）。
+   //   放在回撤转向/横盘清0之后（它们优先），实时直冲之前（直冲更快更强，可覆盖本翻转）。
+   //   g_stall_rel 横盘时不翻（避免震荡误拦）。
+   bool sf_fired = false;   // v1.261 本秒是否发生短周期翻转（用于分数打底，且不污染急停原始分）
+   if(EnableShortFlipV1 && !g_stall_rel)
+   {
+      int sf = ShortSwingFlipDir();
+      if(sf != 0 && sf != dir)
+      {
+         dir = sf;
+         sf_fired = true;
+      }
+   }
+
    // v1.220 A：实时直冲方向优先。急涨/急跌时 g_rev_dir（回撤转向）会被途中的小回撤
    // 翻成反方向（如 12-09 涨$30，途中回撤让它判"跌"），g_stall_rel 也可能误清方向；
    // 而 g_diag[12]（现价相对 2 根 M15 前开盘）几秒就有读数、不会被小回撤翻盘。
@@ -2920,6 +3012,9 @@ int BigTrendScore(int &dir)
    // 原始收盘分留档：急停闸 FastStopMinScoreV2 必须用它，否则实时升分后会把 M15 急停"复活"→ 双向停单，
    // 违背「只停逆势侧」的设定。这里存的是含方向覆盖、但不含实时升分的分。
    g_sc_raw = sc;
+
+   // v1.261 翻转分数打底（放在 g_sc_raw 之后：只让分数闸/统一停侧看到，不虚增急停原始分）
+   if(sf_fired && ShortFlipMinScoreV1 > 0 && sc < ShortFlipMinScoreV1) sc = ShortFlipMinScoreV1;
 
    // 实时强信号升分：H4/H1/M15 收盘判据要等 K 线收完，非农这种几分钟急拉它还没跟上，
    // 但回撤转向/慢趋势/秒级急冲已经在喊单边。把这些实时强度按 ATR 幅度折算进分数：

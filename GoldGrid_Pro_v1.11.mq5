@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.265"
-#property description "双向网格：38档手数阶梯 + 前15单100点/之后150点间隔 + 统一止盈线 + v1.265放宽趋势节奏(震荡全放:只认大单预测HaltActive拦逆势,其余趋势闸全放行,为正常双向网格;关3分自动停侧+首单5分闸) + 大单边预测停单 + v1.262单边顺势侧0.02起逐笔拉大间隔(200→300→400不封顶) + v1.264单边网格硬顶20笔"
+#property version   "1.266"
+#property description "双向网格：38档手数阶梯 + 前15单100点/之后150点间隔 + 统一止盈线 + v1.265放宽趋势节奏(震荡全放:只认大单预测HaltActive拦逆势,其余趋势闸全放行,为正常双向网格;关3分自动停侧+首单5分闸) + v1.266关闭逆势硬锁(AdverseLockMinutesV2=0,治2分微弱方向就锁逆势5分钟导致没单边也停单) + 大单边预测停单 + v1.262单边顺势侧0.02起逐笔拉大间隔(200→300→400不封顶) + v1.264单边网格硬顶20笔"
 
 #include <Trade\Trade.mqh>
 
@@ -141,7 +141,7 @@ input double CatchUpGapAtr        = 0.6;         // 关1 真缺口：停单极�
 input double CatchUpRetraceAtr    = 0.25;        // 关2 真回撤：价格从极值回落/反弹 ≥该倍数×ATR（确认转向，不是中途停顿）
 input double CatchUpMinLossAtr    = 0.3;         // 关3 仍浮亏：逆势侧整体浮亏 ≥该倍数×ATR（已回本/浮盈就不补）
 // --- 逆势硬锁：大单边升分到6（只停逆势那档）时，给逆势侧上一段时间硬锁，防判据抖动漏单 ---
-input int    AdverseLockMinutes   = 5;           // 逆势硬锁时长（分钟）；6分单边确认即锁逆势侧，期间首单/加仓一律不开；0=关闭
+input int    AdverseLockMinutesV2   = 0;           // v1.266 逆势硬锁：默认0=彻底关闭(v1.265全放后这道闸2分微弱方向就锁逆势5分钟,导致没单边也停单;拦逆势只留大单预测+20笔硬顶)。设>0重新启用,V2重置图表旧值5
 input double AdverseLockScore     = 6.0;         // 触发硬锁的最低大单边分数（默认6；设7=只在双向停单档锁）
 input double AdverseLockReleaseScore = 4.0;      // 硬锁提前解锁：分数跌回该值以下且平静够秒数 → 提前解锁（默认4；0=不提前解，干等满时长）
 input int    AdverseLockReleaseSec = 60;         // 硬锁提前解锁：分数低于解锁线需持续平静的秒数（默认60）
@@ -324,7 +324,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.265"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.266"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -3137,14 +3137,14 @@ void ResolveTrendDirection()
 bool AdverseLocked(const int side)
 {
    if(UniForceActive(side)) return false;   // v1.257 强制解除期：该侧逆势闸让行
-   if(AdverseLockMinutes <= 0) return false;
+   if(AdverseLockMinutesV2 <= 0) return false;
    return (g_adv_lock_until[side] > TimeCurrent());
 }
 
 void ManageAdverseLock()
 {
    datetime now = TimeCurrent();
-   if(AdverseLockMinutes <= 0)
+   if(AdverseLockMinutesV2 <= 0)
    {
       g_adv_lock_until[0] = 0; g_adv_lock_until[1] = 0; g_adv_lock_from[0] = 0; g_adv_lock_from[1] = 0; g_adv_lock_dir = 0;
       g_adv_calm_from = 0; g_adv_release_at = 0;
@@ -3170,7 +3170,7 @@ void ManageAdverseLock()
 
    // 2.5) 提前解锁：锁期内分数跌回解锁线以下且持续平静够秒数 → 提前解除，不必干等满时长。
    // 方案①最短锁定期：上锁未满 AdverseLockMinHoldSec 秒时，即使分数回落也不解锁（防刚锁就解漏单）。
-   // 分数回升则平静计时清零；AdverseLockReleaseSec<=0 时关闭本功能，干等满 AdverseLockMinutes。
+   // 分数回升则平静计时清零；AdverseLockReleaseSec<=0 时关闭本功能，干等满 AdverseLockMinutesV2。
    bool any_lock = (g_adv_lock_until[0] > now || g_adv_lock_until[1] > now);
    int locked_side = -1;
    for(int s = 0; s < 2; s++)
@@ -3216,7 +3216,7 @@ void ManageAdverseLock()
    // v1.228：删除原 `if(CountPositions(adv) <= AdverseLockFreePassV2) return;`——不再有笔数缓冲
    if(g_adv_lock_until[adv] > now) return;                       // 已在锁期内，不反复续
 
-   g_adv_lock_until[adv] = now + AdverseLockMinutes * 60;
+   g_adv_lock_until[adv] = now + AdverseLockMinutesV2 * 60;
    g_adv_lock_from[adv]  = now;                                  // 记录起始时刻（最短锁定期用）
    g_adv_lock_dir = dir;
    if(now - g_adv_lock_log >= 30)
@@ -3224,7 +3224,7 @@ void ManageAdverseLock()
       g_adv_lock_log = now;
       PrintFormat("【逆势硬锁】单边%s %d/10分 · 逆势%s %d笔 → 锁 %d 分钟（v1.228无笔数缓冲，首单/加仓全拦，判据抖动不再漏单；顺势侧照常）",
                   (dir > 0 ? "上涨" : "下跌"), sc, (adv == SIDE_BUY ? "多" : "空"),
-                  CountPositions(adv), AdverseLockMinutes);
+                  CountPositions(adv), AdverseLockMinutesV2);
    }
 }
 

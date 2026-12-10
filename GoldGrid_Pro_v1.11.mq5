@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.264"
-#property description "双向网格：38档手数阶梯 + 前15单100点/之后150点间隔 + 统一止盈线 + 大单边预测停单 + v1.262单边顺势侧0.02起逐笔拉大间隔(200→300→400不封顶) + v1.264单边网格硬顶20笔(MaxPositionsPerSideV3方向无关,到20笔停首单+加仓,治方向判反时顺势侧被套下满仓)"
+#property version   "1.265"
+#property description "双向网格：38档手数阶梯 + 前15单100点/之后150点间隔 + 统一止盈线 + v1.265放宽趋势节奏(震荡全放:只认大单预测HaltActive拦逆势,其余趋势闸全放行,为正常双向网格;关3分自动停侧+首单5分闸) + 大单边预测停单 + v1.262单边顺势侧0.02起逐笔拉大间隔(200→300→400不封顶) + v1.264单边网格硬顶20笔"
 
 #include <Trade\Trade.mqh>
 
@@ -77,16 +77,19 @@ input bool   EnableTpFirewall   = true;          // 已有均价盈利达标时�
 input group "===== 大单边预测（核心） ====="
 input bool   EnableBigTrendGuard  = true;        // 启用大单边预测
 input bool   StopAllOnBigTrend    = true;        // 认出来就双向停单（推荐开）
-// v1.254：用户改口径「只要有单边的意思就拦住」——关掉震荡全放，恢复分级拦截。
-// 分数闸在震荡期也工作：≥4分拦逆势加仓、≥5分连逆势首单也不开。
-// 保险：改 StallFreeAllAdverseV3=true 可退回 v1.236「震荡全放」（需重挂 EA）。
-input bool   StallFreeAllAdverseV3 = false;       // v1.254 震荡全放总闸：默认关=恢复分级拦截（有单边意思就拦）；true=退回震荡全放。V3重置图表旧值true。
+// v1.265：用户改口径「放宽趋势节奏、只用大单预测预判单边、其他趋势不拦逆势、为了正常双向网格」
+//   → 恢复 v1.236「震荡全放」：只要大单预测(HaltActive)没触发，所有逆势闸一律放行，多空都按手数列表下。
+//   防套只剩两道：大单预测急停(HaltActive) + 20笔硬顶(MaxPositionsPerSideV3)。
+//   保险：改 StallFreeAllAdverseV4=false 可退回 v1.254 分级拦截（有单边意思就拦）。
+input bool   StallFreeAllAdverseV4 = true;        // v1.265 震荡全放总闸：默认开=只认大单预测拦逆势、其余趋势闸全放行（正常双向网格）。V4重置图表旧值false。
 input int    GuardBlockAddScoreV2   = 4;          // v1.254 ≥该分拦逆势加仓（5→4更早；V2重置旧值5）
 input int    GuardBlockFirstScoreV2 = 5;          // v1.254 ≥该分连逆势首单也不开（6→5更早；V2重置旧值6）
+// v1.265：首单分数闸也不吃「震荡全放」，用户要正常双向网格 → 加独立开关默认关（V1后缀重置）。需要恢复早拦首单时改回 true。
+input bool   EnableFirstScoreBlockV1 = false;     // v1.265 首单5分闸总开关：默认关=不因分数拦首单（配合震荡全放）；true=恢复有单边意思就拦首单
 input int    GuardStopAllScoreV3    = 7;           // ≥该分：多空全部停止开新单（v1.218 恢复7：撤掉v1.217的6分双向停，让顺风能下；加V3强制重置图表旧值6）
-// v1.255：单边方向明确且分数≥3 → 自动点亮对应「停多单/停空单」（逆势侧首单+加仓一起拦），分数回落自动恢复。
-//   独立于手动按钮、独立于大单边急停：更早一层拦截，面板按钮亮红可见。全部用 V1 后缀重置图表旧值。
-input bool   EnableAutoSideOffV1   = true;        // v1.255 单边≥3分自动停逆势侧（首单+加仓），分数回落自动恢复
+// v1.265：用户要「只用大单预测拦逆势、正常双向网格」→ 关掉 3 分自动停侧（它会提前点亮按钮拦单，与全放冲突）。
+//   V2 后缀重置图表旧值 true→false；如需恢复旧的3分自动停侧，改回 true 即可。
+input bool   EnableAutoSideOffV2   = false;       // v1.265 3分自动停逆势侧：默认关=不提前拦（只认大单预测）。V2重置旧值true。
 input int    AutoSideOffScoreV1    = 3;           // v1.255 自动停侧触发分数（需方向明确 dir≠0）
 input int    AutoSideOffReleaseSecV1= 20;         // v1.255 分数/方向不达标持续该秒数 → 自动解除停侧（防抖）
 // v1.257 统一逆势停侧：把所有逆势闸（分数/急停/判据/新闻）收敛成一个可见可操作的「停多单/停空单」按钮状态。
@@ -321,7 +324,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.264"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.265"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -567,7 +570,7 @@ bool UniAdverseBlocked(const int side, string &why)
 
    // ① 分数闸
    if(AutoSideOff(side))                              why += "自动停侧, ";
-   if(adverse && EnableBigTrendGuard && sc >= GuardBlockFirstScoreV2) why += "首单分数闸, ";
+   if(EnableFirstScoreBlockV1 && adverse && EnableBigTrendGuard && sc >= GuardBlockFirstScoreV2) why += "首单分数闸, ";
    // ② 急停类（HaltBlocksSide 内含逆势硬锁/单边急停/回撤转向等已由 GuardHeartbeat 汇总）
    if(HaltBlocksSide(side))                           why += "单边急停, ";
    if(AdverseLocked(side))                            why += "逆势硬锁, ";
@@ -3950,12 +3953,11 @@ bool HaltActive()
 //   不误伤：手动停单锁(g_lock_until/side_off)、浮亏超线只减不加、顺势侧限额(TsmTrendCapBlock)、
 //           数据/时段/点差/滑点/新闻等底线，均不走这个放行，照常生效。
 //   逆势硬锁(AdverseLocked)也算逆势闸：震荡期一并放行；急停期仍锁。
-//   v1.254：默认 StallFreeAllAdverseV3=false = 不再全放，恢复分级拦截（分数≥4拦加仓、≥5拦首单）。
-//           设 true 才退回 v1.236 震荡全放旧行为。
+//   v1.265：默认 StallFreeAllAdverseV4=true 恢复震荡全放（只认大单预测拦逆势）；设 false 退回分级拦截。
 //==================================================================
 bool WideStallFree()
 {
-   if(!StallFreeAllAdverseV3) return false;   // 保险关：恢复原分级拦截
+   if(!StallFreeAllAdverseV4) return false;   // 保险关：恢复原分级拦截
    return !HaltActive();                      // 没大单边急停 = 震荡(宽口径) → 逆势全放行
 }
 
@@ -3968,7 +3970,7 @@ bool WideStallFree()
 //==================================================================
 void EvalAutoSideOff()
 {
-   if(!EnableAutoSideOffV1 || !EnableBigTrendGuard || !g_guard_on)
+   if(!EnableAutoSideOffV2 || !EnableBigTrendGuard || !g_guard_on)
    {
       // 功能关闭或守卫关：清空自动停侧，避免残留锁死
       for(int s = 0; s < 2; s++)
@@ -5642,7 +5644,7 @@ bool CanOpenNew(const int side, const bool l2first = false)
    {
       int fdir = 0;
       int fsc  = BigTrendScore(fdir);
-      if(!UniForceActive(side) && EnableBigTrendGuard && fdir != 0 && DirOf(side) != fdir && fsc >= GuardBlockFirstScoreV2)
+      if(EnableFirstScoreBlockV1 && !UniForceActive(side) && EnableBigTrendGuard && fdir != 0 && DirOf(side) != fdir && fsc >= GuardBlockFirstScoreV2)
       {
          static datetime first_log = 0;
          if(TimeCurrent() - first_log >= 60)

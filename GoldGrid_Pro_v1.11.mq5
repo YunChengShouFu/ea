@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.263"
-#property description "双向网格：38档手数阶梯 + 前15单100点/之后150点间隔 + 统一止盈线 + 大单边预测停单 + v1.262单边顺势侧0.02起逐笔拉大间隔(200→300→400不封顶) + v1.263单边网格硬顶12笔(MaxPositionsPerSideV2方向无关,到12笔停首单+加仓,治方向判反时顺势侧被套下满仓)"
+#property version   "1.264"
+#property description "双向网格：38档手数阶梯 + 前15单100点/之后150点间隔 + 统一止盈线 + 大单边预测停单 + v1.262单边顺势侧0.02起逐笔拉大间隔(200→300→400不封顶) + v1.264单边网格硬顶20笔(MaxPositionsPerSideV3方向无关,到20笔停首单+加仓,治方向判反时顺势侧被套下满仓)"
 
 #include <Trade\Trade.mqh>
 
@@ -18,7 +18,7 @@ input long   MagicNumberV2       = 999;           // v1.260 魔术号默认改99
 input bool   ManageAllMagics    = true;          // 认所有单：true=本品种全部持仓都管（手动单/别的EA的单也算）
 input string OrderComment       = "GoldGridPro"; // 订单注释
 input int    SlippagePoints     = 30;            // 允许滑点（点）
-input int    MaxPositionsPerSideV2 = 12;           // v1.263 单边网格最大笔数硬顶（方向无关：任一侧到12笔就停首单+加仓；V2重置图表旧值40；顺势链单另算走TrendChainMaxOrders）
+input int    MaxPositionsPerSideV3 = 20;           // v1.264 单边网格最大笔数硬顶（方向无关：任一侧到20笔就停首单+加仓；V3重置图表旧值12；顺势链单另算走TrendChainMaxOrders）
 input int    L2MaxCount          = 0;            // 第二层：单边笔数上限（0=不限）
 // v1.201：二层独立的 M5 动量预测(L2UseHaltDir/L2DirBars/L2DirDispAtr)已删除——二层改走一层全套趋势闸
 input double L2GapPoints         = 100.0;        // 第二层：固定加仓间隔（点）
@@ -321,7 +321,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.263"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.264"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -4468,7 +4468,7 @@ void ArmCatchUp(const int halt_dir, const int kind, const double halt_extreme)
       int side = (k == 0 ? s0 : s1);
       if(side < 0) continue;
       if(CountPositions(side) <= 0) continue;                          // 没持仓不用补
-      if(CountPositions(side) >= MaxPositionsPerSideV2) continue;         // 笔数到顶，开窗也没用
+      if(CountPositions(side) >= MaxPositionsPerSideV3) continue;         // 笔数到顶，开窗也没用
       {
          // 补仓单是固定手数：只要单边上限还剩下一层就允许开窗（阶梯满了不影响固定手数补仓）
          double capp = (side == SIDE_BUY ? g_cap_side[0] : g_cap_side[1]);
@@ -5890,7 +5890,7 @@ void ManageSide(const int side)
    if(AutoSideOff(side)) return;                // v1.255 自动停侧：单边≥3分停该侧（首单+加仓一起拦）
    if(HaltBlocksSide(side)) return;             // 大单边停单/逆势硬锁
    if(!CanOpenNew(side, g_l2_on)) return;       // 全套趋势闸（首单路径v1.201已统一）
-   if(count_all >= MaxPositionsPerSideV2) return;   // 笔数上限按一+二层合计算
+   if(count_all >= MaxPositionsPerSideV3) return;   // 笔数上限按一+二层合计算
    if(g_l2_on && L2MaxCount > 0 && count >= L2MaxCount) return;   // 二层独立上限：0=不限，靠单边手数上限封顶
 
    if(g_trim_block[side]) return;               // 浮亏超线：该侧只减不加
@@ -6135,7 +6135,7 @@ string AddBlockReason(const int side, const int cnt)
       if(tp_base > 0.0 && SpreadPoints() >= tp_base * MaxSpreadToTpRatio) return "点差超止盈比";
    }
    if(MaxTotalLossMoney > 0.0 && TotalFloatingMoney() <= -MaxTotalLossMoney) return "总浮亏超限";
-   if(CountPositions(side) >= MaxPositionsPerSideV2) return "笔数已满";
+   if(CountPositions(side) >= MaxPositionsPerSideV3) return "笔数已满";
    if(g_trim_block[side]) return "浮亏超线只减不加";
    if(GridDeepHardMaxV2 > 0 && cnt >= GridDeepHardMaxV2 && SideProfitMoney(side) < 0.0)
       return StringFormat("浮亏侧%d笔硬顶·待减仓", GridDeepHardMaxV2);
@@ -7074,7 +7074,7 @@ int OnInit()
    Print("追势单：已彻底禁用（v1.212）；存量单照常管理出场");
    g_cap_side[0] = MaxLotsPerSideV2;
    g_cap_side[1] = MaxLotsPerSideV2;
-   PrintFormat("单边上限 %.2f 手（面板 ±0.1 按钮可按侧调整），单边最多 %d 笔", MaxLotsPerSideV2, MaxPositionsPerSideV2);
+   PrintFormat("单边上限 %.2f 手（面板 ±0.1 按钮可按侧调整），单边最多 %d 笔", MaxLotsPerSideV2, MaxPositionsPerSideV3);
    PrintFormat("加仓间隔（v1.242 按笔数分档）：每侧前 %d 单 %.0f 点 / 第 %d 单起 %.0f 点",
                IntervalSwitchCount, FixedInterval1, IntervalSwitchCount + 1, FixedInterval2);
    PrintFormat("v1.262 单边顺势侧0.02起逐笔拉大间隔：%s（首笔0.02→%.0f点，之后每多一笔+%.0f，不封顶；0.01照旧、逆势侧维持全拦）",
@@ -7103,7 +7103,7 @@ int OnInit()
                 ? StringFormat("逆势侧浮亏≥%.0f%% 强平 + 锁 %d 分钟", GuardCloseLossPercent, GuardLockMinutes)
                 : "只停不砍，持仓照常跑止盈"));
    PrintFormat("重开延迟 %d 秒；点差上限 %.0f 点；单边最多 %d 笔",
-               ReopenDelaySeconds, MaxSpreadPoints, MaxPositionsPerSideV2);
+               ReopenDelaySeconds, MaxSpreadPoints, MaxPositionsPerSideV3);
 
    // 账户环境自检：这套引擎靠「同一方向多笔独立持仓」，净额账户会被合并成一笔，必须提示
    ENUM_ACCOUNT_MARGIN_MODE mm = (ENUM_ACCOUNT_MARGIN_MODE)AccountInfoInteger(ACCOUNT_MARGIN_MODE);

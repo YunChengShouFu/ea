@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.269"
-#property description "双向网格：38档手数阶梯 + 统一止盈线 + v1.269逆势侧动态间隔(复用v1.268档位:分数3~4间隔×1.5、≥5间隔×2.0,顺势侧100/150不变、横盘不变;只拉大逆势被套侧,不建ATR/ADX新引擎,不动v1.267任何一层) + v1.268按3手重新标定(单边上限3.0手/笔数顶28/单笔上限0.5/顺势侧限额3.0;单侧回撤10%+日熔断18%重标;动态上限:顺势恒基准、逆势随权威分数3~4压1.5手≥5压0.5手、分数<3持续30秒恢复) + v1.267组合止损栈(全基于净值equity:ATR调节回撤线+单侧回撤+趋势反转持续120秒砍逆势侧+波动异常ATR5/20≥2.5只禁开仓30分+日熔断全平当日停;统一入口ComboRiskGuard不碰旧判据) + v1.265放宽趋势节奏 + v1.266关闭逆势硬锁 + v1.262单边顺势侧逐笔拉大间隔"
+#property version   "1.270"
+#property description "双向网格：38档手数阶梯 + 统一止盈线 + v1.270动态网格间隔系统(照抄提案:ATR14×K基准×ADX五档TrendFactor,min/max钳制,多空独立,连续加仓10分钟2次×1.2/3次×1.5/4次暂停,波动率ATR/ATR_MA分级,平滑恢复α,RSI14辅助+EMA20/60方向确认,保证金约束;美元换算成点;独立模块只输出间隔+走现成拦截出口;固定模式开关) + v1.269逆势侧动态间隔(动态网格开时自动让位) + v1.268按3手重新标定(上限3.0手/笔数顶28/单侧回撤10%+日熔断18%) + v1.267组合止损栈(全基于净值equity:ATR调节+单侧回撤+趋势反转120秒+波动异常禁开+日熔断) + v1.265放宽趋势节奏 + v1.266关闭逆势硬锁"
 
 #include <Trade\Trade.mqh>
 
@@ -322,6 +322,25 @@ input bool   EnableAdverseGapV1     = true;        // 逆势侧动态间隔总�
 input double AdvGapMidMultV1        = 1.5;         // 逆势侧中档(分数3~4)间隔倍率：100/150→150/225点
 input double AdvGapStrongMultV1     = 2.0;         // 逆势侧强档(分数≥5)间隔倍率：100/150→200/300点
 
+input group "===== v1.270 动态网格间隔（照抄提案完整系统；美元×100→点） ====="
+input bool   EnableDynamicGridV1    = true;        // 动态网格总开关（V1重置；关=退回v1.269固定100/150+逆势倍率）
+input int    ATRPeriodV1            = 14;          // ATR周期（提案=14；复用H1 ATR句柄时以句柄周期为准）
+input double GridBaseMultiplierV1   = 0.8;         // 基础间隔系数K：GridBase=ATR×K（美元，再×100→点）
+input double GridMinV1              = 2.0;         // 网格最小间隔（美元，提案=2.0）
+input double GridMaxV1              = 15.0;        // 网格最大间隔（美元，提案=15.0）
+input double ADX_RangeV1            = 18.0;        // ADX<该值=震荡，TrendFactor 0.8
+input double ADX_WeakV1             = 23.0;        // 18~23弱趋势 1.0 / 23~30中等 1.3
+input double ADX_MediumV1           = 30.0;        // 30~40强趋势 1.7 / ≥40极强 2.2
+input double ADX_StrongV1           = 40.0;        // ADX≥该值极强趋势（Factor2.2+评估暂停逆势）
+input double ConsecutiveFactor2V1   = 1.2;         // 10分钟内连加2次→下期间隔×1.2
+input double ConsecutiveFactor3V1   = 1.5;         // 10分钟内连加3次→下期间隔×1.5（≥4次暂停该侧）
+input int    ConsecutiveWindowSecV1 = 600;         // 连续加仓统计窗口（秒，提案=10分钟）
+input bool   EnableVolProtectionV1  = true;        // 波动率异常保护（ATR/ATR_MA分级）
+input bool   EnableTrendProtectV1   = true;        // 极端趋势暂停逆势加仓（复用v1.267封锁出口）
+input bool   EnableSmoothRecoveryV1 = true;        // 平滑恢复：GridNew=Old+α×(Target-Old)
+input double GridSmoothAlphaV1      = 0.2;         // 平滑系数α（提案建议0.1~0.3）
+input bool   UseRsiAndEmaV1         = true;        // RSI14动能辅助+EMA20/60方向确认（提案开发要求3/4）
+
 input group "===== 滑点检测 + 超阈暂停 ====="
 input bool   EnableSlipDiag     = true;          // 滑点记录诊断：成交后读真实成交价与请求价对比，写日志（默认开）
 input int    SlipPausePoints    = 25;            // 实际滑点超过该点数→暂停开仓N秒（0=只记录不暂停）；黄金建议20-30
@@ -362,7 +381,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.269"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.270"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -390,6 +409,10 @@ int      g_h_ema21_m5 = INVALID_HANDLE;   // M5 EMA21（预警器信号④）
 int      g_h_ema21_m15 = INVALID_HANDLE;  // M15 EMA21（趋势健康度信号③）
 int      g_h_atr15_f  = INVALID_HANDLE;   // M15 ATR(5)（预警器信号③）
 int      g_h_atr15_s  = INVALID_HANDLE;   // M15 ATR(20)（预警器信号③）
+// v1.270 动态网格：RSI14（动能辅助）+ EMA20/EMA60（方向确认）
+int      g_h_rsi14_dg  = INVALID_HANDLE;
+int      g_h_ema20_dg  = INVALID_HANDLE;
+int      g_h_ema60_dg  = INVALID_HANDLE;
 datetime g_lock_until[2];             // 该方向禁止开新单的截止时间
 datetime g_lock_from[2];              // 封锁开始时间
 datetime g_reopen_after[2];           // 平仓后允许重开的时间
@@ -471,6 +494,11 @@ datetime g_combo_vol_log_t = 0;       // 波动异常日志限频
 int      g_dyncap_level[2]  = {0, 0};  // 当前档位：0=基准 1=中(1.5手) 2=强(0.5手)
 datetime g_dyncap_since[2]  = {0, 0};  // 分数<中档起始时刻（放松计时，防抖）
 datetime g_dyncap_log_t[2]  = {0, 0};  // 档位切换日志限频（每侧）
+
+// === v1.270 动态网格间隔状态 ===
+double   g_dg_gap[2]     = {0.0, 0.0};  // 各侧平滑后的实际间隔（点）；0=未初始化
+datetime g_dg_log_t[2]   = {0, 0};      // 状态切换/异常日志限频（每侧）
+double   g_dg_last_tf[2] = {1.0, 1.0};  // 各侧上次TrendFactor（用于日志）
 
 // --- v1.250 深度闸笔数封顶：暂停状态机（每侧独立） ---
 bool   g_deep_pause[2] = {false, false};   // true=该侧已达笔数上限，暂停加仓
@@ -1975,8 +2003,153 @@ double AdverseGapMultForSide(const int side)
    return 1.0;
 }
 
+//==================================================================
+// v1.270 动态网格间隔完整模块（照抄用户提案）
+//   公式：GridDistance = clamp(ATR14 × K × TrendFactor, GridMin, GridMax) [美元] ×100 → 点
+//   TrendFactor(ADX14)：<18→0.8 / 18~23→1.0 / 23~30→1.3 / 30~40→1.7 / ≥40→2.2
+//   多空独立：用权威方向 DirOf(side) 判顺/逆势，逆势侧额外放大；顺势侧也受总上限约束
+//   连续加仓：统计该侧近 ConsecutiveWindowSec 秒内的开仓笔数 → 2次×1.2 / 3次×1.5 / ≥4暂停该侧
+//   波动率异常：ATR14/ATR_MA(用 g_h_atr_slow=H1 ATR20 近似基准)分级；≥2.0 暂停逆势，走现成 g_combo_side_lock
+//   平滑恢复：GridNew = Old + α×(Target-Old)，防状态切换突变
+//   RSI14 动能 + EMA20/60 方向确认：RSI 与 EMA 排列一致时增强 TrendFactor 一档
+//   保证金约束：可用保证金不足时只放大间隔、不缩小
+//   所有指标读已收盘K线(shift=1)，避免未收盘频繁变化
+//   动作只通过两处出口生效：①返回间隔喂给 IntervalForSide；②暂停逆势写 g_combo_side_lock（ComboBlocksOpen 已检查）
+//   不新建平仓逻辑、不动 v1.267 任何一层。
+//==================================================================
+
+// 该侧近窗口内的开仓笔数（含首单/加仓/链/追势，按 POSITION_TIME 统计已完成持仓）
+int DgRecentAdds(const int side, const datetime now)
+{
+   int n = 0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong t = PositionGetTicket(i);
+      if(t == 0 || !IsMine(t)) continue;
+      if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
+      datetime ot = (datetime)PositionGetInteger(POSITION_TIME);
+      if(now - ot <= (datetime)ConsecutiveWindowSecV1) n++;
+   }
+   return n;
+}
+
+// ADX→TrendFactor（提案五档）
+double DgTrendFactor(const double adx)
+{
+   if(adx < ADX_RangeV1)  return 0.8;
+   if(adx < ADX_WeakV1)   return 1.0;
+   if(adx < ADX_MediumV1) return 1.3;
+   if(adx < ADX_StrongV1) return 1.7;
+   return 2.2;
+}
+
+// 每 tick 计算一次：更新 g_dg_gap[2] 与异常波动/连续加仓/极端趋势的封锁
+void DynGridCompute()
+{
+   if(!EnableDynamicGridV1) { g_dg_gap[0] = 0.0; g_dg_gap[1] = 0.0; return; }
+
+   datetime now = TimeCurrent();
+   // 已收盘K线（shift=1）读指标
+   double atr   = BufValue(g_h_atr, 0, 1);       // H1 ATR14（提案基准）
+   double atrMa = BufValue(g_h_atr_slow, 0, 1);  // H1 ATR20 近似 ATR_MA 基准
+   double adx   = BufValue(g_h_adx_h1, 0, 1);    // H1 ADX14（只表强度，不表方向）
+   if(atr <= 0.0) atr = BufValue(g_h_atr, 0, 0); // 退化：用当前值兜底
+   if(atrMa <= 0.0) atrMa = atr;
+
+   int dir = 0;
+   int sc  = BigTrendScore(dir);                 // 权威方向（顺/逆势判定 + 极端趋势）
+   double rsi = (UseRsiAndEmaV1 && g_h_rsi14_dg != INVALID_HANDLE) ? BufValue(g_h_rsi14_dg, 0, 1) : 50.0;
+   double ema20 = (UseRsiAndEmaV1 && g_h_ema20_dg != INVALID_HANDLE) ? BufValue(g_h_ema20_dg, 0, 1) : 0.0;
+   double ema60 = (UseRsiAndEmaV1 && g_h_ema60_dg != INVALID_HANDLE) ? BufValue(g_h_ema60_dg, 0, 1) : 0.0;
+
+   double tf = DgTrendFactor(adx);               // 趋势强度系数
+   double vr = atr / atrMa;                      // 波动率比值
+   bool volPause = false;                        // 波动率异常→暂停逆势
+   double volExpand = 1.0;                       // 波动率 1.2~1.5→扩大间隔
+
+   if(EnableVolProtectionV1)
+   {
+      if(vr >= 2.5)      volPause = true;        // 极端波动保护：暂停逆势加仓（走现成封锁）
+      else if(vr >= 2.0) volPause = true;        // 2.0~2.5 暂停逆势加仓
+      else if(vr >= 1.5) volExpand = 1.3;        // 1.5~2.0 降低最大手数（用加大间隔等效收敞口，见下）
+      else if(vr >= 1.2) volExpand = 1.15;       // 1.2~1.5 扩大网格间隔
+   }
+
+   double freeMargin = AccountInfoDouble(ACCOUNT_MARGIN_FREE);
+   bool marginThin = (freeMargin < AccountInfoDouble(ACCOUNT_BALANCE) * 0.20); // 保证金不足20%→只放大不缩小
+
+   for(int s = 0; s < 2; s++)
+   {
+      bool adverse = (dir != 0 && DirOf(s) != dir);   // 逆势侧
+      double sideTf = tf;
+
+      // RSI+EMA 方向确认：EMA 排列方向与 RSI 动能一致 → 该侧 TrendFactor 增强一档（逆势侧更保守）
+      if(UseRsiAndEmaV1 && ema20 > 0.0 && ema60 > 0.0)
+      {
+         int emaDir = (ema20 > ema60) ? 1 : ((ema20 < ema60) ? -1 : 0);
+         bool rsiAgree = (emaDir > 0 && rsi > 55.0) || (emaDir < 0 && rsi < 45.0);
+         if(rsiAgree && adverse) sideTf *= 1.15;      // 逆势侧动能确认→进一步拉大
+      }
+
+      // 基础：GridBase = ATR × K [美元] → 乘 TrendFactor → 钳制 min/max → ×100 → 点
+      double gridUsd = atr * GridBaseMultiplierV1 * sideTf * volExpand;
+      if(gridUsd < GridMinV1) gridUsd = GridMinV1;
+      if(gridUsd > GridMaxV1) gridUsd = GridMaxV1;
+      double pointsPerDollar = 1.0 / _Point;          // 黄金 _Point=0.01 → 100 点/美元
+      double target = gridUsd * pointsPerDollar;
+
+      // 连续加仓保护（按侧统计）
+      int adds = DgRecentAdds(s, now);
+      if(adds >= 4)
+      {
+         g_combo_side_lock[s] = now + (datetime)ConsecutiveWindowSecV1;  // ≥4次：暂停该侧一个窗口
+      }
+      else if(adds == 3) target *= ConsecutiveFactor3V1;
+      else if(adds == 2) target *= ConsecutiveFactor2V1;
+
+      // 极端趋势暂停逆势（≥5分持续，复用权威分数；与 v1.267 第3层同判据但只禁开不砍仓）
+      if(EnableTrendProtectV1 && adverse && sc >= 5)
+         g_combo_side_lock[s] = MathMax(g_combo_side_lock[s], now + (datetime)300);
+
+      // 波动率异常暂停逆势
+      if(volPause && adverse)
+         g_combo_side_lock[s] = MathMax(g_combo_side_lock[s], now + (datetime)300);
+
+      // 保证金约束：不足时只放大
+      if(marginThin && g_dg_gap[s] > 0.0 && target < g_dg_gap[s]) target = g_dg_gap[s];
+
+      // 平滑恢复（收紧立即，放松用 α 平滑，避免切换突变）
+      if(EnableSmoothRecoveryV1 && g_dg_gap[s] > 0.0 && target > g_dg_gap[s])
+         g_dg_gap[s] = g_dg_gap[s] + GridSmoothAlphaV1 * (target - g_dg_gap[s]);
+      else
+         g_dg_gap[s] = target;                        // 收紧/首次：立即
+
+      // 状态切换日志（限频）
+      if(MathAbs(sideTf - g_dg_last_tf[s]) > 0.01 && now - g_dg_log_t[s] >= 30)
+      {
+         g_dg_log_t[s] = now;
+         g_dg_last_tf[s] = sideTf;
+         PrintFormat("【动态网格】%s侧 %s ADX%.1f→Factor%.2f ATR%.2f/基准%.2f=%.2f 间隔%.0f点(%.1f美元) 近%d次开仓 %s",
+                     (s == SIDE_BUY ? "多" : "空"), (adverse ? "逆势" : (dir == 0 ? "横盘" : "顺势")),
+                     adx, sideTf, atr, atrMa, vr, g_dg_gap[s], g_dg_gap[s]/pointsPerDollar, adds,
+                     (g_combo_side_lock[s] > now ? "【暂停】" : ""));
+      }
+   }
+}
+
+// IntervalForSide 读取动态网格结果（关=返回0，回落固定档）
+double DynGridGapForSide(const int side)
+{
+   if(!EnableDynamicGridV1) return 0.0;
+   return g_dg_gap[side];
+}
+
 double IntervalForSide(const int side, const int count)
 {
+   // v1.270 动态网格开启时优先：直接返回模块算好的间隔（已含全部因子），v1.269倍率自动让位
+   double dg = DynGridGapForSide(side);
+   if(dg > 0.0) return dg;
+
    double base = (count < IntervalSwitchCount) ? FixedInterval1 : FixedInterval2;   // 前 N 单 100 点 / 之后 150 点
    double wg   = WideTrendGapForSide(side, count);                  // v1.262 单边顺势侧拉大（返回 0=不拉）
    double gap  = (wg > base) ? wg : base;
@@ -6700,6 +6873,15 @@ void PanelUpdate(const bool force = false)
                           AdverseGapMultForSide(SIDE_BUY), AdverseGapMultForSide(SIDE_SELL),
                           DynCapScoreMidV1, AdvGapMidMultV1, DynCapScoreStrongV1, AdvGapStrongMultV1);
       swTip += "\n" + gapLine;
+      // v1.270：动态网格间隔实时值（多/空各一条）；开时覆盖上面 v1.269 的固定档说明
+      if(EnableDynamicGridV1)
+      {
+         string dgLine = StringFormat("动态网格间隔：开（多 %.0f点/空 %.0f点 = %.1f/%.1f美元；ATR×%.1f×ADX因子，钳制%.0f~%.0f点，平滑α%.1f）",
+                             g_dg_gap[0], g_dg_gap[1], g_dg_gap[0]*_Point, g_dg_gap[1]*_Point,
+                             GridBaseMultiplierV1, GridMinV1/_Point, GridMaxV1/_Point, GridSmoothAlphaV1);
+         swTip += "\n" + dgLine;
+         swTxt += StringFormat("网格%.0f/%.0f·", g_dg_gap[0], g_dg_gap[1]);
+      }
       swTxt += StringFormat("上限%.2f/%.2f%s · ", g_cap_side[0], g_cap_side[1],
                             (EnableDynCapV1 ? "(动)" : ""));
    }
@@ -7134,6 +7316,7 @@ int OnInit()
    for(int cs = 0; cs < 2; cs++) { g_combo_side_lock[cs] = 0; g_combo_rev_since[cs] = 0; g_combo_rev_dir[cs] = 0; }
    // v1.268 动态上限状态归零（重挂=从基准档起算）
    for(int dc = 0; dc < 2; dc++) { g_dyncap_level[dc] = 0; g_dyncap_since[dc] = 0; g_dyncap_log_t[dc] = 0; }
+   for(int dc = 0; dc < 2; dc++) { g_dg_gap[dc] = 0.0; g_dg_log_t[dc] = 0; g_dg_last_tf[dc] = 1.0; }  // v1.270 动态网格
 
    g_paused   = false;
    g_guard_on = EnableBigTrendGuard;
@@ -7156,6 +7339,10 @@ int OnInit()
    g_h_ema21_m15 = iMA(_Symbol, PERIOD_M15, 21, 0, MODE_EMA, PRICE_CLOSE);
    g_h_atr15_f  = iATR(_Symbol, PERIOD_M15, 5);
    g_h_atr15_s  = iATR(_Symbol, PERIOD_M15, 20);
+   // v1.270 动态网格：RSI14 + EMA20/60（H1，已完成K线）
+   g_h_rsi14_dg = iRSI(_Symbol, PERIOD_H1, 14, PRICE_CLOSE);
+   g_h_ema20_dg = iMA(_Symbol, PERIOD_H1, 20, 0, MODE_EMA, PRICE_CLOSE);
+   g_h_ema60_dg = iMA(_Symbol, PERIOD_H1, 60, 0, MODE_EMA, PRICE_CLOSE);
 
    if(g_h_adx_h1 == INVALID_HANDLE || g_h_atr == INVALID_HANDLE ||
       g_h_ema50_h4 == INVALID_HANDLE || g_h_ema200_h1 == INVALID_HANDLE)
@@ -7260,6 +7447,10 @@ void OnDeinit(const int reason)
    if(g_h_ema21_m15 != INVALID_HANDLE) IndicatorRelease(g_h_ema21_m15);
    if(g_h_atr15_f  != INVALID_HANDLE) IndicatorRelease(g_h_atr15_f);
    if(g_h_atr15_s  != INVALID_HANDLE) IndicatorRelease(g_h_atr15_s);
+   // v1.270 动态网格
+   if(g_h_rsi14_dg != INVALID_HANDLE) IndicatorRelease(g_h_rsi14_dg);
+   if(g_h_ema20_dg != INVALID_HANDLE) IndicatorRelease(g_h_ema20_dg);
+   if(g_h_ema60_dg != INVALID_HANDLE) IndicatorRelease(g_h_ema60_dg);
    ChartRedraw();
 }
 
@@ -7519,6 +7710,7 @@ void OnTick()
    GuardHeartbeat();
    ComboRiskGuard();     // v1.267 组合止损栈：5层风控，基于净值，产出平仓+自己的封锁
    UpdateDynCap();       // v1.268 动态上限：顺势恒3.0基准，逆势随分数收紧（只改 g_cap_side，不碰旧闸）
+   DynGridCompute();     // v1.270 动态网格间隔：ATR×K×ADX五档 + 多空独立 + 连加保护 + 波动异常 + 平滑恢复（只写间隔+现成封锁出口）
    TrendCsvSample();
 
    ComputeSlowTrend();       // 慢趋势闸门：累计位移 + 路径效率

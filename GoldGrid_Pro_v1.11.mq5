@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.289"
-#property description "双向网格38档阶梯；v1.289单数阶梯档位重定(1~15笔100/16~20笔200/21起500,CntGap换V5重置图表旧值;21后由200放宽到500,成交变稀交点差减少);v1.288取消手数上限+单笔上限(单笔MaxOrderLotsV3=0不限,按阶梯最大1.0手;动态上限EnableDynCapV2=false两侧恒100手;单边累计100手/笔数100保持,设0会拒开仓,实际靠保证金约束);v1.285止损全关所有自动保护清零;v1.282篮子止盈;v1.277裸奔只看分"
+#property version   "1.290"
+#property description "双向网格38档阶梯；v1.290止盈压缩+手数间隔联动(15单后止盈目标线性压向35点使止盈线贴近均价;15单后间隔越大手数越大,200点×1.3/500点×2.2提高摊平效率;均带总开关可退回;本金$1000保证金仍是最终闸);v1.289单数阶梯(1~15笔100/16~20笔200/21起500);v1.288取消手数上限+单笔上限;v1.285止损全关所有自动保护清零;v1.282篮子止盈;v1.277裸奔只看分"
 
 #include <Trade\Trade.mqh>
 
@@ -44,6 +44,10 @@ input group "===== 手数阶梯（对齐参考EA 38档） ====="
 input string CustomLotsList     = "0.01,0.01,0.01,0.01,0.01,0.01,0.02,0.02,0.02,0.02,0.05,0.05,0.06,0.06,0.07,0.07,0.08,0.08,0.09,0.1,0.15,0.19,0.23,0.26,0.29,0.3,0.35,0.4,0.5,0.6,0.7,0.8,0.9,1.0,1.0,1.0,1.0,1.0"; // 逐笔手数列表（第1笔取第1个）
 input double MaxLotsPerSideV4     = 100.0;         // v1.281 单边累计手数上限100手（V4强制重置图表旧值3.0；100=实质无限制，交给保证金约束+单笔0.5上限；原3.0为28笔封顶配套）
 input double MaxOrderLotsV3       = 0.0;            // v1.288取消单笔上限：0=不限（V3强制重置图表旧值0.5）；单笔完全按38档阶梯走，最大1.0手
+// v1.290 手数-间隔联动：15单后（单边区）下一单手数随间隔档放大，跌越深档位手数越大→摊平效率越高→均价贴近现价
+input bool   EnableLotGapLinkV1   = true;           // v1.290 手数间隔联动总开关（关=退回v1.289固定38档阶梯）
+input int    LotGapLinkStartV1    = 15;             // 从第几笔起联动（默认15，与前段100点震荡区一致）
+input double LotGapLinkFactorV1   = 0.3;            // 间隔每放大1倍手数放大倍数：间隔200→×1.3，间隔500→×2.2（保守，保证金仍是最终闸）
 
 input group "===== 加仓间隔 ====="
 // v1.242：间隔改回「按笔数」分档：每侧前 IntervalSwitchCount 单用 FixedInterval1，之后一律 FixedInterval2。
@@ -71,6 +75,11 @@ input double DecreaseTpPoints   = 1.0;           // 每多一笔递减点数
 input double MinTpPoints        = 0.0;           // 止盈点数下限
 input bool   TpUseAtrAdapt      = false;         // 止盈随ATR放大（false=参考EA原版：100点递减不放大）
 input double TpMinProfitPoints  = 10.0;          // 保底：目标不低于「点差+该值」
+// v1.290 深套止盈压缩：15单后止盈目标主动压向保底，让止盈线贴近均价/现价（配合手数联动的摊平）
+input bool   EnableDeepTpCompressV1 = true;      // v1.290 深套止盈压缩总开关（关=退回v1.289的100-1×笔数递减）
+input int    DeepTpCompressStartV1  = 15;        // 从第几笔起开始压缩（默认15）
+input int    DeepTpCompressSpanV1   = 12;        // 压缩过渡笔数：第15笔85点→第27笔35点，平滑不跳变
+input double DeepTpTargetPtsV1      = 35.0;      // 深套阶段压缩到的目标点数（35点，仍受"点差+10"保底约束，实际约28~35点）
 input bool   UsePerOrderTPV3     = false;         // v1.282 改回篮子止盈(整方向统一止盈线)：false=均价一条线；true=逐单独立(浅单按自身开仓价落袋)。V3重置图表旧值true
 input bool   EnableTpFirewall   = true;          // 已有均价盈利达标时市价落袋（防 TP 挂不上）
 
@@ -403,7 +412,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.289"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.290"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -1128,6 +1137,17 @@ double TargetPoints(const int count)
    double t = InitialTpPoints - DecreaseTpPoints * (double)count;
    if(t < MinTpPoints) t = MinTpPoints;
    if(TpUseAtrAdapt) t *= AtrAdaptMult();      // 止盈随波动放大；默认关=参考EA原版（100点递减）
+
+   // v1.290 深套止盈压缩：深套区（默认第15笔起）把目标线性压向 DeepTpTargetPtsV1，
+   // 让止盈线贴近均价/现价，反弹少许即可整篮落袋。压缩只降不升（不抬高目标）。
+   if(EnableDeepTpCompressV1 && count >= DeepTpCompressStartV1 && DeepTpCompressSpanV1 > 0)
+   {
+      double span = (double)(count - DeepTpCompressStartV1) / (double)DeepTpCompressSpanV1;
+      if(span > 1.0) span = 1.0;
+      double compressed = t + (DeepTpTargetPtsV1 - t) * span;
+      if(compressed < t) t = compressed;
+   }
+
    double floor_pts = SpreadPoints() + TpMinProfitPoints;
    if(t < floor_pts) t = floor_pts;
    return t;
@@ -2299,6 +2319,24 @@ double IntervalForSide(const int side, const int count)
    double gap  = (wg > base) ? wg : base;
    gap *= AdverseGapMultForSide(side);                              // v1.269 逆势被套侧按档位拉大间隔（顺势/横盘×1.0）
    return gap;
+}
+
+// v1.290 手数-间隔联动：深套区（默认第15笔起）间隔越大→手数越大。
+//   间隔相对基准（前段100点）每放大1倍，手数放大 LotGapLinkFactorV1 倍（默认0.3倍）。
+//   例：间隔200→手数×1.3，间隔500→手数×2.2。目的：跌得越深、这一单摊平效率越高，均价更快贴近现价。
+//   只放大不缩小；联动后仍过 MarginOK（保证金）+ 单边cap 两道最终闸。
+double LotGapLinked(const int side, const int count, double lots)
+{
+   if(!EnableLotGapLinkV1) return lots;
+   if(count < LotGapLinkStartV1 || lots <= 0.0) return lots;
+
+   double gap = IntervalForSide(side, count);
+   double base = CountGapPoints(0);                  // 前段基准间隔（第1档，通常100点）
+   if(base <= 0.0 || gap <= base) return lots;       // 间隔没放大→手数不动
+
+   double mult = 1.0 + LotGapLinkFactorV1 * (gap / base - 1.0);
+   if(mult <= 1.0) return lots;
+   return lots * mult;
 }
 
 //==================================================================
@@ -6330,6 +6368,9 @@ void ManageSide(const int side)
 
    double next = NextLot(side, count, GL());
    if(catch_up) next = NormalizeLots(CatchUpLots);   // 补仓单固定 0.02，不跟阶梯爬升
+   // v1.290 手数-间隔联动：深套区间隔越大→手数越大（补仓单不联动，维持固定0.02）。
+   //   放在两道手数刹车之前：联动后的手数照常过刹车/MarginOK/cap，尊重用户现有闸设置。
+   if(!catch_up) next = NormalizeLots(LotGapLinked(side, count, next));
    // v1.245 手数档位刹车：逆势侧欲上大手数且有单边苗头 → 压回小档摊平（顺势/纯震荡不刹）
    if(!catch_up) next = BrakeLotForMomentum(side, next);
    // v1.249 深度硬闸：笔数≥6且该侧净浮亏→封顶小档（不依赖趋势判据，慢涨也拦得住）
@@ -7557,8 +7598,12 @@ int OnInit()
       PrintFormat("止盈：逐单独立（对齐参考EA）每笔 = 自身开仓价 ± (%.0f - %.0f×序号) 点",
                   InitialTpPoints, DecreaseTpPoints);
    else
-      PrintFormat("止盈：整方向一条线 = 均价 ± (%.0f - %.0f×笔数)，保底 点差+%.0f 点",
-                  InitialTpPoints, DecreaseTpPoints, TpMinProfitPoints);
+      PrintFormat("止盈：整方向一条线 = 均价 ± (%.0f - %.0f×笔数)，保底 点差+%.0f 点；深套压缩 %s（第%d笔起 %d笔内压向%.0f点）",
+                  InitialTpPoints, DecreaseTpPoints, TpMinProfitPoints,
+                  (EnableDeepTpCompressV1 ? "开" : "关"), DeepTpCompressStartV1, DeepTpCompressSpanV1, DeepTpTargetPtsV1);
+   PrintFormat("手数-间隔联动：%s（第%d笔起，间隔200点×%.1f / 500点×%.1f；保证金为最终闸）",
+               (EnableLotGapLinkV1 ? "开" : "关"), LotGapLinkStartV1,
+               1.0 + LotGapLinkFactorV1, 1.0 + LotGapLinkFactorV1 * 4.0);
    PrintFormat("大单边预测：%s  逆势停加 %d/10 分 / 逆势停首单 %d/10 分 / 双向停单 %d/10 分（保持 %d 分钟）",
                (EnableBigTrendGuard ? "开启" : "关闭"), GuardBlockAddScoreV2, GuardBlockFirstScoreV2,
                GuardStopAllScoreV4, GuardStopAllMinutes);

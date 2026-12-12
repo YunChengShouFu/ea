@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.281"
-#property description "双向网格38档阶梯；v1.281间隔改纯单数阶梯(1~5笔100/6~10笔200/11~15笔400/16~20笔500/21~24笔600/25~30笔700/31~40笔1000/41+笔2000,完全不读行情)+解除笔数28顶与3手顶(改100,靠保证金约束);v1.280重标定ADX阈值;v1.277裸奔只看分;v1.275逐单止盈;v1.273止损栈剩单侧回撤10%+日熔断18%"
+#property version   "1.282"
+#property description "双向网格38档阶梯；v1.282止盈改回篮子止盈(整方向均价一条线,UsePerOrderTPV3=false重置图表旧值);v1.281间隔改纯单数阶梯(1~5笔100/6~10笔200/11~15笔400/16~20笔500/21~24笔600/25~30笔700/31~40笔1000/41+笔2000)+解除笔数/手数顶(改100);v1.277裸奔只看分;v1.273止损栈剩单侧回撤10%+日熔断18%"
 
 #include <Trade\Trade.mqh>
 
@@ -71,7 +71,7 @@ input double DecreaseTpPoints   = 1.0;           // 每多一笔递减点数
 input double MinTpPoints        = 0.0;           // 止盈点数下限
 input bool   TpUseAtrAdapt      = false;         // 止盈随ATR放大（false=参考EA原版：100点递减不放大）
 input double TpMinProfitPoints  = 10.0;          // 保底：目标不低于「点差+该值」
-input bool   UsePerOrderTPV2     = true;          // 逐单独立止盈 v1.275：默认开(浅单按自身开仓价单独落袋,不被深套单拖住均价)；V2重置图表旧值false。false=退回整方向统一止盈线
+input bool   UsePerOrderTPV3     = false;         // v1.282 改回篮子止盈(整方向统一止盈线)：false=均价一条线；true=逐单独立(浅单按自身开仓价落袋)。V3重置图表旧值true
 input bool   EnableTpFirewall   = true;          // 已有均价盈利达标时市价落袋（防 TP 挂不上）
 
 input group "===== 大单边预测（核心） ====="
@@ -402,7 +402,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.281"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.282"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -1432,7 +1432,7 @@ void DrawSideTpLine(const int side, const string name, const color clr, const st
 void UpdateTpLines()
 {
    // 逐单模式下每笔 TP 各不相同，画一条"均价线"会误导 → 删掉旧线直接返回
-   if(!ShowTpLines || UsePerOrderTPV2)
+   if(!ShowTpLines || UsePerOrderTPV3)
    {
       ObjectDelete(0, "GP_TP_BUY");
       ObjectDelete(0, "GP_TP_SELL");
@@ -1566,12 +1566,12 @@ void UpdateSideTP(const int side)
    // 逐单模式（对齐参考EA）：每笔挂自己的 TP；统一模式：每层摊平挂一条线
    if(g_l2_on)
    {
-      if(UsePerOrderTPV2) { UpdatePerOrderTP(side, 2); UpdatePerOrderTP(side, 1); }
+      if(UsePerOrderTPV3) { UpdatePerOrderTP(side, 2); UpdatePerOrderTP(side, 1); }
       else              { UpdateLayerTP(side, 2);      UpdateLayerTP(side, 1); }
    }
    else
    {
-      if(UsePerOrderTPV2) UpdatePerOrderTP(side, 0);
+      if(UsePerOrderTPV3) UpdatePerOrderTP(side, 0);
       else              UpdateLayerTP(side, 0);
    }
 }
@@ -6283,7 +6283,7 @@ void ManageSide(const int side)
 
    // 2) 防火墙：均价已达标但 TP 没成交（滑点/拒挂）→ 分层市价落袋
    // 逐单模式下整侧均价达标会提前平掉还没到自身目标的小单，破坏逐单节奏 → 自动跳过
-   if(EnableTpFirewall && !UsePerOrderTPV2)
+   if(EnableTpFirewall && !UsePerOrderTPV3)
    {
       if(g_l2_on)
       {
@@ -7563,7 +7563,7 @@ int OnInit()
    PrintFormat("滑点检测：%s，超阈%d点暂停%d秒；新闻过滤：%s（%s 重要性≥%d 前%d/后%d分，提前%d分预警，取不到日历自动不拦）",
                (EnableSlipDiag ? "开" : "关"), SlipPausePoints, SlipPauseSec,
                (EnableNewsFilter ? "开" : "关"), NewsCurrencies, NewsImportance, NewsBeforeMin, NewsAfterMin, NewsWarnMin);
-   if(UsePerOrderTPV2)
+   if(UsePerOrderTPV3)
       PrintFormat("止盈：逐单独立（对齐参考EA）每笔 = 自身开仓价 ± (%.0f - %.0f×序号) 点",
                   InitialTpPoints, DecreaseTpPoints);
    else

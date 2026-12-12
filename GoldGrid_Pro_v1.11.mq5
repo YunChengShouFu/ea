@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.270"
-#property description "双向网格：38档手数阶梯 + 统一止盈线 + v1.270动态网格间隔系统(照抄提案:ATR14×K基准×ADX五档TrendFactor,min/max钳制,多空独立,连续加仓10分钟2次×1.2/3次×1.5/4次暂停,波动率ATR/ATR_MA分级,平滑恢复α,RSI14辅助+EMA20/60方向确认,保证金约束;美元换算成点;独立模块只输出间隔+走现成拦截出口;固定模式开关) + v1.269逆势侧动态间隔(动态网格开时自动让位) + v1.268按3手重新标定(上限3.0手/笔数顶28/单侧回撤10%+日熔断18%) + v1.267组合止损栈(全基于净值equity:ATR调节+单侧回撤+趋势反转120秒+波动异常禁开+日熔断) + v1.265放宽趋势节奏 + v1.266关闭逆势硬锁"
+#property version   "1.271"
+#property description "双向网格：38档手数阶梯 + 统一止盈线 + v1.271关掉ATR动态止损(ComboAtrAdaptV2=false,回撤线固定10%/18%不再随ATR缩放) + v1.270动态网格间隔系统(照抄提案:ATR14×K基准×ADX五档TrendFactor,min/max钳制,多空独立,连续加仓10分钟2次×1.2/3次×1.5/4次暂停,波动率ATR/ATR_MA分级,平滑恢复α,RSI14辅助+EMA20/60方向确认,保证金约束;美元换算成点;独立模块只输出间隔+走现成拦截出口;固定模式开关) + v1.269逆势侧动态间隔(动态网格开时自动让位) + v1.268按3手重新标定(上限3.0手/笔数顶28/单侧回撤10%+日熔断18%) + v1.267组合止损栈(全基于净值equity:ATR调节+单侧回撤+趋势反转120秒+波动异常禁开+日熔断) + v1.265放宽趋势节奏 + v1.266关闭逆势硬锁"
 
 #include <Trade\Trade.mqh>
 
@@ -287,7 +287,7 @@ input int    EndHour            = 23;            // 结束小时
 input group "===== v1.267 组合止损栈（统一风控·全基于净值equity） ====="
 input bool   EnableComboGuardV1     = true;        // 组合止损总开关（v1.267；关=退回v1.266无组合止损）
 // --- 第1层 ATR动态调节：波动大放宽回撤线、波动小收紧，钳制在倍率区间 ---
-input bool   ComboAtrAdaptV1        = true;        // ATR调节单侧回撤线开关
+input bool   ComboAtrAdaptV2        = false;       // v1.271关掉ATR动态止损：回撤线固定不再随ATR缩放（V2重置图表旧值true；想恢复设true）
 input double ComboAtrRefV1          = 8.0;         // 基准H1 ATR（价格）：当前ATR/基准=调节倍数
 input double ComboAtrMinMultV1      = 0.7;         // 调节倍数下限（波动小也别收太紧）
 input double ComboAtrMaxMultV1      = 2.0;         // 调节倍数上限（波动大最多放宽到2倍）
@@ -381,7 +381,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.270"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.271"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -7571,7 +7571,7 @@ void ComboRiskGuard()
 
    // --- 第1层 ATR调节倍数 ---
    double atrMult = 1.0;
-   if(ComboAtrAdaptV1)
+   if(ComboAtrAdaptV2)
    {
       double atrH1 = BufValue(g_h_atr, 0, 0);
       if(atrH1 > 0.0 && ComboAtrRefV1 > 0.0)

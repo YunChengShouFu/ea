@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.297"
-#property description "v1.297价格锚点前后两段网格(用户改:后段触发距离100→70美元,换V2后缀刷新图表旧值;前段按38档阶梯一路下到0.1手那笔即彻底停单、不再压0.1继续下;价格顺单边从首单走够70美元后才启动后段,后段固定500点间隔+手数接阶梯从0.15往上爬;v1.294浮亏分档让位);v1.293收敛收口(50手/2手/0.15封顶)保留;v1.285止损全关;v1.282篮子止盈;v1.277裸奔"
+#property version   "1.298"
+#property description "v1.298删面板「超线解锁」按钮(用户不要了;改9按钮网格,点击分支留空操作防旧对象误触;自动解锁保留);v1.297后段触发70美元;v1.296前段下到0.1手即彻底停单;v1.295价格锚点前后两段网格;v1.293收敛收口(50手/2手/0.15封顶)保留;v1.285止损全关;v1.282篮子止盈;v1.277裸奔"
 
 #include <Trade\Trade.mqh>
 
@@ -449,7 +449,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.297"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.298"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -7641,16 +7641,15 @@ void PanelUpdate(const bool force = false)
    if(btn_cols > 6) btn_cols = 6;
    int by  = cy + 8;                                   // 信息区最后一行下方 8px 开始
 
-   // v1.240：10 个按钮按网格绘制。趋势类 5 按钮 + 手动干预 3 按钮 + 深水补丁GP_BN29 已移除
-   int    bnum[10] = {1,2,3,4,7,8,5,33,34,37};
-   string btxt2[10] = {g_paused ? "继续开单" : "暂停开单", "平多单", "平空单", "全部平仓",
+   // v1.298：9 个按钮按网格绘制（删「超线解锁」GP_BN37）。趋势类 5 + 手动干预 2 + 深水补丁GP_BN29 已移除
+   int    bnum[9] = {1,2,3,4,7,8,5,33,34};
+   string btxt2[9] = {g_paused ? "继续开单" : "暂停开单", "平多单", "平空单", "全部平仓",
                        (UniForceActive(SIDE_BUY) ? "停多单·放" : (g_side_off[SIDE_BUY] || g_uni_off[SIDE_BUY] || AutoSideOff(SIDE_BUY)) ? "停多单·停" : "停多单"),
                        (UniForceActive(SIDE_SELL) ? "停空单·放" : (g_side_off[SIDE_SELL] || g_uni_off[SIDE_SELL] || AutoSideOff(SIDE_SELL)) ? "停空单·停" : "停空单"),
                        (TrailAny() ? "动态止盈·开" : "动态止盈·关"),
                        ((g_hedge_auto[SIDE_BUY]  || g_hedge_trap[SIDE_BUY])  ? "多对冲·开" : "多对冲·关"),
-                       ((g_hedge_auto[SIDE_SELL] || g_hedge_trap[SIDE_SELL]) ? "空对冲·开" : "空对冲·关"),
-                       "超线解锁"};
-   for(int i = 0; i < 10; i++)
+                       ((g_hedge_auto[SIDE_SELL] || g_hedge_trap[SIDE_SELL]) ? "空对冲·开" : "空对冲·关")};
+   for(int i = 0; i < 9; i++)
    {
       int col = i % btn_cols;
       int row = i / btn_cols;
@@ -8366,15 +8365,12 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
       PrintFormat("【面板】红框趋势诊断明细已%s（v1.258 起默认隐藏，按钮区/交易逻辑不受影响）", g_diag_hidden ? "隐藏" : "显示");
    }
 
+   // v1.298：GP_BN37「超线解锁」按钮已删（用户不要了）；手动解锁入口取消，自动解锁照常。
+   //   分支保留空操作防图表残留旧对象误触。
    else if(sparam == "GP_BN37")
    {
-      // v1.214 手动超线解锁：解除两侧「只减不加」一段时间，让网格能补仓摊平；到点自动恢复保护。
-      int mins = (TrimManualReleaseMin > 0 ? TrimManualReleaseMin : 30);
-      datetime until = TimeCurrent() + mins * 60;
-      g_trim_manual_until[SIDE_BUY]  = until;
-      g_trim_manual_until[SIDE_SELL] = until;
-      PrintFormat("【面板】手动解除超线只减不加：多空两侧放行 %d 分钟（到点自动恢复）；当前多%s/空%s",
-                  mins, (g_trim_block[SIDE_BUY] ? "超线" : "正常"), (g_trim_block[SIDE_SELL] ? "超线" : "正常"));
+      Print("【面板】超线解锁按钮已于 v1.298 移除；转向确认自动解锁仍生效，无需手动");
+      return;
    }
    // v1.239：GP_BN38「解锁硬锁」按钮已删；硬锁改由自动解除逻辑处理（分数回落+平静确认→提前解锁）
    // 分支保留空操作防旧对象误触

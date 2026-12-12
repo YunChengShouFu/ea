@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.284"
-#property description "双向网格38档阶梯；v1.284关闭自动对冲(被套AutoHedgeOnTrapV3=false+面板按钮禁用)+关闭动态止盈(新增EnableDynTrailV1=false总开关,面板按钮无效);v1.283单数阶梯档位重定(1~15笔100/16~20笔500/21~24笔600/25~30笔750/31~40笔1000/41+笔2000);v1.282篮子止盈;v1.281解除笔数/手数顶;v1.277裸奔只看分;v1.273止损栈剩单侧回撤10%+日熔断18%"
+#property version   "1.285"
+#property description "双向网格38档阶梯；v1.285关闭组合止损总开关(EnableComboGuardV2=false,单侧回撤10%+日熔断18%全停)→所有自动保护清零,仅剩篮子止盈+券商强平;v1.284关自动对冲+关动态止盈;v1.283单数阶梯档位重定(1~15笔100/16~20笔500/21~24笔600/25~30笔750/31~40笔1000/41+笔2000);v1.282篮子止盈;v1.281解除笔数/手数顶;v1.277裸奔只看分"
 
 #include <Trade\Trade.mqh>
 
@@ -286,7 +286,7 @@ input int    StartHour          = 0;             // 开始小时（服务器时�
 input int    EndHour            = 23;            // 结束小时
 
 input group "===== v1.267 组合止损栈（统一风控·全基于净值equity） ====="
-input bool   EnableComboGuardV1     = true;        // 组合止损总开关（v1.267；关=退回v1.266无组合止损）
+input bool   EnableComboGuardV2     = false;       // v1.285组合止损总开关（默认关；V2强制重置图表旧值true；关=5层止损栈全停,单侧回撤10%+日熔断18%均不砍仓不封锁）
 // --- 第1层 ATR动态调节：波动大放宽回撤线、波动小收紧，钳制在倍率区间 ---
 input bool   ComboAtrAdaptV2        = false;       // v1.271关掉ATR动态止损：回撤线固定不再随ATR缩放（V2重置图表旧值true；想恢复设true）
 input double ComboAtrRefV1          = 8.0;         // 基准H1 ATR（价格）：当前ATR/基准=调节倍数
@@ -403,7 +403,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.284"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.285"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -5993,7 +5993,7 @@ bool TsmCtBlocked(const int side)
 
 bool ComboBlocksOpen(const int side)
 {
-   if(!EnableComboGuardV1) return false;
+   if(!EnableComboGuardV2) return false;
    datetime now = TimeCurrent();
    if(g_combo_day_stop > 0 && now < g_combo_day_stop) return true;     // 日熔断：当日停开
    if(g_combo_vol_until > 0 && now < g_combo_vol_until) return true;    // 波动异常：禁开新仓
@@ -7729,7 +7729,7 @@ void UpdateDynCap()
 //==================================================================
 void ComboRiskGuard()
 {
-   if(!EnableComboGuardV1) return;
+   if(!EnableComboGuardV2) return;
 
    datetime now = TimeCurrent();
    double eq = AccountInfoDouble(ACCOUNT_EQUITY);

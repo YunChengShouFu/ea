@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.283"
-#property description "双向网格38档阶梯；v1.283单数阶梯档位重定(1~15笔100/16~20笔500/21~24笔600/25~30笔750/31~40笔1000/41+笔2000,CntGap换V2重置图表旧值);v1.282止盈改回篮子止盈(整方向均价一条线);v1.281间隔改纯单数阶梯+解除笔数/手数顶(改100);v1.277裸奔只看分;v1.273止损栈剩单侧回撤10%+日熔断18%"
+#property version   "1.284"
+#property description "双向网格38档阶梯；v1.284关闭自动对冲(被套AutoHedgeOnTrapV3=false+面板按钮禁用)+关闭动态止盈(新增EnableDynTrailV1=false总开关,面板按钮无效);v1.283单数阶梯档位重定(1~15笔100/16~20笔500/21~24笔600/25~30笔750/31~40笔1000/41+笔2000);v1.282篮子止盈;v1.281解除笔数/手数顶;v1.277裸奔只看分;v1.273止损栈剩单侧回撤10%+日熔断18%"
 
 #include <Trade\Trade.mqh>
 
@@ -194,6 +194,7 @@ input double TsmTrendMaxLotsV2    = 3.00;        // v1.268 S3顺势侧最大总�
 input int    TsmTrendMaxCount     = 10;          // S3：顺势侧最大持仓笔数（0=不限）
 
 input group "===== 逐单追踪止盈（动态止盈） ====="
+input bool   EnableDynTrailV1     = false;       // v1.284动态止盈总开关（默认关；false=彻底禁用，面板按钮点了也不生效；true=恢复旧行为需手动点按钮开）
 input double DynTpArmPercent      = 50.0;        // 浮盈达单笔止盈目标的该百分比后开始追踪（%）
 input double DynTpGiveBackPct     = 30.0;        // 从峰值回落该百分比即平掉这一笔（%）
 input int    DynTpStallSeconds    = 30;          // 峰值停滞该秒数未创新高即平掉这一笔
@@ -267,7 +268,7 @@ input int    GrindEarlyRunBarsV2        = 2;       // 连续同向收盘根数�
 input double GrindEarlyReverseAtrV2     = 0.5;     // 最近一根反向实体>X ATR 则不判（防刚转向的假单边；0=不启用此保护）
 
 input group "===== v1.247 被套自动对冲（自动检测被套→自动开对冲解套） ====="
-input bool   AutoHedgeOnTrapV2      = true;          // 被套自动对冲总开关（默认开；关=回到纯手动按钮模式）
+input bool   AutoHedgeOnTrapV3      = false;         // v1.284被套自动对冲总开关（默认关；V3强制重置图表旧值true；关=不再自动开对冲解套）
 input double AutoHedgeTrapOnPct     = 3.0;           // v1.248 触发线：单侧浮亏≥余额该%→自动开对冲（由6%改3%；独立参数不复用逆势减仓线）
 input double AutoHedgeTrapOffPct    = 1.5;           // 关闭线：浮亏收窄到余额该%内→自动关该侧对冲（滞回，须小于触发线；由3%改1.5%）
 input int    AutoHedgeNoWinLogSec   = 60;            // 无盈利单可配对时的报警节流秒（防每tick刷屏；0=每次都报）
@@ -402,7 +403,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.283"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.284"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -1204,6 +1205,7 @@ void TrailReset(const int idx)
 // 任一侧追踪开着就算开
 bool TrailAny()
 {
+   if(!EnableDynTrailV1) return false;   // v1.284 总开关关：动态止盈彻底禁用（面板显示/按钮判断统一走这里）
    return (g_trail_side[0] || g_trail_side[1]);
 }
 
@@ -1237,6 +1239,7 @@ int TrailTrackedCount(const int side)
 // 返回平掉的笔数；>0 时持仓集合变了，调用方下一 tick 重算
 int ManageOrderTrail()
 {
+   if(!EnableDynTrailV1) return 0;       // v1.284 总开关关：彻底不执行追踪止盈
    if(!g_trail_side[0] && !g_trail_side[1]) return 0;
    if(!TerminalInfoInteger(TERMINAL_TRADE_ALLOWED)) return 0;
    double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
@@ -1854,7 +1857,7 @@ bool HedgeCrossClose(const int side, const double min_net = 0.05)
 //==================================================================
 void CheckTrapHedge()
 {
-   if(!AutoHedgeOnTrapV2)
+   if(!AutoHedgeOnTrapV3)
    {
       g_hedge_trap[0] = false;
       g_hedge_trap[1] = false;
@@ -1943,24 +1946,13 @@ void CheckTrapHedge()
 //==================================================================
 void AutoHedgeTick()
 {
-   CheckTrapHedge();                                             // v1.247：先更新被套自动状态
-   bool doBuy  = (g_hedge_auto[SIDE_BUY]  || g_hedge_trap[SIDE_BUY]);
-   bool doSell = (g_hedge_auto[SIDE_SELL] || g_hedge_trap[SIDE_SELL]);
-   if(!doBuy && !doSell) return;
-   if(g_halt_until > TimeCurrent()) return;                       // 真急停/平静期才跳过
-   // v1.196：不再因逆势硬锁跳过（硬锁只拦开单；拦对冲会造成死锁）
-
-   // v1.248：同侧先试（失败静默，避免每 tick 刷屏）；两侧独立记录是否凑成
-   bool buyDone  = doBuy  ? HedgePairClose(SIDE_BUY,  0.05, true) : true;
-   bool sellDone = doSell ? HedgePairClose(SIDE_SELL, 0.05, true) : true;
-
-   // v1.248：同侧凑不成的侧，才考虑跨侧；一 tick 只处理被套更深的一侧，防两侧互拆对侧盈利单
-   if(AutoHedgeCrossSide && (!buyDone || !sellDone))
-   {
-      int trapSide = (SideProfitMoney(SIDE_BUY) <= SideProfitMoney(SIDE_SELL)) ? SIDE_BUY : SIDE_SELL;
-      if(trapSide == SIDE_BUY  && !buyDone)  HedgeCrossClose(SIDE_BUY,  0.05);
-      if(trapSide == SIDE_SELL && !sellDone) HedgeCrossClose(SIDE_SELL, 0.05);
-   }
+   // v1.284 用户要求彻底关闭自动对冲：手动按钮 + 被套自动两条路径全部清空并禁用。
+   //   原对冲执行逻辑（CheckTrapHedge/HedgePairClose/HedgeCrossClose 跨侧配对）已停用，
+   //   保留函数壳避免改动每 tick 调用点；如需恢复见回滚点 v1.283_before_284。
+   g_hedge_auto[SIDE_BUY]  = false;
+   g_hedge_auto[SIDE_SELL] = false;
+   g_hedge_trap[SIDE_BUY]  = false;
+   g_hedge_trap[SIDE_SELL] = false;
 }
 
 //==================================================================
@@ -8019,6 +8011,11 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
    }
    else if(sparam == "GP_BN5")
    {
+      if(!EnableDynTrailV1)            // v1.284 总开关关：面板按钮不生效
+      {
+         Print("【面板】动态止盈已被总开关 EnableDynTrailV1=false 禁用，按钮无效（改参数 true 后重挂才可用）");
+         return;
+      }
       bool to = !TrailAny();           // 全关→全开；任一开着→全关
       g_trail_side[0] = to;
       g_trail_side[1] = to;
@@ -8095,13 +8092,15 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
 
    else if(sparam == "GP_BN33")
    {
-      g_hedge_auto[SIDE_BUY] = !g_hedge_auto[SIDE_BUY];
-      PrintFormat("【面板】%s多单自动对冲（每 tick 检查，净额≥$0.05）", g_hedge_auto[SIDE_BUY] ? "开启" : "关闭");
+      // v1.284 用户要求彻底关闭自动对冲：按钮不置位，只提示
+      Print("【面板】多单自动对冲已于 v1.284 禁用，按钮无效（被套自动对冲 AutoHedgeOnTrapV3=false + 手动按钮禁用）");
+      return;
    }
    else if(sparam == "GP_BN34")
    {
-      g_hedge_auto[SIDE_SELL] = !g_hedge_auto[SIDE_SELL];
-      PrintFormat("【面板】%s空单自动对冲（每 tick 检查，净额≥$0.05）", g_hedge_auto[SIDE_SELL] ? "开启" : "关闭");
+      // v1.284 用户要求彻底关闭自动对冲：按钮不置位，只提示
+      Print("【面板】空单自动对冲已于 v1.284 禁用，按钮无效（被套自动对冲 AutoHedgeOnTrapV3=false + 手动按钮禁用）");
+      return;
    }
 
    else if(sparam == "GP_BN35")

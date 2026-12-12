@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.268"
-#property description "双向网格：38档手数阶梯 + 前15单100点/之后150点间隔 + 统一止盈线 + v1.268按3手重新标定(单边上限3.0手/笔数顶28/单笔上限0.5/顺势侧限额3.0;单侧回撤10%+日熔断18%重标;动态上限:顺势恒基准、逆势随权威分数3~4压1.5手≥5压0.5手、分数<3持续30秒恢复) + v1.267组合止损栈(全基于净值equity:ATR调节回撤线+单侧回撤+趋势反转持续120秒砍逆势侧+波动异常ATR5/20≥2.5只禁开仓30分+日熔断全平当日停;统一入口ComboRiskGuard不碰旧判据) + v1.265放宽趋势节奏 + v1.266关闭逆势硬锁 + v1.262单边顺势侧逐笔拉大间隔"
+#property version   "1.269"
+#property description "双向网格：38档手数阶梯 + 统一止盈线 + v1.269逆势侧动态间隔(复用v1.268档位:分数3~4间隔×1.5、≥5间隔×2.0,顺势侧100/150不变、横盘不变;只拉大逆势被套侧,不建ATR/ADX新引擎,不动v1.267任何一层) + v1.268按3手重新标定(单边上限3.0手/笔数顶28/单笔上限0.5/顺势侧限额3.0;单侧回撤10%+日熔断18%重标;动态上限:顺势恒基准、逆势随权威分数3~4压1.5手≥5压0.5手、分数<3持续30秒恢复) + v1.267组合止损栈(全基于净值equity:ATR调节回撤线+单侧回撤+趋势反转持续120秒砍逆势侧+波动异常ATR5/20≥2.5只禁开仓30分+日熔断全平当日停;统一入口ComboRiskGuard不碰旧判据) + v1.265放宽趋势节奏 + v1.266关闭逆势硬锁 + v1.262单边顺势侧逐笔拉大间隔"
 
 #include <Trade\Trade.mqh>
 
@@ -317,6 +317,11 @@ input int    DynCapScoreStrongV1    = 5;           // 强档起始分数（与�
 input int    DynCapRelaxSecV1       = 30;          // 分数<中档持续该秒数才恢复基准上限（防抖）
 input bool   DynCapCalmReleaseV1    = true;        // 横盘放行期(权威方向=0)直接恢复基准上限
 
+input group "===== v1.269 逆势侧动态间隔（复用v1.268档位，顺势侧不变） ====="
+input bool   EnableAdverseGapV1     = true;        // 逆势侧动态间隔总开关（V1重置图表旧值；关=退回固定100/150点）
+input double AdvGapMidMultV1        = 1.5;         // 逆势侧中档(分数3~4)间隔倍率：100/150→150/225点
+input double AdvGapStrongMultV1     = 2.0;         // 逆势侧强档(分数≥5)间隔倍率：100/150→200/300点
+
 input group "===== 滑点检测 + 超阈暂停 ====="
 input bool   EnableSlipDiag     = true;          // 滑点记录诊断：成交后读真实成交价与请求价对比，写日志（默认开）
 input int    SlipPausePoints    = 25;            // 实际滑点超过该点数→暂停开仓N秒（0=只记录不暂停）；黄金建议20-30
@@ -357,7 +362,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.268"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.269"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -1956,11 +1961,27 @@ double WideTrendGapForSide(const int side, const int count)
 // 手数阶梯照旧按 NextLot 爬升，只是不再决定间隔；纯固定值，不乘 ATR 自适应（v1.232 扩距已删）。
 // v1.262：叠加「单边顺势侧 0.02 起拉大间隔」，没单边/逆势侧/0.01 阶段仍走原 100/150 档。
 // side 参数保留免改调用点。
+// v1.269：逆势侧动态间隔倍率——复用 v1.268 的 g_dyncap_level[] 档位状态机
+//   档位由 UpdateDynCap() 维护：顺势侧恒0 / 逆势侧分数3~4=1、≥5=2 / 横盘回0
+//   防抖（收紧立即、放松30秒确认）完全沿用 v1.268，不新建状态、不建 ATR/ADX 引擎。
+//   只有逆势被套侧档位>0 才返回>1 的倍率；顺势侧/横盘恒1.0（间隔不变）。
+double AdverseGapMultForSide(const int side)
+{
+   if(!EnableAdverseGapV1) return 1.0;
+   if(!EnableDynCapV1)     return 1.0;   // 档位由 UpdateDynCap 维护；其关闭则不用陈旧档位
+   int lvl = g_dyncap_level[side];
+   if(lvl == 2)      return (AdvGapStrongMultV1 > 1.0 ? AdvGapStrongMultV1 : 1.0);
+   else if(lvl == 1) return (AdvGapMidMultV1    > 1.0 ? AdvGapMidMultV1    : 1.0);
+   return 1.0;
+}
+
 double IntervalForSide(const int side, const int count)
 {
    double base = (count < IntervalSwitchCount) ? FixedInterval1 : FixedInterval2;   // 前 N 单 100 点 / 之后 150 点
    double wg   = WideTrendGapForSide(side, count);                  // v1.262 单边顺势侧拉大（返回 0=不拉）
-   return (wg > base) ? wg : base;
+   double gap  = (wg > base) ? wg : base;
+   gap *= AdverseGapMultForSide(side);                              // v1.269 逆势被套侧按档位拉大间隔（顺势/横盘×1.0）
+   return gap;
 }
 
 //==================================================================
@@ -6672,6 +6693,13 @@ void PanelUpdate(const bool force = false)
                                 (EnableWideGapTrendV1 ? "开" : "关"), WideGapTrendBaseV1, WideGapTrendStepV1,
                                 (EnableLotBrakeV3 ? "开" : "关"), BrakeTriggerLot, BrakeSmallLot);
       swTip += "\n" + one;
+      // v1.269：逆势侧动态间隔实时档位（顺势侧永远×1.0）
+      string gapLine = StringFormat("逆势动态间隔：%s（档位 多%d/空%d → 实际倍率 多%.1f/空%.1f；中档分数≥%d×%.1f / 强档≥%d×%.1f；顺势侧恒1.0）",
+                          (EnableAdverseGapV1 ? "开" : "关"),
+                          g_dyncap_level[0], g_dyncap_level[1],
+                          AdverseGapMultForSide(SIDE_BUY), AdverseGapMultForSide(SIDE_SELL),
+                          DynCapScoreMidV1, AdvGapMidMultV1, DynCapScoreStrongV1, AdvGapStrongMultV1);
+      swTip += "\n" + gapLine;
       swTxt += StringFormat("上限%.2f/%.2f%s · ", g_cap_side[0], g_cap_side[1],
                             (EnableDynCapV1 ? "(动)" : ""));
    }

@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.278"
-#property description "双向网格38档阶梯；v1.278 ADX分档间隔真动态100~1500点(替代ATR绝对基准:黄金ATR恒11~16美元致间隔恒顶1500点;ADX五档100/150/350/800/1500+逆势×1.3;放宽立即生效防裸奔带满仓撞硬线);v1.277大单边只读分数不自动停单(裸奔);v1.275逐单独立止盈;v1.274安全修复;v1.273止损栈剩单侧回撤10%+日熔断18%"
+#property version   "1.279"
+#property description "双向网格38档阶梯；v1.279修复间隔异常变大(去掉sideTf/0.8残留倍率曾把1500放大到4125+钳制上限2925改严格1500,现100~1500真动态切换);v1.278 ADX分档间隔100~1500点;v1.277大单边只读分数不自动停单(裸奔);v1.275逐单独立止盈;v1.274安全修复;v1.273止损栈剩单侧回撤10%+日熔断18%"
 
 #include <Trade\Trade.mqh>
 
@@ -391,7 +391,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.278"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.279"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -2178,24 +2178,27 @@ void DynGridCompute()
       bool adverse = (dir != 0 && DirOf(s) != dir);   // 逆势侧
       double sideTf = tf;
 
-      // RSI+EMA 方向确认：EMA 排列方向与 RSI 动能一致 → 该侧 TrendFactor 增强一档（逆势侧更保守）
+      // RSI+EMA 方向确认：v1.279 起 sideTf 仅用于状态切换日志显示，不再参与间隔计算
+      //   （间隔已由 ADX 分档点数直给，逆势保守由 AdxGapAdverseMultV1 单独负责）
       if(UseRsiAndEmaV1 && ema20 > 0.0 && ema60 > 0.0)
       {
          int emaDir = (ema20 > ema60) ? 1 : ((ema20 < ema60) ? -1 : 0);
          bool rsiAgree = (emaDir > 0 && rsi > 55.0) || (emaDir < 0 && rsi < 45.0);
-         if(rsiAgree && adverse) sideTf *= 1.15;      // 逆势侧动能确认→进一步拉大
+         if(rsiAgree && adverse) sideTf *= 1.15;      // 仅影响日志状态跟踪
       }
 
       // v1.278 基础：ADX 分档直给点数（真动态100~1500点），替代 ATR×K 美元基准。
       // 旧公式在黄金上因 ATR 11~16美元恒定→间隔恒顶1500点，故改用 ADX 分档。
-      // sideTf 保留为倍率（收敛到1附近，仅维持顺势/逆势差异）；EnableAdxGapV1=false 退回旧 ATR 公式。
+      // v1.279 修复：去掉 sideTf/0.8 残留倍率——旧 ATR 公式遗留，极端档 tf=2.2→2.75倍，
+      //   把基础1500点二次放大到4125点（30~40档也已1700超标），是间隔异常变大的元凶之一。
+      //   ADX 分档点数本身已含趋势强度，无需再乘 tf；EnableAdxGapV1=false 退回旧 ATR 公式。
       double pointsPerDollar = 1.0 / _Point;          // 黄金 _Point=0.01 → 100 点/美元
       double target;
       if(EnableAdxGapV1)
       {
          double basePts = AdxGapPoints(adx);          // ADX 五档点数：100/150/350/800/1500
-         target = basePts * (sideTf / 0.8) * volExpand; // sideTf基准0.8→倍率1.0；逆势侧RSI确认会放大
-         if(adverse) target *= AdxGapAdverseMultV1;   // 逆势侧额外保守
+         target = basePts * volExpand;                // v1.279：不再乘 sideTf/0.8，分档点数即最终基数
+         if(adverse) target *= AdxGapAdverseMultV1;   // 逆势侧额外保守（高位档会被最终钳制封顶1500）
       }
       else
       {
@@ -2235,10 +2238,12 @@ void DynGridCompute()
          g_dg_gap[s] = target;                        // 放宽立即/收紧立即/首次
 
       // v1.274 安全修复：所有系数（趋势/连续加仓/保证金/平滑）算完后做最终钳制。
-      // v1.278：钳制口径随模式切换——ADX分档模式用点数(100~1950)，旧ATR模式仍用美元×100。
+      // v1.279 修复：ADX分档模式上限由 AdxGapExtremePtsV1×1.3×1.5=2925 改为严格 AdxGapExtremePtsV1=1500。
+      //   旧上限为容纳逆势/连加倍率故意放大到2925，打破"100~1500动态切换"承诺，是2925点的直接来源。
+      //   现严格封顶1500：低档(100/150/350/800)逆势×1.3、连加×1.5仍有区分度，高档统一封顶1500。
       // 关键：旧 GridMin=2美元=200点 会把新映射的100点拉回200点，故ADX模式必须单独取下限。
       double gapMinPts = EnableAdxGapV1 ? MathMin(AdxGapRangePtsV1, AdxGapWeakPtsV1) : GridMinV1 * pointsPerDollar;
-      double gapMaxPts = EnableAdxGapV1 ? AdxGapExtremePtsV1 * AdxGapAdverseMultV1 * 1.5 : GridMaxV1 * pointsPerDollar;
+      double gapMaxPts = EnableAdxGapV1 ? AdxGapExtremePtsV1 : GridMaxV1 * pointsPerDollar;
       if(g_dg_gap[s] < gapMinPts) g_dg_gap[s] = gapMinPts;
       if(g_dg_gap[s] > gapMaxPts) g_dg_gap[s] = gapMaxPts;
 

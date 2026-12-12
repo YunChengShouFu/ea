@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.290"
-#property description "双向网格38档阶梯；v1.290止盈压缩+手数间隔联动(15单后止盈目标线性压向35点使止盈线贴近均价;15单后间隔越大手数越大,200点×1.3/500点×2.2提高摊平效率;均带总开关可退回;本金$1000保证金仍是最终闸);v1.289单数阶梯(1~15笔100/16~20笔200/21起500);v1.288取消手数上限+单笔上限;v1.285止损全关所有自动保护清零;v1.282篮子止盈;v1.277裸奔只看分"
+#property version   "1.291"
+#property description "双向网格38档阶梯；v1.291手数快收敛(联动系数0.3→1.2换V2刷新图表,+固定附加0.08手;间隔200×2.2/500×5.8使止盈线更快贴近现价;子弹约20笔打光);v1.290深套止盈压缩(15单后压向35点)+手数间隔联动(均带总开关);v1.289单数阶梯(1~15笔100/16~20笔200/21起500);v1.288取消手数上限+单笔上限;v1.285止损全关保护清零;v1.282篮子止盈;v1.277裸奔"
 
 #include <Trade\Trade.mqh>
 
@@ -47,7 +47,8 @@ input double MaxOrderLotsV3       = 0.0;            // v1.288取消单笔上限�
 // v1.290 手数-间隔联动：15单后（单边区）下一单手数随间隔档放大，跌越深档位手数越大→摊平效率越高→均价贴近现价
 input bool   EnableLotGapLinkV1   = true;           // v1.290 手数间隔联动总开关（关=退回v1.289固定38档阶梯）
 input int    LotGapLinkStartV1    = 15;             // 从第几笔起联动（默认15，与前段100点震荡区一致）
-input double LotGapLinkFactorV1   = 0.3;            // 间隔每放大1倍手数放大倍数：间隔200→×1.3，间隔500→×2.2（保守，保证金仍是最终闸）
+input double LotGapLinkFactorV2   = 1.2;            // v1.291快速收敛：间隔每放大1倍手数放大倍数（V2重置图表旧值0.3）；间隔200→×2.2，间隔500→×5.8
+input double DeepAddLotsV1        = 0.08;           // v1.291深套附加手数：联动基础上每笔再加固定手数（0=关闭附加；配合快收敛让止盈线更快贴近现价）
 
 input group "===== 加仓间隔 ====="
 // v1.242：间隔改回「按笔数」分档：每侧前 IntervalSwitchCount 单用 FixedInterval1，之后一律 FixedInterval2。
@@ -412,7 +413,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.290"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.291"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -2321,10 +2322,11 @@ double IntervalForSide(const int side, const int count)
    return gap;
 }
 
-// v1.290 手数-间隔联动：深套区（默认第15笔起）间隔越大→手数越大。
-//   间隔相对基准（前段100点）每放大1倍，手数放大 LotGapLinkFactorV1 倍（默认0.3倍）。
-//   例：间隔200→手数×1.3，间隔500→手数×2.2。目的：跌得越深、这一单摊平效率越高，均价更快贴近现价。
-//   只放大不缩小；联动后仍过 MarginOK（保证金）+ 单边cap 两道最终闸。
+// v1.291 手数-间隔联动（快速收敛）：深套区（默认第15笔起）间隔越大→手数越大。
+//   间隔相对基准（前段100点）每放大1倍，手数放大 LotGapLinkFactorV2 倍（V2=1.2，快收敛）。
+//   例：间隔200→手数×2.2，间隔500→手数×5.8（原0.3档为×1.3/×2.2，收敛太慢）。
+//   再叠加固定附加手数 DeepAddLotsV1（默认0.08手），让均价更快贴近现价。
+//   只放大不缩小；联动后仍过 MarginOK（保证金）+ 单边cap + 单笔上限 三道最终闸。
 double LotGapLinked(const int side, const int count, double lots)
 {
    if(!EnableLotGapLinkV1) return lots;
@@ -2332,11 +2334,14 @@ double LotGapLinked(const int side, const int count, double lots)
 
    double gap = IntervalForSide(side, count);
    double base = CountGapPoints(0);                  // 前段基准间隔（第1档，通常100点）
-   if(base <= 0.0 || gap <= base) return lots;       // 间隔没放大→手数不动
-
-   double mult = 1.0 + LotGapLinkFactorV1 * (gap / base - 1.0);
-   if(mult <= 1.0) return lots;
-   return lots * mult;
+   double result = lots;
+   if(base > 0.0 && gap > base)
+   {
+      double mult = 1.0 + LotGapLinkFactorV2 * (gap / base - 1.0);
+      if(mult > 1.0) result *= mult;
+   }
+   if(DeepAddLotsV1 > 0.0) result += DeepAddLotsV1;  // v1.291 固定附加（不受间隔档影响）
+   return result;
 }
 
 //==================================================================
@@ -7601,9 +7606,9 @@ int OnInit()
       PrintFormat("止盈：整方向一条线 = 均价 ± (%.0f - %.0f×笔数)，保底 点差+%.0f 点；深套压缩 %s（第%d笔起 %d笔内压向%.0f点）",
                   InitialTpPoints, DecreaseTpPoints, TpMinProfitPoints,
                   (EnableDeepTpCompressV1 ? "开" : "关"), DeepTpCompressStartV1, DeepTpCompressSpanV1, DeepTpTargetPtsV1);
-   PrintFormat("手数-间隔联动：%s（第%d笔起，间隔200点×%.1f / 500点×%.1f；保证金为最终闸）",
+   PrintFormat("手数-间隔联动：%s（第%d笔起，间隔200点×%.1f / 500点×%.1f；固定附加%.2f手；保证金为最终闸）",
                (EnableLotGapLinkV1 ? "开" : "关"), LotGapLinkStartV1,
-               1.0 + LotGapLinkFactorV1, 1.0 + LotGapLinkFactorV1 * 4.0);
+               1.0 + LotGapLinkFactorV2, 1.0 + LotGapLinkFactorV2 * 4.0, DeepAddLotsV1);
    PrintFormat("大单边预测：%s  逆势停加 %d/10 分 / 逆势停首单 %d/10 分 / 双向停单 %d/10 分（保持 %d 分钟）",
                (EnableBigTrendGuard ? "开启" : "关闭"), GuardBlockAddScoreV2, GuardBlockFirstScoreV2,
                GuardStopAllScoreV4, GuardStopAllMinutes);

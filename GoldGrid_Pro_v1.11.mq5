@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.279"
-#property description "双向网格38档阶梯；v1.279修复间隔异常变大(去掉sideTf/0.8残留倍率曾把1500放大到4125+钳制上限2925改严格1500,现100~1500真动态切换);v1.278 ADX分档间隔100~1500点;v1.277大单边只读分数不自动停单(裸奔);v1.275逐单独立止盈;v1.274安全修复;v1.273止损栈剩单侧回撤10%+日熔断18%"
+#property version   "1.280"
+#property description "双向网格38档阶梯；v1.280重标定ADX五档阈值18/23/30/40→28/33/40/52(黄金H1 ADX中位34/75%分位47,旧阈值75.6%落高两档致间隔时时刻刻1500;新分布21/22/20/22/15%,低三档62.8%密铺);v1.279修间隔2925bug;v1.277裸奔只看分;v1.275逐单止盈;v1.274安全修复;v1.273止损栈剩单侧回撤10%+日熔断18%"
 
 #include <Trade\Trade.mqh>
 
@@ -328,10 +328,10 @@ input int    ATRPeriodV1            = 14;          // ATR周期（提案=14；�
 input double GridBaseMultiplierV1   = 0.8;         // 基础间隔系数K：GridBase=ATR×K（美元，再×100→点）
 input double GridMinV1              = 2.0;         // 网格最小间隔（美元，提案=2.0）
 input double GridMaxV1              = 15.0;        // 网格最大间隔（美元，提案=15.0）
-input double ADX_RangeV1            = 18.0;        // ADX<该值=震荡，TrendFactor 0.8
-input double ADX_WeakV1             = 23.0;        // 18~23弱趋势 1.0 / 23~30中等 1.3
-input double ADX_MediumV1           = 30.0;        // 30~40强趋势 1.7 / ≥40极强 2.2
-input double ADX_StrongV1           = 40.0;        // ADX≥该值极强趋势（Factor2.2+评估暂停逆势）
+input double ADX_RangeV2            = 28.0;        // v1.280重标定:ADX<28=震荡(黄金H1 ADX普遍30~48,旧18档永远摸不到),间隔100点
+input double ADX_WeakV2             = 33.0;        // 28~33弱趋势:间隔150点
+input double ADX_MediumV2           = 40.0;        // 33~40中等:间隔350点
+input double ADX_StrongV2           = 52.0;        // 40~52强趋势:800点 / ≥52极强:1500点(黄金p75=47,p90=60)
 input double ConsecutiveFactor2V1   = 1.2;         // 10分钟内连加2次→下期间隔×1.2
 input double ConsecutiveFactor3V1   = 1.5;         // 10分钟内连加3次→下期间隔×1.5（≥4次暂停该侧）
 input int    ConsecutiveWindowSecV1 = 600;         // 连续加仓统计窗口（秒，提案=10分钟）
@@ -391,7 +391,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.279"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.280"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -2121,20 +2121,20 @@ int DgRecentAdds(const int side, const datetime now)
 // ADX→TrendFactor（提案五档）
 double DgTrendFactor(const double adx)
 {
-   if(adx < ADX_RangeV1)  return 0.8;
-   if(adx < ADX_WeakV1)   return 1.0;
-   if(adx < ADX_MediumV1) return 1.3;
-   if(adx < ADX_StrongV1) return 1.7;
+   if(adx < ADX_RangeV2)  return 0.8;
+   if(adx < ADX_WeakV2)   return 1.0;
+   if(adx < ADX_MediumV2) return 1.3;
+   if(adx < ADX_StrongV2) return 1.7;
    return 2.2;
 }
 
 // v1.278：ADX→间隔点数（真动态100~1500点，替代ATR绝对基准；黄金ATR 11~16美元太稳定撑不出跨度）
 double AdxGapPoints(const double adx)
 {
-   if(adx < ADX_RangeV1)  return AdxGapRangePtsV1;
-   if(adx < ADX_WeakV1)   return AdxGapWeakPtsV1;
-   if(adx < ADX_MediumV1) return AdxGapMidPtsV1;
-   if(adx < ADX_StrongV1) return AdxGapStrongPtsV1;
+   if(adx < ADX_RangeV2)  return AdxGapRangePtsV1;
+   if(adx < ADX_WeakV2)   return AdxGapWeakPtsV1;
+   if(adx < ADX_MediumV2) return AdxGapMidPtsV1;
+   if(adx < ADX_StrongV2) return AdxGapStrongPtsV1;
    return AdxGapExtremePtsV1;
 }
 

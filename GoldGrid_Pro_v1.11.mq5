@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.277"
-#property description "双向网格38档阶梯；v1.277大单边只读分数不自动停单(StopAllOnBigTrendV2=false:HaltActive恒false,8道逆势闸也全放裸奔;判据继续算分面板照显;只剩净值硬线兜底);v1.276误停门槛7→8;v1.275逐单独立止盈;v1.274安全修复;v1.273止损栈剩单侧回撤10%+日熔断18%;v1.270动态网格"
+#property version   "1.278"
+#property description "双向网格38档阶梯；v1.278 ADX分档间隔真动态100~1500点(替代ATR绝对基准:黄金ATR恒11~16美元致间隔恒顶1500点;ADX五档100/150/350/800/1500+逆势×1.3;放宽立即生效防裸奔带满仓撞硬线);v1.277大单边只读分数不自动停单(裸奔);v1.275逐单独立止盈;v1.274安全修复;v1.273止损栈剩单侧回撤10%+日熔断18%"
 
 #include <Trade\Trade.mqh>
 
@@ -341,6 +341,16 @@ input bool   EnableSmoothRecoveryV1 = true;        // 平滑恢复：GridNew=Old
 input double GridSmoothAlphaV1      = 0.2;         // 平滑系数α（提案建议0.1~0.3）
 input bool   UseRsiAndEmaV1         = true;        // RSI14动能辅助+EMA20/60方向确认（提案开发要求3/4）
 
+input group "===== v1.278 ADX分档间隔（真动态100~1500点，替代ATR绝对基准） ====="
+input bool   EnableAdxGapV1         = true;        // v1.278 ADX分档直给点数间隔总开关（关=退回v1.270 ATR绝对基准旧公式）
+input double AdxGapRangePtsV1       = 100.0;       // ADX<18 震荡：间隔点数（密铺多落袋）
+input double AdxGapWeakPtsV1        = 150.0;       // ADX 18~23：间隔点数
+input double AdxGapMidPtsV1         = 350.0;       // ADX 23~30：间隔点数
+input double AdxGapStrongPtsV1      = 800.0;       // ADX 30~40：间隔点数
+input double AdxGapExtremePtsV1     = 1500.0;      // ADX>=40 极强趋势：间隔点数（封顶保护）
+input double AdxGapAdverseMultV1    = 1.3;         // 逆势侧间隔倍率（逆势更保守）
+input bool   AdxGapWidenInstantV1   = true;        // 放宽立即生效（安全配套；关=退回旧平滑滞后，裸奔模式危险）
+
 input group "===== 滑点检测 + 超阈暂停 ====="
 input bool   EnableSlipDiag     = true;          // 滑点记录诊断：成交后读真实成交价与请求价对比，写日志（默认开）
 input int    SlipPausePoints    = 25;            // 实际滑点超过该点数→暂停开仓N秒（0=只记录不暂停）；黄金建议20-30
@@ -381,7 +391,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.277"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.278"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -2118,6 +2128,16 @@ double DgTrendFactor(const double adx)
    return 2.2;
 }
 
+// v1.278：ADX→间隔点数（真动态100~1500点，替代ATR绝对基准；黄金ATR 11~16美元太稳定撑不出跨度）
+double AdxGapPoints(const double adx)
+{
+   if(adx < ADX_RangeV1)  return AdxGapRangePtsV1;
+   if(adx < ADX_WeakV1)   return AdxGapWeakPtsV1;
+   if(adx < ADX_MediumV1) return AdxGapMidPtsV1;
+   if(adx < ADX_StrongV1) return AdxGapStrongPtsV1;
+   return AdxGapExtremePtsV1;
+}
+
 // 每 tick 计算一次：更新 g_dg_gap[2] 与异常波动/连续加仓/极端趋势的封锁
 void DynGridCompute()
 {
@@ -2166,12 +2186,24 @@ void DynGridCompute()
          if(rsiAgree && adverse) sideTf *= 1.15;      // 逆势侧动能确认→进一步拉大
       }
 
-      // 基础：GridBase = ATR × K [美元] → 乘 TrendFactor → 钳制 min/max → ×100 → 点
-      double gridUsd = atr * GridBaseMultiplierV1 * sideTf * volExpand;
-      if(gridUsd < GridMinV1) gridUsd = GridMinV1;
-      if(gridUsd > GridMaxV1) gridUsd = GridMaxV1;
+      // v1.278 基础：ADX 分档直给点数（真动态100~1500点），替代 ATR×K 美元基准。
+      // 旧公式在黄金上因 ATR 11~16美元恒定→间隔恒顶1500点，故改用 ADX 分档。
+      // sideTf 保留为倍率（收敛到1附近，仅维持顺势/逆势差异）；EnableAdxGapV1=false 退回旧 ATR 公式。
       double pointsPerDollar = 1.0 / _Point;          // 黄金 _Point=0.01 → 100 点/美元
-      double target = gridUsd * pointsPerDollar;
+      double target;
+      if(EnableAdxGapV1)
+      {
+         double basePts = AdxGapPoints(adx);          // ADX 五档点数：100/150/350/800/1500
+         target = basePts * (sideTf / 0.8) * volExpand; // sideTf基准0.8→倍率1.0；逆势侧RSI确认会放大
+         if(adverse) target *= AdxGapAdverseMultV1;   // 逆势侧额外保守
+      }
+      else
+      {
+         double gridUsd = atr * GridBaseMultiplierV1 * sideTf * volExpand;
+         if(gridUsd < GridMinV1) gridUsd = GridMinV1;
+         if(gridUsd > GridMaxV1) gridUsd = GridMaxV1;
+         target = gridUsd * pointsPerDollar;
+      }
 
       // 连续加仓保护（按侧统计）
       int adds = DgRecentAdds(s, now);
@@ -2193,16 +2225,20 @@ void DynGridCompute()
       // 保证金约束：不足时只放大
       if(marginThin && g_dg_gap[s] > 0.0 && target < g_dg_gap[s]) target = g_dg_gap[s];
 
-      // 平滑恢复（收紧立即，放松用 α 平滑，避免切换突变）
-      if(EnableSmoothRecoveryV1 && g_dg_gap[s] > 0.0 && target > g_dg_gap[s])
+      // 平滑恢复：v1.278 默认「放宽也立即」（AdxGapWidenInstantV1=true）。
+      // 裸奔模式下震荡转趋势若慢慢爬升间隔，会带着满仓撞净值硬线——安全优先，放宽立即。
+      // 关掉开关则退回旧「收紧立即/放宽平滑」逻辑。
+      bool widenNow = AdxGapWidenInstantV1 || target < g_dg_gap[s];
+      if(EnableSmoothRecoveryV1 && g_dg_gap[s] > 0.0 && target > g_dg_gap[s] && !widenNow)
          g_dg_gap[s] = g_dg_gap[s] + GridSmoothAlphaV1 * (target - g_dg_gap[s]);
       else
-         g_dg_gap[s] = target;                        // 收紧/首次：立即
+         g_dg_gap[s] = target;                        // 放宽立即/收紧立即/首次
 
       // v1.274 安全修复：所有系数（趋势/连续加仓/保证金/平滑）算完后做最终钳制。
-      // 旧逻辑只在 gridUsd 阶段钳一次，之后 ×ConsecutiveFactor 会突破 GridMaxV1 上限。
-      double gapMinPts = GridMinV1 * pointsPerDollar;
-      double gapMaxPts = GridMaxV1 * pointsPerDollar;
+      // v1.278：钳制口径随模式切换——ADX分档模式用点数(100~1950)，旧ATR模式仍用美元×100。
+      // 关键：旧 GridMin=2美元=200点 会把新映射的100点拉回200点，故ADX模式必须单独取下限。
+      double gapMinPts = EnableAdxGapV1 ? MathMin(AdxGapRangePtsV1, AdxGapWeakPtsV1) : GridMinV1 * pointsPerDollar;
+      double gapMaxPts = EnableAdxGapV1 ? AdxGapExtremePtsV1 * AdxGapAdverseMultV1 * 1.5 : GridMaxV1 * pointsPerDollar;
       if(g_dg_gap[s] < gapMinPts) g_dg_gap[s] = gapMinPts;
       if(g_dg_gap[s] > gapMaxPts) g_dg_gap[s] = gapMaxPts;
 
@@ -6972,7 +7008,12 @@ void PanelUpdate(const bool force = false)
       // v1.270：动态网格间隔实时值（多/空各一条）；开时覆盖上面 v1.269 的固定档说明
       if(EnableDynamicGridV1)
       {
-         string dgLine = StringFormat("动态网格间隔：开（多 %.0f点/空 %.0f点 = %.1f/%.1f美元；ATR×%.1f×ADX因子，钳制%.0f~%.0f点，平滑α%.1f）",
+         string dgLine;
+         if(EnableAdxGapV1)
+            dgLine = StringFormat("动态网格间隔：开（ADX分档 多%.0f点/空%.0f点；100~1500点，逆势×%.1f，放宽立即）",
+                             g_dg_gap[0], g_dg_gap[1], AdxGapAdverseMultV1);
+         else
+            dgLine = StringFormat("动态网格间隔：开（多 %.0f点/空 %.0f点 = %.1f/%.1f美元；ATR×%.1f×ADX因子，钳制%.0f~%.0f点，平滑α%.1f）",
                              g_dg_gap[0], g_dg_gap[1], g_dg_gap[0]*_Point, g_dg_gap[1]*_Point,
                              GridBaseMultiplierV1, GridMinV1/_Point, GridMaxV1/_Point, GridSmoothAlphaV1);
          swTip += "\n" + dgLine;

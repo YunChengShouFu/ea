@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.287"
-#property description "双向网格38档阶梯；v1.287单数阶梯档位重定(1~15笔100/16~20笔150/21笔起200,CntGap换V4重置图表旧值;大幅收窄,全裸奔下交点差更多);v1.285关组合止损总开关→所有自动保护清零,仅剩篮子止盈+券商强平;v1.284关自动对冲+关动态止盈;v1.282篮子止盈;v1.281解除笔数/手数顶;v1.277裸奔只看分"
+#property version   "1.288"
+#property description "双向网格38档阶梯；v1.288取消手数上限+单笔上限(单笔MaxOrderLotsV3=0不限,按阶梯最大1.0手;动态上限EnableDynCapV2=false两侧恒100手;单边累计100手/笔数100保持,设0会拒开仓,实际靠保证金约束);v1.287单数阶梯档位(1~15笔100/16~20笔150/21起200);v1.285止损全关所有自动保护清零;v1.282篮子止盈;v1.277裸奔只看分"
 
 #include <Trade\Trade.mqh>
 
@@ -43,7 +43,7 @@ input double ThEffFloor          = 0.15;         // 趋势健康度：路径效�
 input group "===== 手数阶梯（对齐参考EA 38档） ====="
 input string CustomLotsList     = "0.01,0.01,0.01,0.01,0.01,0.01,0.02,0.02,0.02,0.02,0.05,0.05,0.06,0.06,0.07,0.07,0.08,0.08,0.09,0.1,0.15,0.19,0.23,0.26,0.29,0.3,0.35,0.4,0.5,0.6,0.7,0.8,0.9,1.0,1.0,1.0,1.0,1.0"; // 逐笔手数列表（第1笔取第1个）
 input double MaxLotsPerSideV4     = 100.0;         // v1.281 单边累计手数上限100手（V4强制重置图表旧值3.0；100=实质无限制，交给保证金约束+单笔0.5上限；原3.0为28笔封顶配套）
-input double MaxOrderLotsV2       = 0.5;            // v1.268 单笔手数上限0.5手（V2重置图表旧值0.2；38档阶梯后段0.23~0.4手不再被压，28笔才能铺到3.0手）
+input double MaxOrderLotsV3       = 0.0;            // v1.288取消单笔上限：0=不限（V3强制重置图表旧值0.5）；单笔完全按38档阶梯走，最大1.0手
 
 input group "===== 加仓间隔 ====="
 // v1.242：间隔改回「按笔数」分档：每侧前 IntervalSwitchCount 单用 FixedInterval1，之后一律 FixedInterval2。
@@ -310,7 +310,7 @@ input bool   ComboDayGuardV1        = true;        // 日熔断开关
 input double ComboDayLossPctV2      = 18.0;        // v1.268 当日净亏损熔断线（净值%）：3手满仓约金价逆向$60触发，单次认赔$180（V2重置图表旧值6%）
 
 input group "===== v1.268 动态上限（顺势恒基准 / 逆势随权威分数收紧） ====="
-input bool   EnableDynCapV1         = true;        // 动态上限总开关（V1重置图表旧值；关=退回固定3.0手）
+input bool   EnableDynCapV2         = false;       // v1.288取消动态手数上限：false=V2重置图表旧值true；两侧上限恒MaxLotsPerSideV4=100手，逆势侧不再被压0.5/1.5手
 input double DynCapMidLotsV1        = 1.50;        // 逆势侧：分数3~4时上限压到该手数
 input double DynCapStrongLotsV1     = 0.50;        // 逆势侧：分数≥5时上限压到该手数
 input int    DynCapScoreMidV1       = 3;           // 中档起始分数（与自动停侧同判据）
@@ -403,7 +403,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.287"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.288"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -2027,7 +2027,7 @@ double NextLot(const int side, const int count, const int layer = 0)
    }
    if(lots <= 0.0) return 0.0;                 // 序列已铺满，不再加单
 
-   if(MaxOrderLotsV2 > 0.0 && lots > MaxOrderLotsV2) lots = MaxOrderLotsV2;
+   if(MaxOrderLotsV3 > 0.0 && lots > MaxOrderLotsV3) lots = MaxOrderLotsV3;
 
    double already = SideLots(side);
    double cap = (side == SIDE_BUY ? g_cap_side[0] : g_cap_side[1]);
@@ -2084,7 +2084,7 @@ double WideTrendGapForSide(const int side, const int count)
 double AdverseGapMultForSide(const int side)
 {
    if(!EnableAdverseGapV1) return 1.0;
-   if(!EnableDynCapV1)     return 1.0;   // 档位由 UpdateDynCap 维护；其关闭则不用陈旧档位
+   if(!EnableDynCapV2)     return 1.0;   // 档位由 UpdateDynCap 维护；其关闭则不用陈旧档位
    int lvl = g_dyncap_level[side];
    if(lvl == 2)      return (AdvGapStrongMultV1 > 1.0 ? AdvGapStrongMultV1 : 1.0);
    else if(lvl == 1) return (AdvGapMidMultV1    > 1.0 ? AdvGapMidMultV1    : 1.0);
@@ -2730,7 +2730,7 @@ bool StartTrendChain(const int adverse_hint = -1)
 
    double ref = (trend == SIDE_BUY) ? Ask() : Bid();
    double first_lot = seq[0];
-   if(MaxOrderLotsV2 > 0.0 && first_lot > MaxOrderLotsV2) first_lot = NormalizeLots(MaxOrderLotsV2);
+   if(MaxOrderLotsV3 > 0.0 && first_lot > MaxOrderLotsV3) first_lot = NormalizeLots(MaxOrderLotsV3);
    if(first_lot <= 0.0 || !MarginOK(trend, first_lot))
    {
       Print("【顺势链】首笔手数不足最小手或保证金不足，未启动");
@@ -2866,7 +2866,7 @@ void ManageTrendChain()
    if(moved / _Point < g_tc_gap) return;
 
    double lot = g_tc_lots[g_tc_step];
-   if(MaxOrderLotsV2 > 0.0 && lot > MaxOrderLotsV2) lot = NormalizeLots(MaxOrderLotsV2);
+   if(MaxOrderLotsV3 > 0.0 && lot > MaxOrderLotsV3) lot = NormalizeLots(MaxOrderLotsV3);
    if(lot <= 0.0 || !MarginOK(g_tc_side, lot))
    {
       g_tc_active = false;
@@ -7058,7 +7058,7 @@ void PanelUpdate(const bool force = false)
          swTxt += StringFormat("网格%.0f/%.0f·", g_dg_gap[0], g_dg_gap[1]);
       }
       swTxt += StringFormat("上限%.2f/%.2f%s · ", g_cap_side[0], g_cap_side[1],
-                            (EnableDynCapV1 ? "(动)" : ""));
+                            (EnableDynCapV2 ? "(动)" : ""));
    }
    // v1.233：第二层功能已删除，说明行整行删除（按钮与分支早前已清）
    // v1.240：深水补丁已删除，原说明行整行移除
@@ -7643,7 +7643,7 @@ void OnDeinit(const int reason)
 //==================================================================
 void UpdateDynCap()
 {
-   if(!EnableDynCapV1)
+   if(!EnableDynCapV2)
    {
       g_cap_side[0] = MaxLotsPerSideV4;
       g_cap_side[1] = MaxLotsPerSideV4;

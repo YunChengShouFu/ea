@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.267"
-#property description "双向网格：38档手数阶梯 + 前15单100点/之后150点间隔 + 统一止盈线 + v1.267组合止损栈(全基于净值equity:ATR调节回撤线+单侧回撤3%平该侧锁90分+趋势反转持续120秒砍逆势侧+波动异常ATR5/20≥2.5只禁开仓30分+日熔断6%全平当日停;统一入口ComboRiskGuard不碰旧判据) + v1.265放宽趋势节奏(震荡全放:只认大单预测HaltActive拦逆势) + v1.266关闭逆势硬锁 + 大单边预测停单 + v1.262单边顺势侧0.02起逐笔拉大间隔 + v1.264单边网格硬顶20笔"
+#property version   "1.268"
+#property description "双向网格：38档手数阶梯 + 前15单100点/之后150点间隔 + 统一止盈线 + v1.268按3手重新标定(单边上限3.0手/笔数顶28/单笔上限0.5/顺势侧限额3.0;单侧回撤10%+日熔断18%重标;动态上限:顺势恒基准、逆势随权威分数3~4压1.5手≥5压0.5手、分数<3持续30秒恢复) + v1.267组合止损栈(全基于净值equity:ATR调节回撤线+单侧回撤+趋势反转持续120秒砍逆势侧+波动异常ATR5/20≥2.5只禁开仓30分+日熔断全平当日停;统一入口ComboRiskGuard不碰旧判据) + v1.265放宽趋势节奏 + v1.266关闭逆势硬锁 + v1.262单边顺势侧逐笔拉大间隔"
 
 #include <Trade\Trade.mqh>
 
@@ -18,7 +18,7 @@ input long   MagicNumberV2       = 999;           // v1.260 魔术号默认改99
 input bool   ManageAllMagics    = true;          // 认所有单：true=本品种全部持仓都管（手动单/别的EA的单也算）
 input string OrderComment       = "GoldGridPro"; // 订单注释
 input int    SlippagePoints     = 30;            // 允许滑点（点）
-input int    MaxPositionsPerSideV3 = 20;           // v1.264 单边网格最大笔数硬顶（方向无关：任一侧到20笔就停首单+加仓；V3重置图表旧值12；顺势链单另算走TrendChainMaxOrders）
+input int    MaxPositionsPerSideV4 = 28;           // v1.268 单边网格最大笔数硬顶（方向无关：任一侧到28笔就停首单+加仓；V4重置图表旧值20；3手阶梯需28笔铺满，与上限3.0配套）
 input int    L2MaxCount          = 0;            // 第二层：单边笔数上限（0=不限）
 // v1.201：二层独立的 M5 动量预测(L2UseHaltDir/L2DirBars/L2DirDispAtr)已删除——二层改走一层全套趋势闸
 input double L2GapPoints         = 100.0;        // 第二层：固定加仓间隔（点）
@@ -42,8 +42,8 @@ input double ThEffFloor          = 0.15;         // 趋势健康度：路径效�
 
 input group "===== 手数阶梯（对齐参考EA 38档） ====="
 input string CustomLotsList     = "0.01,0.01,0.01,0.01,0.01,0.01,0.02,0.02,0.02,0.02,0.05,0.05,0.06,0.06,0.07,0.07,0.08,0.08,0.09,0.1,0.15,0.19,0.23,0.26,0.29,0.3,0.35,0.4,0.5,0.6,0.7,0.8,0.9,1.0,1.0,1.0,1.0,1.0"; // 逐笔手数列表（第1笔取第1个）
-input double MaxLotsPerSideV2     = 0.4;           // 单边累计手数上限（到顶即停加；v1.221 由1.0降到0.4硬封顶控敞口，加V2强制重置图表旧值；面板±0.1可临时加回）
-input double MaxOrderLots       = 0.2;           // 单笔手数上限
+input double MaxLotsPerSideV3     = 3.0;           // v1.268 单边累计手数上限3.0手（V3强制重置图表旧值0.4；3手需28笔铺满，笔数顶已配套抬到V4=28；浮亏速度为旧0.4手的7.5倍，止损阈值已同步重标）
+input double MaxOrderLotsV2       = 0.5;            // v1.268 单笔手数上限0.5手（V2重置图表旧值0.2；38档阶梯后段0.23~0.4手不再被压，28笔才能铺到3.0手）
 
 input group "===== 加仓间隔 ====="
 // v1.242：间隔改回「按笔数」分档：每侧前 IntervalSwitchCount 单用 FixedInterval1，之后一律 FixedInterval2。
@@ -79,7 +79,7 @@ input bool   EnableBigTrendGuard  = true;        // 启用大单边预测
 input bool   StopAllOnBigTrend    = true;        // 认出来就双向停单（推荐开）
 // v1.265：用户改口径「放宽趋势节奏、只用大单预测预判单边、其他趋势不拦逆势、为了正常双向网格」
 //   → 恢复 v1.236「震荡全放」：只要大单预测(HaltActive)没触发，所有逆势闸一律放行，多空都按手数列表下。
-//   防套只剩两道：大单预测急停(HaltActive) + 20笔硬顶(MaxPositionsPerSideV3)。
+//   防套只剩两道：大单预测急停(HaltActive) + 28笔硬顶(MaxPositionsPerSideV4)。
 //   保险：改 StallFreeAllAdverseV4=false 可退回 v1.254 分级拦截（有单边意思就拦）。
 input bool   StallFreeAllAdverseV4 = true;        // v1.265 震荡全放总闸：默认开=只认大单预测拦逆势、其余趋势闸全放行（正常双向网格）。V4重置图表旧值false。
 input int    GuardBlockAddScoreV2   = 4;          // v1.254 ≥该分拦逆势加仓（5→4更早；V2重置旧值5）
@@ -190,7 +190,7 @@ input bool   EnableTrendState     = true;        // 五级趋势状态机 S0~S4�
 input int    TsmDemoteSec         = 30;          // 降级需连续低于当前状态 N 秒（防来回抖）
 // v1.243：扩距/间隔放大已整体删除——S1 逆势 ×TsmCtGapMult、S3 顺势 ×TsmAddGapMult 两个倍数作废。
 // 加仓间隔严格按「前15单100点、之后150点」执行，不再被状态机放大。
-input double TsmTrendMaxLots      = 0.50;        // S3：顺势侧最大总手数（0=不限）
+input double TsmTrendMaxLotsV2    = 3.00;        // v1.268 S3顺势侧最大总手数3.0（V2重置图表旧值0.5；不抬会把顺势侧卡在0.5手，与单边上限3.0不匹配；0=不限）
 input int    TsmTrendMaxCount     = 10;          // S3：顺势侧最大持仓笔数（0=不限）
 
 input group "===== 逐单追踪止盈（动态止盈） ====="
@@ -293,7 +293,7 @@ input double ComboAtrMinMultV1      = 0.7;         // 调节倍数下限（波�
 input double ComboAtrMaxMultV1      = 2.0;         // 调节倍数上限（波动大最多放宽到2倍）
 // --- 第2层 单侧回撤保护：某侧浮亏达净值该% → 平该侧+封锁 ---
 input bool   ComboSideGuardV1       = true;        // 单侧回撤保护开关
-input double ComboSidePctV1         = 3.0;         // 单侧浮亏回撤线（净值%）：满仓约金价逆向75点触发
+input double ComboSidePctV2         = 10.0;        // v1.268 单侧浮亏回撤线（净值%）：3手满仓约金价逆向$33触发，单次认赔$100（V2重置图表旧值3%）
 input int    ComboSideLockMinV1     = 90;          // 平该侧后封锁分钟（防立刻重开又套）
 // --- 第3层 趋势反转止损：权威方向明确+分数达标且持续确认 → 砍逆势侧 ---
 input bool   ComboRevGuardV1        = true;        // 趋势反转止损开关
@@ -306,7 +306,16 @@ input double ComboVolRatioV1        = 2.5;         // M15 ATR(5)/ATR(20) ≥该�
 input int    ComboVolPauseMinV1     = 30;          // 异常后禁开新仓分钟（只拦开仓，不砍仓）
 // --- 第5层 日熔断：当日净亏损达净值该% → 全平+当日停开，次日切日自动重置 ---
 input bool   ComboDayGuardV1        = true;        // 日熔断开关
-input double ComboDayLossPctV1      = 6.0;         // 当日净亏损熔断线（净值%）：满仓约金价逆向160点触发
+input double ComboDayLossPctV2      = 18.0;        // v1.268 当日净亏损熔断线（净值%）：3手满仓约金价逆向$60触发，单次认赔$180（V2重置图表旧值6%）
+
+input group "===== v1.268 动态上限（顺势恒基准 / 逆势随权威分数收紧） ====="
+input bool   EnableDynCapV1         = true;        // 动态上限总开关（V1重置图表旧值；关=退回固定3.0手）
+input double DynCapMidLotsV1        = 1.50;        // 逆势侧：分数3~4时上限压到该手数
+input double DynCapStrongLotsV1     = 0.50;        // 逆势侧：分数≥5时上限压到该手数
+input int    DynCapScoreMidV1       = 3;           // 中档起始分数（与自动停侧同判据）
+input int    DynCapScoreStrongV1    = 5;           // 强档起始分数（与趋势反转止损同判据）
+input int    DynCapRelaxSecV1       = 30;          // 分数<中档持续该秒数才恢复基准上限（防抖）
+input bool   DynCapCalmReleaseV1    = true;        // 横盘放行期(权威方向=0)直接恢复基准上限
 
 input group "===== 滑点检测 + 超阈暂停 ====="
 input bool   EnableSlipDiag     = true;          // 滑点记录诊断：成交后读真实成交价与请求价对比，写日志（默认开）
@@ -348,7 +357,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.267"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.268"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -391,7 +400,7 @@ bool     g_uni_off[2]       = {false, false};   // 该侧当前是否被任一�
 string   g_uni_why[2]       = {"", ""};         // 命中原因汇总（面板 tooltip 用）
 datetime g_force_open_until[2] = {0, 0};        // 强制解除到期时间：之前该侧所有逆势闸让行
 int      g_uni_dir[2]       = {0, 0};           // 触发时的权威方向快照（仅日志）
-double   g_cap_side[2] = {0, 0};           // 多/空侧各自的手数上限（面板 ±0.1 按钮调整，启动时取 MaxLotsPerSideV2）
+double   g_cap_side[2] = {0, 0};           // 多/空侧各自的手数上限（面板 ±0.1 按钮调整，启动时取 MaxLotsPerSideV3）
 bool     g_trail_side[2] = {false, false}; // 逐单追踪止盈开关（多/空侧独立，面板按钮切换，重挂后回到关）
 int      g_panel_right_px = 0;        // 面板右边界像素（止盈线到此为止，绝不钻到面板下面）
 int      g_panel_left_px  = 0;        // 面板左边界像素（面板在右侧时，止盈线右端退到这里）
@@ -452,6 +461,11 @@ datetime g_combo_rev_since[2] = {0, 0};  // 趋势反转：逆势侧方向+分�
 int      g_combo_rev_dir[2]    = {0, 0}; // 趋势反转计时对应的权威方向（方向变了重新计时）
 datetime g_combo_log_t[2]  = {0, 0};  // 组合止损日志限频（每侧）
 datetime g_combo_vol_log_t = 0;       // 波动异常日志限频
+
+// === v1.268 动态上限状态（顺势恒基准，逆势随分数收紧） ===
+int      g_dyncap_level[2]  = {0, 0};  // 当前档位：0=基准 1=中(1.5手) 2=强(0.5手)
+datetime g_dyncap_since[2]  = {0, 0};  // 分数<中档起始时刻（放松计时，防抖）
+datetime g_dyncap_log_t[2]  = {0, 0};  // 档位切换日志限频（每侧）
 
 // --- v1.250 深度闸笔数封顶：暂停状态机（每侧独立） ---
 bool   g_deep_pause[2] = {false, false};   // true=该侧已达笔数上限，暂停加仓
@@ -1892,7 +1906,7 @@ double NextLot(const int side, const int count, const int layer = 0)
    }
    if(lots <= 0.0) return 0.0;                 // 序列已铺满，不再加单
 
-   if(MaxOrderLots > 0.0 && lots > MaxOrderLots) lots = MaxOrderLots;
+   if(MaxOrderLotsV2 > 0.0 && lots > MaxOrderLotsV2) lots = MaxOrderLotsV2;
 
    double already = SideLots(side);
    double cap = (side == SIDE_BUY ? g_cap_side[0] : g_cap_side[1]);
@@ -2378,7 +2392,7 @@ bool StartTrendChain(const int adverse_hint = -1)
 
    double ref = (trend == SIDE_BUY) ? Ask() : Bid();
    double first_lot = seq[0];
-   if(MaxOrderLots > 0.0 && first_lot > MaxOrderLots) first_lot = NormalizeLots(MaxOrderLots);
+   if(MaxOrderLotsV2 > 0.0 && first_lot > MaxOrderLotsV2) first_lot = NormalizeLots(MaxOrderLotsV2);
    if(first_lot <= 0.0 || !MarginOK(trend, first_lot))
    {
       Print("【顺势链】首笔手数不足最小手或保证金不足，未启动");
@@ -2514,7 +2528,7 @@ void ManageTrendChain()
    if(moved / _Point < g_tc_gap) return;
 
    double lot = g_tc_lots[g_tc_step];
-   if(MaxOrderLots > 0.0 && lot > MaxOrderLots) lot = NormalizeLots(MaxOrderLots);
+   if(MaxOrderLotsV2 > 0.0 && lot > MaxOrderLotsV2) lot = NormalizeLots(MaxOrderLotsV2);
    if(lot <= 0.0 || !MarginOK(g_tc_side, lot))
    {
       g_tc_active = false;
@@ -4508,7 +4522,7 @@ void ArmCatchUp(const int halt_dir, const int kind, const double halt_extreme)
       int side = (k == 0 ? s0 : s1);
       if(side < 0) continue;
       if(CountPositions(side) <= 0) continue;                          // 没持仓不用补
-      if(CountPositions(side) >= MaxPositionsPerSideV3) continue;         // 笔数到顶，开窗也没用
+      if(CountPositions(side) >= MaxPositionsPerSideV4) continue;         // 笔数到顶，开窗也没用
       {
          // 补仓单是固定手数：只要单边上限还剩下一层就允许开窗（阶梯满了不影响固定手数补仓）
          double capp = (side == SIDE_BUY ? g_cap_side[0] : g_cap_side[1]);
@@ -5579,7 +5593,7 @@ void ComputeTsm()
       if(g_tsm_state == 1)      act = "逆势降低权限：逆势补仓停（间隔放大已删）";
       else if(g_tsm_state == 2) act = "禁逆势加仓/首单；开始对冲评估（只评估不下单）";
       else if(g_tsm_state == 3) act = StringFormat("顺势限额：手数≤%.2f·笔数≤%d；逆势减仓评估",
-                                                    TsmTrendMaxLots, TsmTrendMaxCount);
+                                                    TsmTrendMaxLotsV2, TsmTrendMaxCount);
       else if(g_tsm_state == 4) act = "旧趋势方向停止追单（首单+加仓全停）；等待新方向确认";
       else                      act = "双向正常交易";
       PrintFormat("【趋势状态机】%s%s → %s",
@@ -5626,7 +5640,7 @@ bool TsmBlocksOldDir(const int side)
 bool TsmTrendCapBlock(const int side)
 {
    if(!EnableTrendState || g_tsm_state < 3 || !TsmIsTrendSide(side)) return false;
-   if(TsmTrendMaxLots > 0 && SideLots(side) >= TsmTrendMaxLots - 0.0001) return true;
+   if(TsmTrendMaxLotsV2 > 0 && SideLots(side) >= TsmTrendMaxLotsV2 - 0.0001) return true;
    if(TsmTrendMaxCount > 0 && CountPositions(side) >= TsmTrendMaxCount) return true;
    return false;
 }
@@ -5943,7 +5957,7 @@ void ManageSide(const int side)
    if(AutoSideOff(side)) return;                // v1.255 自动停侧：单边≥3分停该侧（首单+加仓一起拦）
    if(HaltBlocksSide(side)) return;             // 大单边停单/逆势硬锁
    if(!CanOpenNew(side, g_l2_on)) return;       // 全套趋势闸（首单路径v1.201已统一）
-   if(count_all >= MaxPositionsPerSideV3) return;   // 笔数上限按一+二层合计算
+   if(count_all >= MaxPositionsPerSideV4) return;   // 笔数上限按一+二层合计算
    if(g_l2_on && L2MaxCount > 0 && count >= L2MaxCount) return;   // 二层独立上限：0=不限，靠单边手数上限封顶
 
    if(g_trim_block[side]) return;               // 浮亏超线：该侧只减不加
@@ -6188,7 +6202,7 @@ string AddBlockReason(const int side, const int cnt)
       if(tp_base > 0.0 && SpreadPoints() >= tp_base * MaxSpreadToTpRatio) return "点差超止盈比";
    }
    if(MaxTotalLossMoney > 0.0 && TotalFloatingMoney() <= -MaxTotalLossMoney) return "总浮亏超限";
-   if(CountPositions(side) >= MaxPositionsPerSideV3) return "笔数已满";
+   if(CountPositions(side) >= MaxPositionsPerSideV4) return "笔数已满";
    if(g_trim_block[side]) return "浮亏超线只减不加";
    if(GridDeepHardMaxV2 > 0 && cnt >= GridDeepHardMaxV2 && SideProfitMoney(side) < 0.0)
       return StringFormat("浮亏侧%d笔硬顶·待减仓", GridDeepHardMaxV2);
@@ -6650,13 +6664,16 @@ void PanelUpdate(const bool force = false)
    }
    {
       // v1.232：扩距已删除，面板不再显示扩距状态
-      string one = StringFormat("单侧手数上限：多 %.2f / 空 %.2f（上限启动参数固定）｜加仓间隔：前%d单→%.0f / 之后→%.0f 点\n单边顺势侧0.02起逐笔拉大：%s（%.0f→+%.0f/笔，不封顶；0.01照旧）"
+      string one = StringFormat("单侧手数上限：多 %.2f / 空 %.2f（v1.268动态：基准%.2f，顺势恒基准、逆势分数≥%d压%.2f/≥%d压%.2f，放松需%d秒）｜加仓间隔：前%d单→%.0f / 之后→%.0f 点\n单边顺势侧0.02起逐笔拉大：%s（%.0f→+%.0f/笔，不封顶；0.01照旧）"
                                 "\n手数档位刹车：%s（欲开≥%.2f手且有单边苗头→逆势侧压回 %.2f 小档摊平，顺势侧不刹）",
-                                g_cap_side[0], g_cap_side[1], IntervalSwitchCount, FixedInterval1, FixedInterval2,
+                                g_cap_side[0], g_cap_side[1], MaxLotsPerSideV3,
+                                DynCapScoreMidV1, DynCapMidLotsV1, DynCapScoreStrongV1, DynCapStrongLotsV1, DynCapRelaxSecV1,
+                                IntervalSwitchCount, FixedInterval1, FixedInterval2,
                                 (EnableWideGapTrendV1 ? "开" : "关"), WideGapTrendBaseV1, WideGapTrendStepV1,
                                 (EnableLotBrakeV3 ? "开" : "关"), BrakeTriggerLot, BrakeSmallLot);
       swTip += "\n" + one;
-      swTxt += StringFormat("上限%.2f/%.2f · ", g_cap_side[0], g_cap_side[1]);
+      swTxt += StringFormat("上限%.2f/%.2f%s · ", g_cap_side[0], g_cap_side[1],
+                            (EnableDynCapV1 ? "(动)" : ""));
    }
    // v1.233：第二层功能已删除，说明行整行删除（按钮与分支早前已清）
    // v1.240：深水补丁已删除，原说明行整行移除
@@ -7087,6 +7104,8 @@ int OnInit()
    g_combo_day_stop  = 0;
    g_combo_day_id    = 0;
    for(int cs = 0; cs < 2; cs++) { g_combo_side_lock[cs] = 0; g_combo_rev_since[cs] = 0; g_combo_rev_dir[cs] = 0; }
+   // v1.268 动态上限状态归零（重挂=从基准档起算）
+   for(int dc = 0; dc < 2; dc++) { g_dyncap_level[dc] = 0; g_dyncap_since[dc] = 0; g_dyncap_log_t[dc] = 0; }
 
    g_paused   = false;
    g_guard_on = EnableBigTrendGuard;
@@ -7134,9 +7153,9 @@ int OnInit()
    g_rush_gv_day = "GP_RUSH_DAY_" + IntegerToString(MagicNumberV2) + "_" + _Symbol;
    // v1.212：追势单已彻底禁用，不再打印开单参数（存量单的全局变量初始化保留）
    Print("追势单：已彻底禁用（v1.212）；存量单照常管理出场");
-   g_cap_side[0] = MaxLotsPerSideV2;
-   g_cap_side[1] = MaxLotsPerSideV2;
-   PrintFormat("单边上限 %.2f 手（面板 ±0.1 按钮可按侧调整），单边最多 %d 笔", MaxLotsPerSideV2, MaxPositionsPerSideV3);
+   g_cap_side[0] = MaxLotsPerSideV3;
+   g_cap_side[1] = MaxLotsPerSideV3;
+   PrintFormat("单边上限 %.2f 手（面板 ±0.1 按钮可按侧调整），单边最多 %d 笔", MaxLotsPerSideV3, MaxPositionsPerSideV4);
    PrintFormat("加仓间隔（v1.242 按笔数分档）：每侧前 %d 单 %.0f 点 / 第 %d 单起 %.0f 点",
                IntervalSwitchCount, FixedInterval1, IntervalSwitchCount + 1, FixedInterval2);
    PrintFormat("v1.262 单边顺势侧0.02起逐笔拉大间隔：%s（首笔0.02→%.0f点，之后每多一笔+%.0f，不封顶；0.01照旧、逆势侧维持全拦）",
@@ -7165,7 +7184,7 @@ int OnInit()
                 ? StringFormat("逆势侧浮亏≥%.0f%% 强平 + 锁 %d 分钟", GuardCloseLossPercent, GuardLockMinutes)
                 : "只停不砍，持仓照常跑止盈"));
    PrintFormat("重开延迟 %d 秒；点差上限 %.0f 点；单边最多 %d 笔",
-               ReopenDelaySeconds, MaxSpreadPoints, MaxPositionsPerSideV3);
+               ReopenDelaySeconds, MaxSpreadPoints, MaxPositionsPerSideV4);
 
    // 账户环境自检：这套引擎靠「同一方向多笔独立持仓」，净额账户会被合并成一笔，必须提示
    ENUM_ACCOUNT_MARGIN_MODE mm = (ENUM_ACCOUNT_MARGIN_MODE)AccountInfoInteger(ACCOUNT_MARGIN_MODE);
@@ -7183,7 +7202,7 @@ int OnInit()
       Print("⚠ 警告：当前账户不是对冲模式。网格会在同一方向合并成一笔持仓，笔数/均价/手数阶梯全部失真，请换对冲账户或改用净额版逻辑。");
    if(margin_per_lot > 0.0 && bal0 > 0.0)
       PrintFormat("按余额与 80%% 可用保证金估算：单边最多约 %.2f 手（手数阶梯名义上限 %.2f 手）",
-                  bal0 / margin_per_lot * 0.8, MaxLotsPerSideV2);
+                  bal0 / margin_per_lot * 0.8, MaxLotsPerSideV3);
 
    ObjectsDeleteAll(0, "GP_");   // 清掉上一版布局残留的对象，避免新旧标签叠在一起
    PanelUpdate(true);
@@ -7214,6 +7233,88 @@ void OnDeinit(const int reason)
    if(g_h_atr15_f  != INVALID_HANDLE) IndicatorRelease(g_h_atr15_f);
    if(g_h_atr15_s  != INVALID_HANDLE) IndicatorRelease(g_h_atr15_s);
    ChartRedraw();
+}
+
+//==================================================================
+// v1.268 动态上限：顺势侧恒基准3.0手；逆势侧随权威分数收紧
+//   分数≥5 → 0.5手；分数3~4 → 1.5手；分数<3 → 30秒确认后回3.0
+//   横盘放行(g_sc_dir=0) → 直接恢复基准（可由 DynCapCalmReleaseV1 关）
+//   只改 g_cap_side[]，不碰任何旧判据闸；已有持仓不强平（交给 v1.267 栈）
+//==================================================================
+void UpdateDynCap()
+{
+   if(!EnableDynCapV1)
+   {
+      g_cap_side[0] = MaxLotsPerSideV3;
+      g_cap_side[1] = MaxLotsPerSideV3;
+      return;
+   }
+
+   int    dir = 0;
+   int    sc  = BigTrendScore(dir);   // 每秒缓存权威方向/分数（横盘清0）
+   datetime now = TimeCurrent();
+
+   for(int s = 0; s < 2; s++)
+   {
+      int  want = g_dyncap_level[s];
+      bool immediate = false;
+
+      if(dir == 0)
+      {
+         // 横盘放行：直接回基准（可选保留当前档）
+         if(DynCapCalmReleaseV1) { want = 0; immediate = true; }
+      }
+      else if(DirOf(s) == dir)
+      {
+         want = 0; immediate = true;              // 顺势侧恒基准，不压
+      }
+      else
+      {
+         // 逆势侧：分数分档
+         if(sc >= DynCapScoreStrongV1)      { want = 2; immediate = true; }
+         else if(sc >= DynCapScoreMidV1)    { want = 1; immediate = true; }
+         else                                want = 0;                       // 放松要计时确认
+      }
+
+      if(want > g_dyncap_level[s])          // 收紧：立即
+      {
+         g_dyncap_level[s] = want;
+         g_dyncap_since[s] = 0;
+      }
+      else if(want < g_dyncap_level[s])     // 放松：需持续确认（横盘/顺势侧除外）
+      {
+         if(immediate)
+         {
+            g_dyncap_level[s] = want;
+            g_dyncap_since[s] = 0;
+         }
+         else
+         {
+            if(g_dyncap_since[s] == 0) g_dyncap_since[s] = now;
+            else if(now - g_dyncap_since[s] >= (datetime)DynCapRelaxSecV1)
+            {
+               g_dyncap_level[s] = want;
+               g_dyncap_since[s] = 0;
+            }
+         }
+      }
+      else g_dyncap_since[s] = 0;           // 档位不变，清空放松计时
+
+      double cap = (g_dyncap_level[s] == 2 ? DynCapStrongLotsV1
+                   : (g_dyncap_level[s] == 1 ? DynCapMidLotsV1 : MaxLotsPerSideV3));
+      if(cap > MaxLotsPerSideV3) cap = MaxLotsPerSideV3;
+      if(cap <= 0.0) cap = MaxLotsPerSideV3;
+
+      if(MathAbs(cap - g_cap_side[s]) > 1e-8 && now - g_dyncap_log_t[s] >= 30)
+      {
+         g_dyncap_log_t[s] = now;
+         PrintFormat("【动态上限】%s侧 %s → 上限 %.2f 手（权威%s %d/10分；收紧立即/放松需%d秒）",
+                     (s == SIDE_BUY ? "多" : "空"),
+                     (g_dyncap_level[s] == 2 ? "强档" : (g_dyncap_level[s] == 1 ? "中档" : "基准")),
+                     cap, (dir > 0 ? "涨" : (dir < 0 ? "跌" : "横盘")), sc, DynCapRelaxSecV1);
+      }
+      g_cap_side[s] = cap;
+   }
 }
 
 //==================================================================
@@ -7283,7 +7384,7 @@ void ComboRiskGuard()
    // --- 第2层 单侧回撤保护（基于该侧浮亏，不误伤浮盈侧） ---
    if(ComboSideGuardV1)
    {
-      double sideLine = eq * ComboSidePctV1 / 100.0 * atrMult;
+      double sideLine = eq * ComboSidePctV2 / 100.0 * atrMult;
       if(sideLine > 0.0)
       {
          for(int s = 0; s < 2; s++)
@@ -7297,7 +7398,7 @@ void ComboRiskGuard()
                   g_combo_log_t[s] = now;
                   PrintFormat("【组合止损·单侧回撤】%s侧浮亏 %.0f ≥ 净值回撤线 %.0f（%.1f%%×ATR%.2f）→ 平该侧+封锁%d分钟",
                               (s == SIDE_BUY ? "多" : "空"), loss, sideLine,
-                              ComboSidePctV1, atrMult, ComboSideLockMinV1);
+                              ComboSidePctV2, atrMult, ComboSideLockMinV1);
                }
                CloseSide(s, "组合止损·单侧回撤");
                g_combo_side_lock[s] = now + (datetime)(ComboSideLockMinV1 * 60);
@@ -7351,7 +7452,7 @@ void ComboRiskGuard()
    if(ComboDayGuardV1 && g_combo_day_stop == 0)
    {
       double dayNet = TodayRealizedPnL() + TotalFloatingMoney();
-      double dayLine = g_combo_peak_eq * ComboDayLossPctV1 / 100.0;
+      double dayLine = g_combo_peak_eq * ComboDayLossPctV2 / 100.0;
       if(dayLine > 0.0 && dayNet <= -dayLine)
       {
          // 停到「下一个切日时刻」：北京时间 (day+1) 的 TodayCutHour 点，换回服务器时间戳
@@ -7360,7 +7461,7 @@ void ComboRiskGuard()
          if(cutSrv <= now) cutSrv = now + 1;   // 兜底避免过去时间
          g_combo_day_stop = cutSrv;
          PrintFormat("【组合止损·日熔断】当日净盈亏 %.0f ≤ -%.0f（净值峰值 %.0f×%.1f%%）→ 全平两侧+停开至 %s",
-                     dayNet, dayLine, g_combo_peak_eq, ComboDayLossPctV1, TimeToString(cutSrv));
+                     dayNet, dayLine, g_combo_peak_eq, ComboDayLossPctV2, TimeToString(cutSrv));
          CloseSide(SIDE_BUY,  "组合止损·日熔断");
          CloseSide(SIDE_SELL, "组合止损·日熔断");
          g_combo_side_lock[0] = 0;
@@ -7389,6 +7490,7 @@ void OnTick()
    ManageGuard();
    GuardHeartbeat();
    ComboRiskGuard();     // v1.267 组合止损栈：5层风控，基于净值，产出平仓+自己的封锁
+   UpdateDynCap();       // v1.268 动态上限：顺势恒3.0基准，逆势随分数收紧（只改 g_cap_side，不碰旧闸）
    TrendCsvSample();
 
    ComputeSlowTrend();       // 慢趋势闸门：累计位移 + 路径效率
@@ -7624,7 +7726,7 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
       return;
    }
 
-   // v1.229：GP_BN11~14 手数上限±0.1 按钮已删（上限仍按 MaxLotsPerSideV2 固定生效）；分支保留空操作防旧对象误触
+   // v1.229：GP_BN11~14 手数上限±0.1 按钮已删（上限仍按 MaxLotsPerSideV3 固定生效）；分支保留空操作防旧对象误触
    else if(sparam == "GP_BN11" || sparam == "GP_BN12" || sparam == "GP_BN13" || sparam == "GP_BN14")
    {
       return;

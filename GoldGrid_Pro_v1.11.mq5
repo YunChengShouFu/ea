@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.292"
-#property description "v1.292深套专用网格(浮亏200刀触发:间隔切100点密集+手数按目标均价反推,把均价精确拉到现价下方1000点→止盈线同步贴近;v1.291 blindly×5.8联动默认关,换V2后缀刷新图表旧值);38档阶梯;v1.290深套止盈压缩;v1.289单数阶梯(1~15笔100/16~20笔200/21起500);v1.288取消上限;v1.285止损全关;v1.282篮子止盈;v1.277裸奔"
+#property version   "1.293"
+#property description "v1.293深套收敛收口(修v1.292达标后仍补仓的MathAbs误判:均价进入目标区间即停追价退回小阶梯;总量硬顶80→50手、单笔3→2手换V2刷新图表;手数更省,止盈线贴到约1000~1500点);v1.292深套专用网格(浮亏200刀触发+手数按目标均价反推);v1.291联动默认关;38档阶梯;v1.285止损全关;v1.282篮子止盈;v1.277裸奔"
 
 #include <Trade\Trade.mqh>
 
@@ -57,15 +57,17 @@ input double DeepAddLotsV2        = 0.0;            // v1.292 关掉固定附加
 //   合约：XAUUSD.c 实测 1手=1盎司（0.49手×价差80.34=浮亏39.37→系数1.0），
 //         @1:500 每手保证金约7.5美元，$1000可开约130手——加仓空间远大于此前误算的1.25手。
 //==================================================================
-input group "===== v1.292 深套专用网格（针对单边浮亏200） ====="
+input group "===== v1.293 深套专用网格（收敛收口·手数更省） ====="
 input bool   EnableTrapModeV1        = true;        // 深套专用网格总开关（V1后缀新参数，防图表旧值）
 input double TrapTriggerLossV1       = 200.0;       // 触发浮亏（美元，正数）：该侧净浮亏≤-200启动；0=只用笔数触发
 input int    TrapStartCountV1        = 15;          // 同时要求该侧持仓≥15笔（防首单就触发）
 input double TrapGapPtsV1            = 100.0;       // 专用间隔（点）：切到100点密集区，新单贴着现价铺
-input double TrapTargetDistPtsV1     = 1000.0;      // 目标均价距现价（点）：1000→止盈线约贴现价1000~1050点
+input double TrapTargetDistPtsV1     = 1000.0;      // 目标均价距现价（点）：1000→止盈线约贴现价1000~1500点
 input int    TrapStepsV1             = 10;          // 把所需手数分几笔下完（10=平滑，避免一次巨单）
-input double TrapMaxLotPerOrderV1    = 3.0;         // 深套单笔手数上限（手）
-input double TrapMaxSideLotsV1       = 80.0;        // 深套侧总手数硬顶（手；0=不限，仍受MarginOK约束）
+input double TrapMaxLotPerOrderV2    = 2.0;         // v1.293 深套单笔上限2手（V2重置图表旧值3手）
+input double TrapMaxSideLotsV2       = 50.0;        // v1.293 深套侧总量硬顶50手（V2重置图表旧值80手；0=不限）
+input double TrapConvergeBufPtsV1    = 300.0;       // v1.293 收敛缓冲（点）：均价距目标≤该值视为已收敛→停止追价退回小阶梯
+input double TrapConvergedCapLotV1   = 0.15;        // v1.293 收敛后单笔封顶0.15手（0=不封顶，退回原阶梯）；真正实现"手数更省"
 input double TrapTpPtsV1             = 25.0;        // 深套止盈目标（点）：比v1.290的35点更贴均价，仍过点差+10保底
 
 input group "===== 加仓间隔 ====="
@@ -431,7 +433,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.292"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.293"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -539,6 +541,7 @@ datetime g_combo_rev_since[2] = {0, 0};  // 趋势反转：逆势侧方向+分�
 int      g_combo_rev_dir[2]    = {0, 0}; // 趋势反转计时对应的权威方向（方向变了重新计时）
 datetime g_combo_log_t[2]  = {0, 0};  // 组合止损日志限频（每侧）
 datetime g_combo_vol_log_t = 0;       // 波动异常日志限频
+bool     g_trap_settled[2] = {false, false}; // v1.293 深套收敛锁定：均价进目标区间后锁住，该侧不再追加大手数（浮亏回到阈值内自动解锁）
 
 // === v1.268 动态上限状态（顺势恒基准，逆势随分数收紧） ===
 int      g_dyncap_level[2]  = {0, 0};  // 当前档位：0=基准 1=中(1.5手) 2=强(0.5手)
@@ -2381,35 +2384,48 @@ bool TrapModeActive(const int side)
 }
 
 //------------------------------------------------------------------
-// v1.292 深套专用手数：按「把均价拉到 target」反推总需手数，再平摊到 TrapSteps 笔。
+// v1.293 深套专用手数（收敛收口版）：按「把均价拉到 target」反推总需手数，平摊到 TrapSteps 笔。
+//   ★修 v1.292 的 MathAbs 误判：达标后 abs 又变大→继续补；改带方向差距 only-if。
 //   空单 target = Ask - dist（现价下方）；多单 target = Bid + dist（现价上方）。
-//   X = L×|target-avg| / dist  （由加权均价方程直接解出）
-//   单笔 = X/Steps，封顶 TrapMaxLotPerOrder；不小于原阶梯手数；仍过后续 MarginOK/总量硬顶。
+//   带方向差距 gap = target-avg（买）/ avg-target（卖），仅当 gap>0 才需追价；
+//   gap<=TrapConvergeBufPts → 均价进目标区间 → 锁 g_trap_settled[side]，此后只用封顶小单，不再追价。
+//   浮亏回到触发阈值内（TrapModeActive=false）→ 解锁，下一轮深套可重新追价。
 //------------------------------------------------------------------
 double TrapLotForNext(const int side, const double fallback)
 {
-   if(!TrapModeActive(side)) return fallback;
+   if(!TrapModeActive(side)) { g_trap_settled[side] = false; return fallback; }
 
    double L = LotsL(side, GL());
    double avg = AvgL(side, GL());
    if(L <= 0.0 || avg <= 0.0) return fallback;
 
-   if(TrapMaxSideLotsV1 > 0.0 && L >= TrapMaxSideLotsV1) return 0.0;  // 总量硬顶：不再加
+   if(TrapMaxSideLotsV2 > 0.0 && L >= TrapMaxSideLotsV2) return 0.0;  // 总量硬顶：不再加
+
+   double small = fallback;
+   if(TrapConvergedCapLotV1 > 0.0 && small > TrapConvergedCapLotV1)
+      small = TrapConvergedCapLotV1;   // 收敛后单笔封顶（v1.293 手数更省的核心）
+
+   if(g_trap_settled[side]) return small;   // 已收敛锁定：无论价格再跑多远，只下小单
 
    double dist = TrapTargetDistPtsV1 * _Point;
    if(dist <= 0.0) return fallback;
 
    double price  = (side == SIDE_BUY) ? Bid() : Ask();
    double target = (side == SIDE_BUY) ? (price + dist) : (price - dist);
-   double numer  = MathAbs(target - avg);
-   if(numer <= 0.0) return fallback;      // 均价已达标，按原阶梯走
+   // 带方向差距：仅「均价还没到目标」为正；越过去（已达标/优于目标）为负→不追
+   double gap = (side == SIDE_BUY) ? (target - avg) : (avg - target);
+   if(gap <= 0.0 || gap <= TrapConvergeBufPtsV1 * _Point)
+   {
+      g_trap_settled[side] = true;      // 进入目标区间，锁住不再追价
+      return small;
+   }
 
-   double need = L * numer / dist;        // 反推总需补手数
+   double need = L * gap / dist;         // 反推总需补手数（gap>0 才有意义）
    int steps = TrapStepsV1;
    if(steps < 1) steps = 1;
    double lot = need / (double)steps;
-   if(lot > TrapMaxLotPerOrderV1) lot = TrapMaxLotPerOrderV1;
-   if(lot < fallback) lot = fallback;     // 不小于原阶梯，避免越补越小
+   if(lot > TrapMaxLotPerOrderV2) lot = TrapMaxLotPerOrderV2;
+   if(lot < small) lot = small;
    return NormalizeLots(lot);
 }
 
@@ -7685,9 +7701,10 @@ int OnInit()
    PrintFormat("手数-间隔联动：%s（v1.292默认关；第%d笔起，间隔200点×%.1f / 500点×%.1f；固定附加%.2f手）",
                (EnableLotGapLinkV2 ? "开" : "关"), LotGapLinkStartV2,
                1.0 + LotGapLinkFactorV3, 1.0 + LotGapLinkFactorV3 * 4.0, DeepAddLotsV2);
-   PrintFormat("深套专用网格：%s（浮亏≤-%.0f刀且≥%d笔触发；间隔%.0f点；目标均价距现价%.0f点；分%d笔、单笔≤%.2f手、总量≤%.0f手）",
+   PrintFormat("深套专用网格v1.293：%s（浮亏≤-%.0f刀且≥%d笔触发；间隔%.0f点；目标距现价%.0f点；分%d笔、单笔≤%.2f手、总量≤%.0f手；收敛缓冲%.0f点、收敛后单笔≤%.2f手）",
                (EnableTrapModeV1 ? "开" : "关"), TrapTriggerLossV1, TrapStartCountV1,
-               TrapGapPtsV1, TrapTargetDistPtsV1, TrapStepsV1, TrapMaxLotPerOrderV1, TrapMaxSideLotsV1);
+               TrapGapPtsV1, TrapTargetDistPtsV1, TrapStepsV1, TrapMaxLotPerOrderV2, TrapMaxSideLotsV2,
+               TrapConvergeBufPtsV1, TrapConvergedCapLotV1);
    PrintFormat("大单边预测：%s  逆势停加 %d/10 分 / 逆势停首单 %d/10 分 / 双向停单 %d/10 分（保持 %d 分钟）",
                (EnableBigTrendGuard ? "开启" : "关闭"), GuardBlockAddScoreV2, GuardBlockFirstScoreV2,
                GuardStopAllScoreV4, GuardStopAllMinutes);

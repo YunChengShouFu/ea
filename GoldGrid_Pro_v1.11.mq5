@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.276"
-#property description "双向网格38档阶梯；v1.276误停门槛7→8(GuardStopAllScoreV4:自检误报58%,抬高门槛少误停,真单边仍双向停);v1.275逐单独立止盈默认开;v1.274四项安全修复;v1.273止损栈剩单侧回撤10%+日熔断18%;v1.270动态网格;v1.268按3手标定"
+#property version   "1.277"
+#property description "双向网格38档阶梯；v1.277大单边只读分数不自动停单(StopAllOnBigTrendV2=false:HaltActive恒false,8道逆势闸也全放裸奔;判据继续算分面板照显;只剩净值硬线兜底);v1.276误停门槛7→8;v1.275逐单独立止盈;v1.274安全修复;v1.273止损栈剩单侧回撤10%+日熔断18%;v1.270动态网格"
 
 #include <Trade\Trade.mqh>
 
@@ -76,7 +76,7 @@ input bool   EnableTpFirewall   = true;          // 已有均价盈利达标时�
 
 input group "===== 大单边预测（核心） ====="
 input bool   EnableBigTrendGuard  = true;        // 启用大单边预测
-input bool   StopAllOnBigTrend    = true;        // 认出来就双向停单（推荐开）
+input bool   StopAllOnBigTrendV2  = false;       // v1.277 认出大单边不再自动双向停单(只读分数不动作):关=HaltActive恒false→8道逆势闸也全放(裸奔),判据继续算分面板照显;V2重置图表旧值true
 // v1.265：用户改口径「放宽趋势节奏、只用大单预测预判单边、其他趋势不拦逆势、为了正常双向网格」
 //   → 恢复 v1.236「震荡全放」：只要大单预测(HaltActive)没触发，所有逆势闸一律放行，多空都按手数列表下。
 //   防套只剩两道：大单预测急停(HaltActive) + 28笔硬顶(MaxPositionsPerSideV4)。
@@ -381,7 +381,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.276"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.277"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -4269,7 +4269,7 @@ bool EvalFastStop(int &fd, const int sc, int &kind)
 //------------------------------------------------------------------
 bool HaltActive()
 {
-   if(!StopAllOnBigTrend || !g_guard_on || !g_big_on) return false;
+   if(!StopAllOnBigTrendV2 || !g_guard_on || !g_big_on) return false;
    return (g_halt_until > TimeCurrent());
 }
 
@@ -4959,7 +4959,7 @@ void ManageBigTrendHalt()
    // v1.241 bug 修复：高分分支只在「尚未停单」时首次触发。
    // 原代码在停单期间也每 tick 把 g_halt_until 续满，导致下方「到期续期」分支永远进不去，
    // GuardMaxRenew 安全阀失效——行情一直不走就能无限停单。停单中的复评/回撤解除统一交给下面两个分支。
-   if(StopAllOnBigTrend && hdir != 0 && (fast || sc >= GuardStopAllScoreV4) &&
+   if(StopAllOnBigTrendV2 && hdir != 0 && (fast || sc >= GuardStopAllScoreV4) &&
       now >= g_halt_manual && g_halt_until <= now)
    {
       g_halt_until = now + GuardStopAllMinutes * 60;

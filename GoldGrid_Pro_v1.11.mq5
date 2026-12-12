@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.266"
-#property description "双向网格：38档手数阶梯 + 前15单100点/之后150点间隔 + 统一止盈线 + v1.265放宽趋势节奏(震荡全放:只认大单预测HaltActive拦逆势,其余趋势闸全放行,为正常双向网格;关3分自动停侧+首单5分闸) + v1.266关闭逆势硬锁(AdverseLockMinutesV2=0,治2分微弱方向就锁逆势5分钟导致没单边也停单) + 大单边预测停单 + v1.262单边顺势侧0.02起逐笔拉大间隔(200→300→400不封顶) + v1.264单边网格硬顶20笔"
+#property version   "1.267"
+#property description "双向网格：38档手数阶梯 + 前15单100点/之后150点间隔 + 统一止盈线 + v1.267组合止损栈(全基于净值equity:ATR调节回撤线+单侧回撤3%平该侧锁90分+趋势反转持续120秒砍逆势侧+波动异常ATR5/20≥2.5只禁开仓30分+日熔断6%全平当日停;统一入口ComboRiskGuard不碰旧判据) + v1.265放宽趋势节奏(震荡全放:只认大单预测HaltActive拦逆势) + v1.266关闭逆势硬锁 + 大单边预测停单 + v1.262单边顺势侧0.02起逐笔拉大间隔 + v1.264单边网格硬顶20笔"
 
 #include <Trade\Trade.mqh>
 
@@ -284,6 +284,30 @@ input bool   EnableTimeFilter   = false;         // 启用交易时段
 input int    StartHour          = 0;             // 开始小时（服务器时间）
 input int    EndHour            = 23;            // 结束小时
 
+input group "===== v1.267 组合止损栈（统一风控·全基于净值equity） ====="
+input bool   EnableComboGuardV1     = true;        // 组合止损总开关（v1.267；关=退回v1.266无组合止损）
+// --- 第1层 ATR动态调节：波动大放宽回撤线、波动小收紧，钳制在倍率区间 ---
+input bool   ComboAtrAdaptV1        = true;        // ATR调节单侧回撤线开关
+input double ComboAtrRefV1          = 8.0;         // 基准H1 ATR（价格）：当前ATR/基准=调节倍数
+input double ComboAtrMinMultV1      = 0.7;         // 调节倍数下限（波动小也别收太紧）
+input double ComboAtrMaxMultV1      = 2.0;         // 调节倍数上限（波动大最多放宽到2倍）
+// --- 第2层 单侧回撤保护：某侧浮亏达净值该% → 平该侧+封锁 ---
+input bool   ComboSideGuardV1       = true;        // 单侧回撤保护开关
+input double ComboSidePctV1         = 3.0;         // 单侧浮亏回撤线（净值%）：满仓约金价逆向75点触发
+input int    ComboSideLockMinV1     = 90;          // 平该侧后封锁分钟（防立刻重开又套）
+// --- 第3层 趋势反转止损：权威方向明确+分数达标且持续确认 → 砍逆势侧 ---
+input bool   ComboRevGuardV1        = true;        // 趋势反转止损开关
+input int    ComboRevScoreV1        = 5;           // 触发最低大单边分数（5=只停逆势档；6=更强确认）
+input int    ComboRevConfirmSecV1   = 120;         // 方向+分数需持续确认秒数（防判据抖动误砍；0=立即）
+input int    ComboRevLockMinV1      = 90;          // 反转砍仓后封锁该侧分钟
+// --- 第4层 波动率异常：短期ATR骤增 → 只禁开新仓，已有持仓不动 ---
+input bool   ComboVolGuardV1        = true;        // 波动率异常禁开仓开关
+input double ComboVolRatioV1        = 2.5;         // M15 ATR(5)/ATR(20) ≥该倍数判异常（用户原提3倍，收紧到2.5早一步）
+input int    ComboVolPauseMinV1     = 30;          // 异常后禁开新仓分钟（只拦开仓，不砍仓）
+// --- 第5层 日熔断：当日净亏损达净值该% → 全平+当日停开，次日切日自动重置 ---
+input bool   ComboDayGuardV1        = true;        // 日熔断开关
+input double ComboDayLossPctV1      = 6.0;         // 当日净亏损熔断线（净值%）：满仓约金价逆向160点触发
+
 input group "===== 滑点检测 + 超阈暂停 ====="
 input bool   EnableSlipDiag     = true;          // 滑点记录诊断：成交后读真实成交价与请求价对比，写日志（默认开）
 input int    SlipPausePoints    = 25;            // 实际滑点超过该点数→暂停开仓N秒（0=只记录不暂停）；黄金建议20-30
@@ -324,7 +348,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.266"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.267"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -416,6 +440,18 @@ string   g_rush_gv_day  = "";         // 该计数对应北京时间日的全局
 bool     g_guard_on   = true;         // 面板可切守卫
 datetime g_guard_log_t[2];            // 每个方向最近一次「守卫拦单」日志时刻（限频用）
 datetime g_guard_beat_t = 0;          // 守卫心跳日志时刻（每 5 分钟一次，便于和另一套EA对比）
+
+// === v1.267 组合止损栈状态 ===
+double   g_combo_peak_eq   = 0.0;     // 净值峰值（日内回撤基准，OnInit 取当前净值）
+int      g_combo_eq_day    = 0;       // 峰值所属切日编号（切日重置峰值）
+datetime g_combo_vol_until = 0;       // 波动异常禁开新仓截止时刻（只拦开仓）
+datetime g_combo_day_stop  = 0;       // 日熔断后的当日停开截止（切日时刻；0=未熔断）
+datetime g_combo_side_lock[2] = {0, 0}; // 单侧回撤/反转砍仓后的该侧封锁截止（独立于 g_lock_until，避免被旧守卫提前解锁）
+int      g_combo_day_id    = 0;       // 当前切日编号（TodayCutDay 口径）
+datetime g_combo_rev_since[2] = {0, 0};  // 趋势反转：逆势侧方向+分数持续达标的起始时刻（0=未计时）
+int      g_combo_rev_dir[2]    = {0, 0}; // 趋势反转计时对应的权威方向（方向变了重新计时）
+datetime g_combo_log_t[2]  = {0, 0};  // 组合止损日志限频（每侧）
+datetime g_combo_vol_log_t = 0;       // 波动异常日志限频
 
 // --- v1.250 深度闸笔数封顶：暂停状态机（每侧独立） ---
 bool   g_deep_pause[2] = {false, false};   // true=该侧已达笔数上限，暂停加仓
@@ -2187,6 +2223,7 @@ int BuildChainLots(const double start_lot, double &out[])
 // 开一笔链单（带逐单 TP，备注★顺）：skip_limits=true 时跳过网格单边手数上限，只守保证金/单笔上限
 bool OpenChainLot(const int side, const double lots, const int seq, const double tp)
 {
+   if(ComboBlocksOpen(side)) return false;   // v1.267 组合止损栈封锁（日熔断/波动异常/单侧封锁）
    if(SlipPauseBlocks()) return false;   // v1.163 滑点超阈暂停
    if(NewsBlocksOpen(side)) return false;   // v1.163 重要新闻窗口
    string tag = StringFormat("★顺%s%d★", (side == SIDE_BUY ? "多" : "空"), seq);
@@ -4276,6 +4313,7 @@ double RushTpPrice(const int side, const double ref, double &tp_out)
 
 bool OpenRushLot(const int side, const double lots, const double tp)
 {
+   if(ComboBlocksOpen(side)) return false;   // v1.267 组合止损栈封锁（日熔断/波动异常/单侧封锁）
    if(SlipPauseBlocks()) return false;
    if(NewsBlocksOpen(side)) return false;
    if(!TerminalInfoInteger(TERMINAL_TRADE_ALLOWED)) return false;
@@ -5601,9 +5639,22 @@ bool TsmCtBlocked(const int side)
    return (EnableTrendState && g_tsm_state >= 1 && g_tsm_dir != 0 && !TsmIsTrendSide(side));
 }
 
+bool ComboBlocksOpen(const int side)
+{
+   if(!EnableComboGuardV1) return false;
+   datetime now = TimeCurrent();
+   if(g_combo_day_stop > 0 && now < g_combo_day_stop) return true;     // 日熔断：当日停开
+   if(g_combo_vol_until > 0 && now < g_combo_vol_until) return true;    // 波动异常：禁开新仓
+   if(g_combo_side_lock[side] > 0 && now < g_combo_side_lock[side]) return true;  // 单侧回撤/反转砍仓封锁
+   return false;
+}
+
 bool CanOpenNew(const int side, const bool l2first = false)
 {
    if(g_paused) return false;
+
+   // v1.267 组合止损栈硬闸：日熔断/波动异常/单侧封锁 → 首单+加仓一律不开（顺势链/追势单另在各自入口拦）
+   if(ComboBlocksOpen(side)) return false;
 
    // v1.259 统一停侧硬闸：停单按钮亮红(g_uni_off)=该侧逆势被拦 → 首单+加仓一律不开。
    //   g_uni_off 由 EvalUniSide 汇总所有逆势闸实时刷新；强制放行期(点「停X单·放」)豁免。
@@ -7028,6 +7079,15 @@ int OnInit()
       g_reopen_after[s] = 0;
       g_trim_flat_until[s] = 0;    // v1.215：重挂清掉超线清仓冷却（可由面板手动全平后立即重开）
    }
+   // v1.267 组合止损栈：净值峰值以挂载时刻为准（切日由 ComboRiskGuard 重置）
+   g_combo_peak_eq   = AccountInfoDouble(ACCOUNT_EQUITY);
+   if(g_combo_peak_eq <= 0.0) g_combo_peak_eq = AccountInfoDouble(ACCOUNT_BALANCE);
+   g_combo_eq_day    = 0;
+   g_combo_vol_until = 0;
+   g_combo_day_stop  = 0;
+   g_combo_day_id    = 0;
+   for(int cs = 0; cs < 2; cs++) { g_combo_side_lock[cs] = 0; g_combo_rev_since[cs] = 0; g_combo_rev_dir[cs] = 0; }
+
    g_paused   = false;
    g_guard_on = EnableBigTrendGuard;
    g_haltpri_on = true;   // v1.228 单边优先按钮已删，恒开：急停禁逆势由 HaltBlocksSide 自身逻辑执行，与放行无关
@@ -7156,6 +7216,159 @@ void OnDeinit(const int reason)
    ChartRedraw();
 }
 
+//==================================================================
+// v1.267 组合止损栈：统一入口，5 层风控，全基于净值 equity
+//   1 ATR调节：缩放第2层回撤阈值（波动大放宽/小收紧，钳制倍率）
+//   2 单侧回撤：该侧浮亏 ≥ 净值×pct×ATR倍数 → 平该侧 + 封锁
+//   3 趋势反转：权威方向明确 + 分数达标 + 持续确认 → 砍逆势侧 + 封锁
+//   4 波动异常：M15 ATR(5)/ATR(20) ≥ ratio → 只禁开新仓（不砍仓）
+//   5 日熔断：当日净亏损 ≥ 净值×pct → 全平 + 当日停开（切日自动重置）
+//   与旧判据闸完全独立：本函数只做「平仓 + 设置自己的封锁」，拦截走 ComboBlocksOpen。
+//==================================================================
+void ComboRiskGuard()
+{
+   if(!EnableComboGuardV1) return;
+
+   datetime now = TimeCurrent();
+   double eq = AccountInfoDouble(ACCOUNT_EQUITY);
+   double bal = AccountInfoDouble(ACCOUNT_BALANCE);
+   if(eq <= 0.0) eq = bal;
+   if(eq <= 0.0) return;
+
+   // --- 切日：重置净值峰值 / 日熔断状态 ---
+   long   off  = (long)TimeLocal() - (long)now;
+   long   bjn  = (long)now + off + (long)RushDayShiftHours * 3600;
+   int    day  = TodayCutDay((datetime)bjn);
+   if(g_combo_eq_day != day)
+   {
+      g_combo_eq_day  = day;
+      g_combo_peak_eq = eq;
+      g_combo_day_stop = 0;              // 新的一天：解除昨日熔断
+      g_combo_day_id   = day;
+      PrintFormat("【组合止损】切日：净值峰值重置为 %.0f，日熔断已解除", g_combo_peak_eq);
+   }
+   if(eq > g_combo_peak_eq) g_combo_peak_eq = eq;
+
+   // --- 第1层 ATR调节倍数 ---
+   double atrMult = 1.0;
+   if(ComboAtrAdaptV1)
+   {
+      double atrH1 = BufValue(g_h_atr, 0, 0);
+      if(atrH1 > 0.0 && ComboAtrRefV1 > 0.0)
+      {
+         atrMult = atrH1 / ComboAtrRefV1;
+         if(atrMult < ComboAtrMinMultV1) atrMult = ComboAtrMinMultV1;
+         if(atrMult > ComboAtrMaxMultV1) atrMult = ComboAtrMaxMultV1;
+      }
+   }
+
+   // --- 第4层 波动率异常：只禁开仓，不动已有持仓 ---
+   if(ComboVolGuardV1)
+   {
+      double aF = BufValue(g_h_atr15_f, 0, 0);
+      double aS = BufValue(g_h_atr15_s, 0, 0);
+      if(aS > 0.0 && aF >= ComboVolRatioV1 * aS)
+      {
+         datetime until = now + (datetime)(ComboVolPauseMinV1 * 60);
+         if(until > g_combo_vol_until) g_combo_vol_until = until;   // 异常持续则续期，不缩短
+         if(now - g_combo_vol_log_t >= 60)
+         {
+            g_combo_vol_log_t = now;
+            PrintFormat("【组合止损·波动异常】M15 ATR5 %.2f / ATR20 %.2f = %.2f倍 ≥ %.1f → 禁开新仓至 %s（已有持仓不动）",
+                        aF, aS, aS > 0.0 ? aF / aS : 0.0, ComboVolRatioV1, TimeToString(g_combo_vol_until));
+         }
+      }
+   }
+
+   // --- 第2层 单侧回撤保护（基于该侧浮亏，不误伤浮盈侧） ---
+   if(ComboSideGuardV1)
+   {
+      double sideLine = eq * ComboSidePctV1 / 100.0 * atrMult;
+      if(sideLine > 0.0)
+      {
+         for(int s = 0; s < 2; s++)
+         {
+            if(CountPositions(s) <= 0) continue;
+            double loss = SideProfitMoney(s);
+            if(loss < 0.0 && -loss >= sideLine)
+            {
+               if(now - g_combo_log_t[s] >= 60)
+               {
+                  g_combo_log_t[s] = now;
+                  PrintFormat("【组合止损·单侧回撤】%s侧浮亏 %.0f ≥ 净值回撤线 %.0f（%.1f%%×ATR%.2f）→ 平该侧+封锁%d分钟",
+                              (s == SIDE_BUY ? "多" : "空"), loss, sideLine,
+                              ComboSidePctV1, atrMult, ComboSideLockMinV1);
+               }
+               CloseSide(s, "组合止损·单侧回撤");
+               g_combo_side_lock[s] = now + (datetime)(ComboSideLockMinV1 * 60);
+               g_combo_rev_since[s] = 0;   // 砍仓后反转计时作废
+            }
+         }
+      }
+   }
+
+   // --- 第3层 趋势反转止损：权威方向明确 + 分数达标 + 持续确认 → 砍逆势侧 ---
+   if(ComboRevGuardV1)
+   {
+      int tdir = 0;
+      int tsc  = BigTrendScore(tdir);           // 每秒缓存权威方向（横盘会清0）
+      bool calm = WideStallFree();              // 震荡放行期不砍，防判据抖动误伤
+      for(int s = 0; s < 2; s++)
+      {
+         int advDir = (s == SIDE_BUY) ? -1 : 1; // 该侧若做多，逆势方向=下跌(-1)；做空则逆势=上涨(+1)
+         bool revHit = (!calm && tdir != 0 && tdir == advDir && tsc >= ComboRevScoreV1
+                        && CountPositions(s) > 0 && SideProfitMoney(s) < 0.0);
+         if(!revHit)
+         {
+            g_combo_rev_since[s] = 0;
+            g_combo_rev_dir[s]   = 0;
+            continue;
+         }
+         if(g_combo_rev_since[s] == 0 || g_combo_rev_dir[s] != tdir)
+         {
+            g_combo_rev_since[s] = now;          // 开始/方向变了重新计时
+            g_combo_rev_dir[s]   = tdir;
+            continue;
+         }
+         if(now - g_combo_rev_since[s] >= (datetime)ComboRevConfirmSecV1)
+         {
+            if(now - g_combo_log_t[s] >= 60)
+            {
+               g_combo_log_t[s] = now;
+               PrintFormat("【组合止损·趋势反转】%s侧逆势，权威方向%s %d/10分持续%d秒 → 砍该侧+封锁%d分钟",
+                           (s == SIDE_BUY ? "多" : "空"), (tdir > 0 ? "上涨" : "下跌"),
+                           tsc, ComboRevConfirmSecV1, ComboRevLockMinV1);
+            }
+            CloseSide(s, "组合止损·趋势反转");
+            g_combo_side_lock[s] = now + (datetime)(ComboRevLockMinV1 * 60);
+            g_combo_rev_since[s] = 0;
+            g_combo_rev_dir[s]   = 0;
+         }
+      }
+   }
+
+   // --- 第5层 日熔断：当日已落袋 + 当前浮亏 ≤ -净值×pct → 全平 + 停开当日 ---
+   if(ComboDayGuardV1 && g_combo_day_stop == 0)
+   {
+      double dayNet = TodayRealizedPnL() + TotalFloatingMoney();
+      double dayLine = g_combo_peak_eq * ComboDayLossPctV1 / 100.0;
+      if(dayLine > 0.0 && dayNet <= -dayLine)
+      {
+         // 停到「下一个切日时刻」：北京时间 (day+1) 的 TodayCutHour 点，换回服务器时间戳
+         long cutBJ = (long)(day + 1) * 86400 + (long)TodayCutHour * 3600;
+         datetime cutSrv = (datetime)(cutBJ - off - (long)RushDayShiftHours * 3600);
+         if(cutSrv <= now) cutSrv = now + 1;   // 兜底避免过去时间
+         g_combo_day_stop = cutSrv;
+         PrintFormat("【组合止损·日熔断】当日净盈亏 %.0f ≤ -%.0f（净值峰值 %.0f×%.1f%%）→ 全平两侧+停开至 %s",
+                     dayNet, dayLine, g_combo_peak_eq, ComboDayLossPctV1, TimeToString(cutSrv));
+         CloseSide(SIDE_BUY,  "组合止损·日熔断");
+         CloseSide(SIDE_SELL, "组合止损·日熔断");
+         g_combo_side_lock[0] = 0;
+         g_combo_side_lock[1] = 0;
+      }
+   }
+}
+
 void OnTick()
 {
    if(!MQLInfoInteger(MQL_TRADE_ALLOWED))
@@ -7175,6 +7388,7 @@ void OnTick()
    TrackHaltRelease();       // 停单解除 → 自动开逆势侧补仓窗口
    ManageGuard();
    GuardHeartbeat();
+   ComboRiskGuard();     // v1.267 组合止损栈：5层风控，基于净值，产出平仓+自己的封锁
    TrendCsvSample();
 
    ComputeSlowTrend();       // 慢趋势闸门：累计位移 + 路径效率

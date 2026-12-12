@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.273"
-#property description "双向网格：38档手数阶梯 + 统一止盈线 + v1.273关趋势反转止损(ComboRevGuardV2=false;回测砍仓99次砍完就反弹;止损栈只剩单侧回撤10%+日熔断18%两硬线) + v1.272关波动异常禁开 + v1.271关ATR动态止损(回撤线固定10%/18%) + v1.270动态网格间隔(ATR×K×ADX五档+钳制+多空独立+连续加仓+平滑恢复+RSI/EMA;美元换算点) + v1.269逆势侧动态间隔 + v1.268按3手标定(上限3.0/笔数顶28) + v1.267组合止损栈 + v1.265放宽趋势 + v1.266关逆势硬锁"
+#property version   "1.274"
+#property description "双向网格38档阶梯+统一止盈；v1.274安全修复(保证金Fail-Closed/对冲成交验证/网格间隔终钳制/净额账户拒启)；v1.273止损栈剩单侧回撤10%+日熔断18%；v1.270动态网格间隔；v1.268按3手标定(上限3.0/28笔)"
 
 #include <Trade\Trade.mqh>
 
@@ -381,7 +381,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.273"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.274"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -1573,6 +1573,40 @@ datetime g_hedge_nowin_log[2] = {0, 0};          // 无盈利单报警节流时�
 //   v1.248 quiet=true：失败日志静默（自动模式每tick调用，避免刷屏；成功日志仍写）。
 //   返回 true = 本轮确实发出过平仓指令。
 //==================================================================
+// v1.274 安全修复：确认一笔平仓真的在服务器成交。
+//   CTrade::PositionClose 返回 true 只代表请求已发出，不代表已成交。
+//   必须同时满足：① retcode 为成功类；② 该持仓已确实消失（含部分成交未平净的情况）。
+bool VerifyCloseDone(const ulong ticket)
+{
+   uint rc = trade.ResultRetcode();
+   if(rc != TRADE_RETCODE_DONE && rc != TRADE_RETCODE_PLACED)
+   {
+      PrintFormat("【成交验证】平仓 #%I64u 未成交 ret=%d %s",
+                  ticket, rc, trade.ResultRetcodeDescription());
+      return false;
+   }
+   if(PositionSelectByTicket(ticket))
+   {
+      PrintFormat("【成交验证】平仓 #%I64u 返回成功但持仓仍在（可能部分成交），按未成交处理", ticket);
+      return false;
+   }
+   return true;
+}
+
+// v1.274：从最近一次平仓成交里取真实已实现盈亏（含手续费/库存费），用于配对净额重算。
+double LastCloseRealized()
+{
+   ulong deal = trade.ResultDeal();
+   if(deal == 0 || !HistoryDealSelect(deal)) return 0.0;
+   double p = HistoryDealGetDouble(deal, DEAL_PROFIT);
+   double s = HistoryDealGetDouble(deal, DEAL_SWAP);
+   double c = HistoryDealGetDouble(deal, DEAL_COMMISSION);
+   if(p != p || MathAbs(p) > 1.0e12) p = 0.0;
+   if(s != s || MathAbs(s) > 1.0e12) s = 0.0;
+   if(c != c || MathAbs(c) > 1.0e12) c = 0.0;
+   return p + s + c;
+}
+
 bool HedgePairClose(const int side, const double min_net = 0.0, const bool quiet = false)
 {
    ulong    tk_early = 0;
@@ -1644,20 +1678,42 @@ bool HedgePairClose(const int side, const double min_net = 0.0, const bool quiet
       return false;
    }
 
-   // 先平盈利单锁利，再平最早那笔
+   // v1.274：先平盈利单，逐笔确认真实成交；任一盈利单失败立即终止，绝不释放亏损单。
    int closed = 0;
+   double realized_win = 0.0;
+   bool all_win_ok = true;
    for(int i = 0; i < nwin; i++)
    {
-      if(trade.PositionClose(tk_win[i])) closed++;
-      else PrintFormat("【对冲解套】平盈利单 #%I64u 失败 ret=%d %s",
-                       tk_win[i], trade.ResultRetcode(), trade.ResultRetcodeDescription());
+      bool sent = trade.PositionClose(tk_win[i]);
+      if(!sent || !VerifyCloseDone(tk_win[i]))
+      {
+         PrintFormat("【对冲解套·安全】%s侧平盈利单 #%I64u 未确认成交(ret=%d %s)，终止配对，不平亏损单 #%I64u",
+                     sname, tk_win[i], trade.ResultRetcode(), trade.ResultRetcodeDescription(), tk_early);
+         all_win_ok = false;
+         break;
+      }
+      closed++;
+      realized_win += LastCloseRealized();
    }
-   if(trade.PositionClose(tk_early)) closed++;
-   else PrintFormat("【对冲解套】平最早单 #%I64u 失败 ret=%d %s",
+
+   // 盈利单未全部确认成交 → 直接返回，保护亏损单不失去盈利覆盖
+   if(!all_win_ok) return (closed > 0);
+
+   // 用真实成交利润重算净额，防止理论估算失真导致负净额释放亏损单
+   double real_total = p_early + realized_win;
+   if((min_net > 0.0 && real_total < min_net) || (min_net <= 0.0 && real_total <= 0.0))
+   {
+      PrintFormat("【对冲解套·安全】%s侧盈利单实际兑现 %.2f，重算净额 %.2f 未达门槛 %.2f → 不平亏损单 #%I64u",
+                  sname, realized_win, real_total, min_net, tk_early);
+      return (closed > 0);
+   }
+
+   if(trade.PositionClose(tk_early) && VerifyCloseDone(tk_early)) closed++;
+   else PrintFormat("【对冲解套】平最早单 #%I64u 未确认成交 ret=%d %s",
                     tk_early, trade.ResultRetcode(), trade.ResultRetcodeDescription());
 
-   PrintFormat("【对冲解套】%s侧对冲完成：平掉 %d/%d 笔，兑现净额 %.2f（实际以成交价为准）",
-               sname, closed, nwin + 1, total);
+   PrintFormat("【对冲解套】%s侧对冲完成：平掉 %d/%d 笔，理论净额 %.2f，实际盈利单兑现 %.2f",
+               sname, closed, nwin + 1, total, realized_win);
    return (closed > 0);
 }
 
@@ -1733,20 +1789,39 @@ bool HedgeCrossClose(const int side, const double min_net = 0.05)
                sname, tk_early, TimeToString(t_early, TIME_DATE|TIME_MINUTES), p_early,
                oname, nwin, sum_win, total);
 
-   // 先平对侧盈利单锁利，再平被套侧最早单
+   // v1.274：先平对侧盈利单并逐笔确认成交；任一失败立即终止，不平被套侧亏损单。
    int closed = 0;
+   double realized_win = 0.0;
+   bool all_win_ok = true;
    for(int i = 0; i < nwin; i++)
    {
-      if(trade.PositionClose(tk_win[i])) closed++;
-      else PrintFormat("【跨侧对冲】平%s侧盈利单 #%I64u 失败 ret=%d %s",
-                       oname, tk_win[i], trade.ResultRetcode(), trade.ResultRetcodeDescription());
+      bool sent = trade.PositionClose(tk_win[i]);
+      if(!sent || !VerifyCloseDone(tk_win[i]))
+      {
+         PrintFormat("【跨侧对冲·安全】平%s侧盈利单 #%I64u 未确认成交(ret=%d %s)，终止配对，不平%s侧亏损单 #%I64u",
+                     oname, tk_win[i], trade.ResultRetcode(), trade.ResultRetcodeDescription(), sname, tk_early);
+         all_win_ok = false;
+         break;
+      }
+      closed++;
+      realized_win += LastCloseRealized();
    }
-   if(trade.PositionClose(tk_early)) closed++;
-   else PrintFormat("【跨侧对冲】平%s侧最早单 #%I64u 失败 ret=%d %s",
+   if(!all_win_ok) return (closed > 0);
+
+   double real_total = p_early + realized_win;
+   if((min_net > 0.0 && real_total < min_net) || (min_net <= 0.0 && real_total <= 0.0))
+   {
+      PrintFormat("【跨侧对冲·安全】盈利单实际兑现 %.2f，重算净额 %.2f 未达门槛 %.2f → 不平%s侧亏损单 #%I64u",
+                  realized_win, real_total, min_net, sname, tk_early);
+      return (closed > 0);
+   }
+
+   if(trade.PositionClose(tk_early) && VerifyCloseDone(tk_early)) closed++;
+   else PrintFormat("【跨侧对冲】平%s侧最早单 #%I64u 未确认成交 ret=%d %s",
                     sname, tk_early, trade.ResultRetcode(), trade.ResultRetcodeDescription());
 
-   PrintFormat("【跨侧对冲】完成：平掉 %d/%d 笔，兑现净额 %.2f（实际以成交价为准）",
-               closed, nwin + 1, total);
+   PrintFormat("【跨侧对冲】完成：平掉 %d/%d 笔，理论净额 %.2f，实际盈利单兑现 %.2f",
+               closed, nwin + 1, total, realized_win);
    return (closed > 0);
 }
 
@@ -2123,6 +2198,13 @@ void DynGridCompute()
          g_dg_gap[s] = g_dg_gap[s] + GridSmoothAlphaV1 * (target - g_dg_gap[s]);
       else
          g_dg_gap[s] = target;                        // 收紧/首次：立即
+
+      // v1.274 安全修复：所有系数（趋势/连续加仓/保证金/平滑）算完后做最终钳制。
+      // 旧逻辑只在 gridUsd 阶段钳一次，之后 ×ConsecutiveFactor 会突破 GridMaxV1 上限。
+      double gapMinPts = GridMinV1 * pointsPerDollar;
+      double gapMaxPts = GridMaxV1 * pointsPerDollar;
+      if(g_dg_gap[s] < gapMinPts) g_dg_gap[s] = gapMinPts;
+      if(g_dg_gap[s] > gapMaxPts) g_dg_gap[s] = gapMaxPts;
 
       // 状态切换日志（限频）
       if(MathAbs(sideTf - g_dg_last_tf[s]) > 0.01 && now - g_dg_log_t[s] >= 30)
@@ -5981,7 +6063,21 @@ bool MarginOK(const int side, const double lots)
 
    double need = 0.0;
    ENUM_ORDER_TYPE type = (side == SIDE_BUY) ? ORDER_TYPE_BUY : ORDER_TYPE_SELL;
-   if(!OrderCalcMargin(type, _Symbol, lots, price, need)) return true;   // 算不出就不拦
+   // v1.274 安全修复：保证金计算失败一律 Fail-Closed（禁止开仓），不再默认放行。
+   // 旧逻辑 return true 会在 OrderCalcMargin 异常时裸开仓，是明确风控漏洞。
+   if(!OrderCalcMargin(type, _Symbol, lots, price, need))
+   {
+      static datetime last_err = 0;
+      if(TimeCurrent() - last_err >= 60)
+      {
+         last_err = TimeCurrent();
+         int err = GetLastError();
+         PrintFormat("【保证金·安全】%s %.2f 手保证金计算失败(err=%d)，按 Fail-Closed 禁止本次开仓",
+                     (side == SIDE_BUY ? "多" : "空"), lots, err);
+      }
+      ResetLastError();
+      return false;
+   }
 
    double free_margin = AccountInfoDouble(ACCOUNT_MARGIN_FREE);
    if(need > free_margin * 0.80)
@@ -7413,8 +7509,14 @@ int OnInit()
                bal0, lev,
                (mm == ACCOUNT_MARGIN_MODE_RETAIL_HEDGING ? "对冲（正常）" : "净额（异常）"),
                margin_per_lot);
+   // v1.274 安全修复：净额账户由「仅警告」改为「拒绝初始化」。
+   // 双向网格依赖同向多笔独立持仓；净额账户会合并成一笔，笔数/均价/手数阶梯全部失真，
+   // 继续运行等于在不兼容环境里裸奔（含组合风控也会因无法平单侧而失效）。
    if(mm != ACCOUNT_MARGIN_MODE_RETAIL_HEDGING)
-      Print("⚠ 警告：当前账户不是对冲模式。网格会在同一方向合并成一笔持仓，笔数/均价/手数阶梯全部失真，请换对冲账户或改用净额版逻辑。");
+   {
+      Print("❌ 致命：当前账户不是对冲模式（净额/交易所净额）。网格会被合并成一笔持仓，策略失效，EA 拒绝初始化。请换对冲账户。");
+      return INIT_FAILED;
+   }
    if(margin_per_lot > 0.0 && bal0 > 0.0)
       PrintFormat("按余额与 80%% 可用保证金估算：单边最多约 %.2f 手（手数阶梯名义上限 %.2f 手）",
                   bal0 / margin_per_lot * 0.8, MaxLotsPerSideV3);

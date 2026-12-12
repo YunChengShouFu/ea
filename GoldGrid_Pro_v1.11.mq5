@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.291"
-#property description "双向网格38档阶梯；v1.291手数快收敛(联动系数0.3→1.2换V2刷新图表,+固定附加0.08手;间隔200×2.2/500×5.8使止盈线更快贴近现价;子弹约20笔打光);v1.290深套止盈压缩(15单后压向35点)+手数间隔联动(均带总开关);v1.289单数阶梯(1~15笔100/16~20笔200/21起500);v1.288取消手数上限+单笔上限;v1.285止损全关保护清零;v1.282篮子止盈;v1.277裸奔"
+#property version   "1.292"
+#property description "v1.292深套专用网格(浮亏200刀触发:间隔切100点密集+手数按目标均价反推,把均价精确拉到现价下方1000点→止盈线同步贴近;v1.291 blindly×5.8联动默认关,换V2后缀刷新图表旧值);38档阶梯;v1.290深套止盈压缩;v1.289单数阶梯(1~15笔100/16~20笔200/21起500);v1.288取消上限;v1.285止损全关;v1.282篮子止盈;v1.277裸奔"
 
 #include <Trade\Trade.mqh>
 
@@ -44,11 +44,29 @@ input group "===== 手数阶梯（对齐参考EA 38档） ====="
 input string CustomLotsList     = "0.01,0.01,0.01,0.01,0.01,0.01,0.02,0.02,0.02,0.02,0.05,0.05,0.06,0.06,0.07,0.07,0.08,0.08,0.09,0.1,0.15,0.19,0.23,0.26,0.29,0.3,0.35,0.4,0.5,0.6,0.7,0.8,0.9,1.0,1.0,1.0,1.0,1.0"; // 逐笔手数列表（第1笔取第1个）
 input double MaxLotsPerSideV4     = 100.0;         // v1.281 单边累计手数上限100手（V4强制重置图表旧值3.0；100=实质无限制，交给保证金约束+单笔0.5上限；原3.0为28笔封顶配套）
 input double MaxOrderLotsV3       = 0.0;            // v1.288取消单笔上限：0=不限（V3强制重置图表旧值0.5）；单笔完全按38档阶梯走，最大1.0手
-// v1.290 手数-间隔联动：15单后（单边区）下一单手数随间隔档放大，跌越深档位手数越大→摊平效率越高→均价贴近现价
-input bool   EnableLotGapLinkV1   = true;           // v1.290 手数间隔联动总开关（关=退回v1.289固定38档阶梯）
-input int    LotGapLinkStartV1    = 15;             // 从第几笔起联动（默认15，与前段100点震荡区一致）
-input double LotGapLinkFactorV2   = 1.2;            // v1.291快速收敛：间隔每放大1倍手数放大倍数（V2重置图表旧值0.3）；间隔200→×2.2，间隔500→×5.8
-input double DeepAddLotsV1        = 0.08;           // v1.291深套附加手数：联动基础上每笔再加固定手数（0=关闭附加；配合快收敛让止盈线更快贴近现价）
+// v1.290 手数-间隔联动：v1.292 默认关（盲目×5.8导致0.49手连开22笔,止盈线仍差4000点）→换V2后缀强制刷新图表旧值
+input bool   EnableLotGapLinkV2   = false;          // v1.292 关掉v1.291快收敛联动（V2重置图表旧值true；关=退回38档阶梯，改由深套专用网格接管）
+input int    LotGapLinkStartV2    = 15;             // 从第几笔起联动（保留备用）
+input double LotGapLinkFactorV3   = 1.2;            // v1.292 保留备用（V3重置旧值）
+input double DeepAddLotsV2        = 0.0;            // v1.292 关掉固定附加手数（V2重置图表旧值0.08）
+
+//==================================================================
+// v1.292 单边深套专用网格：浮亏达阈值 → 间隔切密集 + 手数按目标均价反推
+//   数学：要把 L 手均价 avg 拉到 target（与现价相差 dist），现价 price，
+//         需补 X 手 = L×|target-avg|/dist；分 N 笔下、单笔封顶，过 MarginOK/总量硬顶。
+//   合约：XAUUSD.c 实测 1手=1盎司（0.49手×价差80.34=浮亏39.37→系数1.0），
+//         @1:500 每手保证金约7.5美元，$1000可开约130手——加仓空间远大于此前误算的1.25手。
+//==================================================================
+input group "===== v1.292 深套专用网格（针对单边浮亏200） ====="
+input bool   EnableTrapModeV1        = true;        // 深套专用网格总开关（V1后缀新参数，防图表旧值）
+input double TrapTriggerLossV1       = 200.0;       // 触发浮亏（美元，正数）：该侧净浮亏≤-200启动；0=只用笔数触发
+input int    TrapStartCountV1        = 15;          // 同时要求该侧持仓≥15笔（防首单就触发）
+input double TrapGapPtsV1            = 100.0;       // 专用间隔（点）：切到100点密集区，新单贴着现价铺
+input double TrapTargetDistPtsV1     = 1000.0;      // 目标均价距现价（点）：1000→止盈线约贴现价1000~1050点
+input int    TrapStepsV1             = 10;          // 把所需手数分几笔下完（10=平滑，避免一次巨单）
+input double TrapMaxLotPerOrderV1    = 3.0;         // 深套单笔手数上限（手）
+input double TrapMaxSideLotsV1       = 80.0;        // 深套侧总手数硬顶（手；0=不限，仍受MarginOK约束）
+input double TrapTpPtsV1             = 25.0;        // 深套止盈目标（点）：比v1.290的35点更贴均价，仍过点差+10保底
 
 input group "===== 加仓间隔 ====="
 // v1.242：间隔改回「按笔数」分档：每侧前 IntervalSwitchCount 单用 FixedInterval1，之后一律 FixedInterval2。
@@ -413,7 +431,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.291"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.292"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -1367,6 +1385,15 @@ double SideTpPrice(const int side, double &tgt_pts, const int layer = 0)
    int    count = CountL(side, layer);
    double avg   = AvgL(side, layer);
    tgt_pts = TargetPoints(count);
+   // v1.292 深套模式：止盈目标压到 TrapTpPts（只降不升），配合反推均价让止盈线贴近现价。
+   //   用笔数判定而非浮亏判定：均价一旦被拉近，止盈线就该跟着贴，不必等浮亏回到阈值内。
+   if(EnableTrapModeV1 && count >= TrapStartCountV1 && layer == GL())
+   {
+      double floor_pts = SpreadPoints() + TpMinProfitPoints;
+      double tp_pts = TrapTpPtsV1;
+      if(tp_pts < floor_pts) tp_pts = floor_pts;
+      if(tp_pts < tgt_pts) tgt_pts = tp_pts;
+   }
    return (side == SIDE_BUY) ? (avg + tgt_pts * _Point) : (avg - tgt_pts * _Point);
 }
 
@@ -2322,26 +2349,68 @@ double IntervalForSide(const int side, const int count)
    return gap;
 }
 
-// v1.291 手数-间隔联动（快速收敛）：深套区（默认第15笔起）间隔越大→手数越大。
-//   间隔相对基准（前段100点）每放大1倍，手数放大 LotGapLinkFactorV2 倍（V2=1.2，快收敛）。
-//   例：间隔200→手数×2.2，间隔500→手数×5.8（原0.3档为×1.3/×2.2，收敛太慢）。
-//   再叠加固定附加手数 DeepAddLotsV1（默认0.08手），让均价更快贴近现价。
-//   只放大不缩小；联动后仍过 MarginOK（保证金）+ 单边cap + 单笔上限 三道最终闸。
+// v1.291 手数-间隔联动：v1.292 默认关（参数换V2/V3后缀强制刷新图表旧值true）。
+//   保留函数备用；深套加仓改由 TrapLotForNext() 按目标均价精确反推。
 double LotGapLinked(const int side, const int count, double lots)
 {
-   if(!EnableLotGapLinkV1) return lots;
-   if(count < LotGapLinkStartV1 || lots <= 0.0) return lots;
+   if(!EnableLotGapLinkV2) return lots;
+   if(count < LotGapLinkStartV2 || lots <= 0.0) return lots;
 
    double gap = IntervalForSide(side, count);
    double base = CountGapPoints(0);                  // 前段基准间隔（第1档，通常100点）
    double result = lots;
    if(base > 0.0 && gap > base)
    {
-      double mult = 1.0 + LotGapLinkFactorV2 * (gap / base - 1.0);
+      double mult = 1.0 + LotGapLinkFactorV3 * (gap / base - 1.0);
       if(mult > 1.0) result *= mult;
    }
-   if(DeepAddLotsV1 > 0.0) result += DeepAddLotsV1;  // v1.291 固定附加（不受间隔档影响）
+   if(DeepAddLotsV2 > 0.0) result += DeepAddLotsV2;
    return result;
+}
+
+//------------------------------------------------------------------
+// v1.292 深套模式判定：该侧净浮亏≤-TrapTriggerLoss 且笔数≥TrapStartCount。
+//   浮亏用 SideProfitMoney（网格口径，排除链单/深水单/追势单），与面板一致。
+//------------------------------------------------------------------
+bool TrapModeActive(const int side)
+{
+   if(!EnableTrapModeV1) return false;
+   if(CountL(side, GL()) < TrapStartCountV1) return false;
+   if(TrapTriggerLossV1 <= 0.0) return true;
+   return (SideProfitMoney(side) <= -TrapTriggerLossV1);
+}
+
+//------------------------------------------------------------------
+// v1.292 深套专用手数：按「把均价拉到 target」反推总需手数，再平摊到 TrapSteps 笔。
+//   空单 target = Ask - dist（现价下方）；多单 target = Bid + dist（现价上方）。
+//   X = L×|target-avg| / dist  （由加权均价方程直接解出）
+//   单笔 = X/Steps，封顶 TrapMaxLotPerOrder；不小于原阶梯手数；仍过后续 MarginOK/总量硬顶。
+//------------------------------------------------------------------
+double TrapLotForNext(const int side, const double fallback)
+{
+   if(!TrapModeActive(side)) return fallback;
+
+   double L = LotsL(side, GL());
+   double avg = AvgL(side, GL());
+   if(L <= 0.0 || avg <= 0.0) return fallback;
+
+   if(TrapMaxSideLotsV1 > 0.0 && L >= TrapMaxSideLotsV1) return 0.0;  // 总量硬顶：不再加
+
+   double dist = TrapTargetDistPtsV1 * _Point;
+   if(dist <= 0.0) return fallback;
+
+   double price  = (side == SIDE_BUY) ? Bid() : Ask();
+   double target = (side == SIDE_BUY) ? (price + dist) : (price - dist);
+   double numer  = MathAbs(target - avg);
+   if(numer <= 0.0) return fallback;      // 均价已达标，按原阶梯走
+
+   double need = L * numer / dist;        // 反推总需补手数
+   int steps = TrapStepsV1;
+   if(steps < 1) steps = 1;
+   double lot = need / (double)steps;
+   if(lot > TrapMaxLotPerOrderV1) lot = TrapMaxLotPerOrderV1;
+   if(lot < fallback) lot = fallback;     // 不小于原阶梯，避免越补越小
+   return NormalizeLots(lot);
 }
 
 //==================================================================
@@ -6367,15 +6436,22 @@ void ManageSide(const int side)
    if(!cu_ignore && GuardBlocksAdd(side)) return;   // 分数禁加仓
 
    double interval = g_l2_on ? L2GapPoints : IntervalForSide(side, count);   // v1.243：扩距已删，间隔严格按笔数 100/150
+   // v1.292 深套专用：间隔切到100点密集区，新单贴着现价铺，反推手数才拉得动均价
+   bool trap = (!g_l2_on && !catch_up && TrapModeActive(side));
+   if(trap) interval = MathMin(interval, TrapGapPtsV1);
    if(catch_up) interval = MathMin(interval, CatchUpSpacing());
    double loss     = LastOrderLossPoints(side, GL());
    if(loss < interval) return;
 
    double next = NextLot(side, count, GL());
    if(catch_up) next = NormalizeLots(CatchUpLots);   // 补仓单固定 0.02，不跟阶梯爬升
-   // v1.290 手数-间隔联动：深套区间隔越大→手数越大（补仓单不联动，维持固定0.02）。
-   //   放在两道手数刹车之前：联动后的手数照常过刹车/MarginOK/cap，尊重用户现有闸设置。
+   // v1.290 联动已默认关（V2后缀）；v1.292 深套区按目标均价反推手数，替代盲目×5.8
    if(!catch_up) next = NormalizeLots(LotGapLinked(side, count, next));
+   if(trap)
+   {
+      next = TrapLotForNext(side, next);
+      if(next <= 0.0) return;                        // 深套总手数硬顶：停止加仓
+   }
    // v1.245 手数档位刹车：逆势侧欲上大手数且有单边苗头 → 压回小档摊平（顺势/纯震荡不刹）
    if(!catch_up) next = BrakeLotForMomentum(side, next);
    // v1.249 深度硬闸：笔数≥6且该侧净浮亏→封顶小档（不依赖趋势判据，慢涨也拦得住）
@@ -7606,9 +7682,12 @@ int OnInit()
       PrintFormat("止盈：整方向一条线 = 均价 ± (%.0f - %.0f×笔数)，保底 点差+%.0f 点；深套压缩 %s（第%d笔起 %d笔内压向%.0f点）",
                   InitialTpPoints, DecreaseTpPoints, TpMinProfitPoints,
                   (EnableDeepTpCompressV1 ? "开" : "关"), DeepTpCompressStartV1, DeepTpCompressSpanV1, DeepTpTargetPtsV1);
-   PrintFormat("手数-间隔联动：%s（第%d笔起，间隔200点×%.1f / 500点×%.1f；固定附加%.2f手；保证金为最终闸）",
-               (EnableLotGapLinkV1 ? "开" : "关"), LotGapLinkStartV1,
-               1.0 + LotGapLinkFactorV2, 1.0 + LotGapLinkFactorV2 * 4.0, DeepAddLotsV1);
+   PrintFormat("手数-间隔联动：%s（v1.292默认关；第%d笔起，间隔200点×%.1f / 500点×%.1f；固定附加%.2f手）",
+               (EnableLotGapLinkV2 ? "开" : "关"), LotGapLinkStartV2,
+               1.0 + LotGapLinkFactorV3, 1.0 + LotGapLinkFactorV3 * 4.0, DeepAddLotsV2);
+   PrintFormat("深套专用网格：%s（浮亏≤-%.0f刀且≥%d笔触发；间隔%.0f点；目标均价距现价%.0f点；分%d笔、单笔≤%.2f手、总量≤%.0f手）",
+               (EnableTrapModeV1 ? "开" : "关"), TrapTriggerLossV1, TrapStartCountV1,
+               TrapGapPtsV1, TrapTargetDistPtsV1, TrapStepsV1, TrapMaxLotPerOrderV1, TrapMaxSideLotsV1);
    PrintFormat("大单边预测：%s  逆势停加 %d/10 分 / 逆势停首单 %d/10 分 / 双向停单 %d/10 分（保持 %d 分钟）",
                (EnableBigTrendGuard ? "开启" : "关闭"), GuardBlockAddScoreV2, GuardBlockFirstScoreV2,
                GuardStopAllScoreV4, GuardStopAllMinutes);

@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.271"
-#property description "双向网格：38档手数阶梯 + 统一止盈线 + v1.271关掉ATR动态止损(ComboAtrAdaptV2=false,回撤线固定10%/18%不再随ATR缩放) + v1.270动态网格间隔系统(照抄提案:ATR14×K基准×ADX五档TrendFactor,min/max钳制,多空独立,连续加仓10分钟2次×1.2/3次×1.5/4次暂停,波动率ATR/ATR_MA分级,平滑恢复α,RSI14辅助+EMA20/60方向确认,保证金约束;美元换算成点;独立模块只输出间隔+走现成拦截出口;固定模式开关) + v1.269逆势侧动态间隔(动态网格开时自动让位) + v1.268按3手重新标定(上限3.0手/笔数顶28/单侧回撤10%+日熔断18%) + v1.267组合止损栈(全基于净值equity:ATR调节+单侧回撤+趋势反转120秒+波动异常禁开+日熔断) + v1.265放宽趋势节奏 + v1.266关闭逆势硬锁"
+#property version   "1.272"
+#property description "双向网格：38档手数阶梯 + 统一止盈线 + v1.272关掉波动异常禁开(ComboVolGuardV2=false,极端波动照常开仓,兜底只剩单侧回撤/趋势反转/日熔断) + v1.271关掉ATR动态止损(ComboAtrAdaptV2=false,回撤线固定10%/18%不再随ATR缩放) + v1.270动态网格间隔系统(照抄提案:ATR14×K基准×ADX五档TrendFactor,min/max钳制,多空独立,连续加仓10分钟2次×1.2/3次×1.5/4次暂停,波动率ATR/ATR_MA分级,平滑恢复α,RSI14辅助+EMA20/60方向确认,保证金约束;美元换算成点;独立模块只输出间隔+走现成拦截出口;固定模式开关) + v1.269逆势侧动态间隔(动态网格开时自动让位) + v1.268按3手重新标定(上限3.0手/笔数顶28/单侧回撤10%+日熔断18%) + v1.267组合止损栈(全基于净值equity:ATR调节+单侧回撤+趋势反转120秒+波动异常禁开+日熔断) + v1.265放宽趋势节奏 + v1.266关闭逆势硬锁"
 
 #include <Trade\Trade.mqh>
 
@@ -301,7 +301,7 @@ input int    ComboRevScoreV1        = 5;           // 触发最低大单边分�
 input int    ComboRevConfirmSecV1   = 120;         // 方向+分数需持续确认秒数（防判据抖动误砍；0=立即）
 input int    ComboRevLockMinV1      = 90;          // 反转砍仓后封锁该侧分钟
 // --- 第4层 波动率异常：短期ATR骤增 → 只禁开新仓，已有持仓不动 ---
-input bool   ComboVolGuardV1        = true;        // 波动率异常禁开仓开关
+input bool   ComboVolGuardV2        = false;       // 波动率异常禁开仓开关（v1.272 关闭：极端波动照常开仓，兜底交给单侧回撤/趋势反转/日熔断）
 input double ComboVolRatioV1        = 2.5;         // M15 ATR(5)/ATR(20) ≥该倍数判异常（用户原提3倍，收紧到2.5早一步）
 input int    ComboVolPauseMinV1     = 30;          // 异常后禁开新仓分钟（只拦开仓，不砍仓）
 // --- 第5层 日熔断：当日净亏损达净值该% → 全平+当日停开，次日切日自动重置 ---
@@ -381,7 +381,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.271"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.272"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -7583,7 +7583,7 @@ void ComboRiskGuard()
    }
 
    // --- 第4层 波动率异常：只禁开仓，不动已有持仓 ---
-   if(ComboVolGuardV1)
+   if(ComboVolGuardV2)
    {
       double aF = BufValue(g_h_atr15_f, 0, 0);
       double aS = BufValue(g_h_atr15_s, 0, 0);

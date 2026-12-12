@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.285"
-#property description "双向网格38档阶梯；v1.285关闭组合止损总开关(EnableComboGuardV2=false,单侧回撤10%+日熔断18%全停)→所有自动保护清零,仅剩篮子止盈+券商强平;v1.284关自动对冲+关动态止盈;v1.283单数阶梯档位重定(1~15笔100/16~20笔500/21~24笔600/25~30笔750/31~40笔1000/41+笔2000);v1.282篮子止盈;v1.281解除笔数/手数顶;v1.277裸奔只看分"
+#property version   "1.286"
+#property description "双向网格38档阶梯；v1.286单数阶梯档位重定(1~15笔100/16~20笔250/21~30笔500/31~40笔750/41+笔1000,CntGap换V3重置图表旧值);v1.285关组合止损总开关→所有自动保护清零,仅剩篮子止盈+券商强平;v1.284关自动对冲+关动态止盈;v1.282篮子止盈;v1.281解除笔数/手数顶;v1.277裸奔只看分"
 
 #include <Trade\Trade.mqh>
 
@@ -354,14 +354,14 @@ input bool   AdxGapWidenInstantV1   = true;        // 放宽立即生效（安�
 
 input group "===== v1.281 单数阶梯间隔（纯按持仓笔数，完全不读行情） ====="
 input bool   EnableCountGapV1       = true;        // v1.281总开关（V1重置图表旧值；true=间隔纯按笔数分档；false=退回v1.280 ADX五档动态）
-input double CntGap1PtsV2           = 100.0;       // v1.283单数阶梯：第1~15笔 间隔点数（原1~5笔100，6~15笔200/400压成100；V2重置图表旧值）
-input double CntGap2PtsV2           = 100.0;       // v1.283：第6~10笔 100（原200）
-input double CntGap3PtsV2           = 100.0;       // v1.283：第11~15笔 100（原400）
-input double CntGap4PtsV2           = 500.0;       // v1.283：第16~20笔 500（不变）
-input double CntGap5PtsV2           = 600.0;       // v1.283：第21~24笔 600（沿用，用户新表未列）
-input double CntGap6PtsV2           = 750.0;       // v1.283：第25~30笔 750（原700）
-input double CntGap7PtsV2           = 1000.0;      // v1.283：第31~40笔 1000（不变）
-input double CntGap8PtsV2           = 2000.0;      // v1.283：第41笔起 2000（不变）
+input double CntGap1PtsV3           = 100.0;       // v1.286单数阶梯：第1~5笔 100（V3重置图表旧值）
+input double CntGap2PtsV3           = 100.0;       // v1.286：第6~10笔 100
+input double CntGap3PtsV3           = 100.0;       // v1.286：第11~15笔 100
+input double CntGap4PtsV3           = 250.0;       // v1.286：第16~20笔 250（原500）
+input double CntGap5PtsV3           = 500.0;       // v1.286：第21~24笔 500（原600，新表21~30档=500）
+input double CntGap6PtsV3           = 500.0;       // v1.286：第25~30笔 500（原750，新表21~30档=500）
+input double CntGap7PtsV3           = 750.0;       // v1.286：第31~40笔 750（原1000）
+input double CntGap8PtsV3           = 1000.0;      // v1.286：第41笔起 1000（原2000）
 
 input group "===== 滑点检测 + 超阈暂停 ====="
 input bool   EnableSlipDiag     = true;          // 滑点记录诊断：成交后读真实成交价与请求价对比，写日志（默认开）
@@ -403,7 +403,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.285"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.286"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -2272,17 +2272,17 @@ double DynGridGapForSide(const int side)
 
 // v1.281：纯单数阶梯间隔——完全按该侧现有持仓笔数分档，不读ADX/ATR/趋势/波动任何行情因子。
 //   入参 count = 已持有笔数；返回的间隔用于「下一笔」（第 count+1 笔）。
-//   v1.283用户定稿：第1~15笔100 / 16~20笔500 / 21~24笔600 / 25~30笔750 / 31~40笔1000 / 41笔起2000。
+//   v1.286用户定稿：第1~15笔100 / 16~20笔250 / 21~30笔500 / 31~40笔750 / 41笔起1000。
 double CountGapPoints(const int count)
 {
-   if(count <= 4)  return CntGap1PtsV2;   // 下一笔是第1~5笔 → 100
-   if(count <= 9)  return CntGap2PtsV2;   // 第6~10笔 → 100
-   if(count <= 14) return CntGap3PtsV2;   // 第11~15笔 → 100
-   if(count <= 19) return CntGap4PtsV2;   // 第16~20笔 → 500
-   if(count <= 23) return CntGap5PtsV2;   // 第21~24笔 → 600
-   if(count <= 29) return CntGap6PtsV2;   // 第25~30笔 → 750
-   if(count <= 39) return CntGap7PtsV2;   // 第31~40笔 → 1000
-   return CntGap8PtsV2;                    // 第41笔起 → 2000
+   if(count <= 4)  return CntGap1PtsV3;   // 下一笔是第1~5笔 → 100
+   if(count <= 9)  return CntGap2PtsV3;   // 第6~10笔 → 100
+   if(count <= 14) return CntGap3PtsV3;   // 第11~15笔 → 100
+   if(count <= 19) return CntGap4PtsV3;   // 第16~20笔 → 250
+   if(count <= 23) return CntGap5PtsV3;   // 第21~24笔 → 500
+   if(count <= 29) return CntGap6PtsV3;   // 第25~30笔 → 500
+   if(count <= 39) return CntGap7PtsV3;   // 第31~40笔 → 750
+   return CntGap8PtsV3;                    // 第41笔起 → 1000
 }
 
 double IntervalForSide(const int side, const int count)
@@ -7037,10 +7037,9 @@ void PanelUpdate(const bool force = false)
          int c0 = (int)CountL(SIDE_BUY, GL());
          int c1 = (int)CountL(SIDE_SELL, GL());
          string cntLine = StringFormat("单数阶梯间隔：开（多第%d笔→%.0f点/空第%d笔→%.0f点；"
-                                       "1~5笔%.0f/6~10笔%.0f/11~15笔%.0f/16~20笔%.0f/21~24笔%.0f/25~30笔%.0f/31~40笔%.0f/41+笔%.0f点；不读行情）",
+                                       "1~15笔%.0f/16~20笔%.0f/21~30笔%.0f/31~40笔%.0f/41+笔%.0f点；不读行情）",
                                        c0+1, CountGapPoints(c0), c1+1, CountGapPoints(c1),
-                                       CntGap1PtsV2, CntGap2PtsV2, CntGap3PtsV2, CntGap4PtsV2,
-                                       CntGap5PtsV2, CntGap6PtsV2, CntGap7PtsV2, CntGap8PtsV2);
+                                       CntGap3PtsV3, CntGap4PtsV3, CntGap6PtsV3, CntGap7PtsV3, CntGap8PtsV3);
          swTip += "\n" + cntLine;
          swTxt += StringFormat("单数档%.0f/%.0f·", CountGapPoints(c0), CountGapPoints(c1));
       }

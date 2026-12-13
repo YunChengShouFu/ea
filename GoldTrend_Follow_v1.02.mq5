@@ -2,12 +2,12 @@
 //|                                       GoldTrend_Follow_v1.02.mq5  |
 //|  顺势追击 EA v1.02                                                 |
 //|  纯顺势单边持仓(有多不开空/有空不开多) / 篮子浮盈30美分全平         |
-//|  空仓锚点动态跟随 / 今日已落袋随主线 / 深色面板+止盈指引线          |
+//|  反向止损300点 / 空仓锚点跟随 / 今日落袋随主线 / 深色自适应面板      |
 //|  独立于 GoldGrid_Pro(逆势网格), 魔术号998 与主线999隔离             |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
 #property version   "1.02"
-#property description "顺势追击v1.02：纯顺势单边持仓(有多不开空/有空不开多)；空仓锚点动态跟随现价；涨只加多跌只加空，间隔100/200/500点；篮子浮盈30美分整方向全平；面板显示多空与今日已落袋(随主线口径)；止盈指引线。魔术号998，与主线999隔离"
+#property description "顺势追击v1.02：纯顺势单边持仓(有多不开空/有空不开多)；空仓锚点动态跟随现价；涨只加多跌只加空，间隔100/200/500点；篮子浮盈30美分整方向全平；均价逆向300点反向止损；面板显示多空与今日已落袋(随主线口径,自适应防溢出)；止盈指引线。魔术号998，与主线999隔离"
 
 #include <Trade/Trade.mqh>
 CTrade trade;
@@ -45,6 +45,7 @@ input int    OneSideResumeHoldSec = 30;   // 分数低于阈值需持续的秒�
 
 input group "===== 保护（可选） ====="
 input double StopLossCentsPerSide = 0.0;  // 单边篮子浮亏达此美分数→全平该侧；0=关
+input int    ReverseStopPts     = 300;   // 反向止损：持仓均价逆向走满此点数→整方向全平；0=关
 input double MaxTotalLots       = 0.0;    // 两方向合计手数上限；0=不限
 input bool   ResetAnchorOnFlat  = true;   // 篮子平完后锚点重置到当前价
 
@@ -654,6 +655,21 @@ void ProcessSide(const int side)
 
    if(cnt > 0)
    {
+      // 反向止损：行情反转，价格从持仓均价逆向走满 ReverseStopPts 点 → 整方向全平
+      //   用均价而非锚点：加仓后均价随顺势抬高，能真实反映整篮子的反转幅度
+      if(ReverseStopPts > 0)
+      {
+         double avg = SideAvgPrice(side);
+         if(avg > 0.0)
+         {
+            double adverse = (side == SIDE_BUY ? (avg - BidP()) : (AskP() - avg)) / _Point;
+            if(adverse >= ReverseStopPts)
+            {
+               CloseSideAll(side, StringFormat("反向止损 均价逆向%.0f点≥%d点", adverse, ReverseStopPts));
+               return;
+            }
+         }
+      }
       if(pl >= TargetProfitCentsV4)
       {
          CloseSideAll(side, StringFormat("篮子止盈 浮盈%.2f美分≥固定目标%.0f美分", pl, TargetProfitCentsV4));
@@ -841,10 +857,11 @@ void PanelUpdate()
    double todayPnl = TodayRealizedPnL();
    int    ti = (int)MathFloor(MathAbs(todayPnl) + 0.5);
    string todayTxt = (todayPnl < 0 ? "-" : "+") + IntegerToString(ti) + " 美分";
-   t[2] = "今日已落袋 " + todayTxt + "   (北京" + IntegerToString(TodayCutHour) + "点切日,含手续费/库存费)";
+   t[2] = "今日已落袋 " + todayTxt + "  (北京" + IntegerToString(TodayCutHour) + "点切日)";
    c[2] = (todayPnl < 0 ? CLR_UP : CLR_TEXT); f[2] = 12; sp[2] = false;
 
    // 自适应：宽度按实际文字像素测量，高度按行数求和，整体约束在图表可视区
+   // OBJ_LABEL 字号按磅值且经系统DPI缩放，TextGetSize 按像素测，直接用会少算近一倍 → 文字越出背景
    int W = 0;
    for(int i = 0; i < 3; i++)
    {
@@ -853,14 +870,30 @@ void PanelUpdate()
       uint tw = 0, th = 0;
       if(TextGetSize(t[i], tw, th) > 0 && (int)tw > W) W = (int)tw;
    }
-   W += 36;
-   if(W < 220) W = 220;
+   W = (int)MathCeil(W * 2.0) + 48;
+   if(W < 320) W = 320;
    int chartW = (int)ChartGetInteger(0, CHART_WIDTH_IN_PIXELS);
    int chartH = (int)ChartGetInteger(0, CHART_HEIGHT_IN_PIXELS);
    if(chartW <= 0) chartW = 800;
    if(chartH <= 0) chartH = 600;
    if(W > chartW - 16) W = chartW - 16;
-   if(W < 120) W = 120;
+   if(W < 160) W = 160;
+
+   // 窄图表/超高DPI兜底：仍可能超宽时逐字截断加省略号，保证文字不越出背景
+   int maxText = W - 32;
+   for(int i = 0; i < 3; i++)
+   {
+      if(sp[i]) continue;
+      TextSetFont("Microsoft YaHei", f[i], 0);
+      uint twx = 0, thx = 0;
+      TextGetSize(t[i], twx, thx);
+      while((int)twx * 2 > maxText && StringLen(t[i]) > 3)
+      {
+         t[i] = StringSubstr(t[i], 0, StringLen(t[i]) - 2) + "…";
+         twx = 0; thx = 0;
+         TextGetSize(t[i], twx, thx);
+      }
+   }
 
    int H = 16;
    for(int i = 0; i < 3; i++) H += (sp[i] ? 10 : 34);
@@ -953,9 +986,9 @@ int OnInit()
       return INIT_FAILED;
    }
 
-   PrintFormat("顺势追击v1.02 初始化：魔术号%d 纯顺势单边持仓(有多不开空/有空不开多) 空仓锚点动态跟随 间隔%.0f/%.0f/%.0f点 止盈固定%.0f美分 今日已落袋随主线 阶梯%d档",
+   PrintFormat("顺势追击v1.02 初始化：魔术号%d 纯顺势单边持仓(有多不开空/有空不开多) 空仓锚点动态跟随 间隔%.0f/%.0f/%.0f点 止盈固定%.0f美分 反向止损均价%d点 今日已落袋随主线 阶梯%d档",
                MagicNumber, Gap1Pts, Gap2Pts, Gap3Pts,
-               TargetProfitCentsV4, ArraySize(g_lots));
+               TargetProfitCentsV4, ReverseStopPts, ArraySize(g_lots));
    return INIT_SUCCEEDED;
 }
 

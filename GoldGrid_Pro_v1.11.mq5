@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.304"
-#property description "v1.304后段间隔500→1000点(用户要稀一点,治手数堆积;参数换V2后缀刷新图表旧值500)+v1.303分数独立硬闸阈值6→7(实时升分封顶6到不了7,须收盘判据本身≥7分即H4/H1/M15确认强单边才拦)+v1.302面板分数行常显(移出明细隐藏);v1.301后段触发100美元;v1.298删超线解锁按钮;v1.296前段0.1停单;v1.295价格锚点两段;v1.285止损全关;v1.282篮子止盈;v1.277裸奔"
+#property version   "1.305"
+#property description "v1.305后段间隔改累加(起始1000点,每多开一笔后段单+500点:1000→1500→2000→2500…;新参数AnchorRearGapStepV1=500,按已达触发位移的后段单数累加,实际下单与面板同源)+v1.304后段间隔500→1000点(参数换V2后缀刷新图表旧值500)+v1.303分数独立硬闸阈值6→7(实时升分封顶6到不了7,须收盘判据本身≥7分即H4/H1/M15确认强单边才拦)+v1.302面板分数行常显;v1.301后段触发100美元;v1.298删超线解锁按钮;v1.296前段0.1停单;v1.295价格锚点两段;v1.285止损全关;v1.282篮子止盈;v1.277裸奔"
 
 #include <Trade\Trade.mqh>
 
@@ -61,13 +61,15 @@ input group "===== v1.301 价格锚点前后两段网格（用户调触发100·�
 // v1.301：以该侧「首单开仓价」为锚点，按价格位移分前后两段。与浮亏无关（v1.294 浮亏分档让位）。
 //   前段 = 现价离首单价未达 AnchorMoveUSD_V5：间隔走原38档阶梯，手数一路下到 AnchorFrontMaxLotV2（0.1）那一笔
 //          → 下一档超过0.1即彻底停单（不再压到0.1继续下），空等到后段触发。
-//   后段 = 现价顺单边离首单价达到 AnchorMoveUSD_V5（空单涨/多单跌）：切换为固定 AnchorRearGapPtsV2 间隔，
+//   后段 = 现价顺单边离首单价达到 AnchorMoveUSD_V5（空单涨/多单跌）：切换为累加间隔 AnchorRearGapNow()
+//          （起始 AnchorRearGapPtsV2=1000，每多开一笔后段单 +AnchorRearGapStepV1=500：1000→1500→2000…），
 //          手数接阶梯从0.15往上爬（解除前段停单）。
 //   v1.301：触发 70→100 美元（用户调整），前段封顶(约25美元处)到后段之间空窗约75美元。
 input bool   EnableAnchorGridV1     = true;        // v1.295 价格锚点两段网格总开关（开=接管间隔与手数；关=退回v1.294浮亏分档）
 input double AnchorMoveUSD_V5       = 100.0;       // v1.301 后段触发：现价顺单边离首单开仓价达到该美元数（V5=100，走100美元后切后段；重置图表旧值70）
 input double AnchorFrontMaxLotV2    = 0.1;         // v1.296 前段停单阈值（手）：阶梯下到0.1那笔即停，下一档>0.1不再下单（V2重置旧值语义）
-input double AnchorRearGapPtsV2     = 1000.0;      // v1.304 后段间隔（点）：500→1000（用户要稀一点）；V2后缀刷新图表旧值500；切换后固定每1000点下一单
+input double AnchorRearGapPtsV2     = 1000.0;      // v1.305 后段起始间隔（点）：后段第1单间隔；V2后缀刷新图表旧值500
+input double AnchorRearGapStepV1    = 500.0;       // v1.305 后段间隔累加步长（点）：每多开一笔后段单间隔+500（1000→1500→2000→2500…）；0=固定不累加；新参数V1无图表旧值
 
 input group "===== v1.294 浮亏分档间隔（前稀后密·v1.295开启时让位） ====="
 // v1.294：浮亏未达深套阈值时「稀松」少下单，越过阈值后「密集」+反推手数拉均价。
@@ -457,7 +459,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.304"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.305"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -2461,6 +2463,38 @@ bool AnchorRearActive(const int side)
    if(move <= 0.0) return false;
    double price = (side == SIDE_BUY) ? Bid() : Ask();
    return (side == SIDE_BUY) ? ((first - price) >= move) : ((price - first) >= move);
+}
+
+// v1.305 后段已开单数：统计该侧网格持仓中「开仓价位移已达触发距离 move」的笔数，作为间隔累加基数。
+//   与 AnchorRearActive 同口径（只是用开仓价代替现价）：空单开仓价高于首单价>=move、多单开仓价低于首单价>=move。
+//   排除链/深水/追势单，按 GL() 分层；严格>=move 保证前段单不会被误算进去。
+int AnchorRearOpenedCount(const int side, const int layer)
+{
+   double first = FirstOrderOpenPrice(side, layer);
+   if(first <= 0.0) return 0;
+   double move = AnchorMoveUSD_V5;
+   if(move <= 0.0) return 0;
+   int cnt = 0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong t = PositionGetTicket(i);
+      if(t == 0 || !IsMine(t)) continue;
+      if(IsChainTicket(t) || IsDeepTicket(t) || IsRushTicket(t)) continue;
+      if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
+      if(!PosInLayer(t, layer)) continue;
+      double op = PositionGetDouble(POSITION_PRICE_OPEN);
+      if(side == SIDE_BUY) { if(first - op >= move) cnt++; }   // 多单后段：开仓价低于首单价>=move
+      else                 { if(op - first >= move) cnt++; }   // 空单后段：开仓价高于首单价>=move
+   }
+   return cnt;
+}
+
+// v1.305 后段当前间隔：起始间隔 + 每多开一笔累加步长（实际下单与面板显示同源）。
+//   第1笔后段单间隔=起始(1000)；开完第1笔后已开数=1→下一笔1500；再下一笔2000……步长0=固定不累加。
+double AnchorRearGapNow(const int side, const int layer)
+{
+   if(AnchorRearGapStepV1 <= 0.0) return AnchorRearGapPtsV2;
+   return AnchorRearGapPtsV2 + AnchorRearGapStepV1 * AnchorRearOpenedCount(side, layer);
 }
 
 //------------------------------------------------------------------
@@ -6565,7 +6599,7 @@ void ManageSide(const int side)
    // v1.295 价格锚点两段：主方案开启时优先接管间隔与手数，v1.294浮亏分档整体让位
    bool anchor_on = (EnableAnchorGridV1 && !g_l2_on && !catch_up && CountL(side, GL()) > 0);
    bool rear      = anchor_on && AnchorRearActive(side);
-   if(rear) interval = AnchorRearGapPtsV2;           // 后段：固定1000点间隔（v1.304覆盖原阶梯/旧500）
+   if(rear) interval = AnchorRearGapNow(side, GL());  // 后段：起始1000、每多开一笔+500累加（v1.305；与面板同源）
    bool shallow = (!anchor_on && !g_l2_on && !catch_up && ShallowSparseActive(side));
    if(shallow) interval = MathMax(interval, ShallowSparseGapPtsV1);
    // v1.292 深套专用：v1.295开启时让位（trap恒false）
@@ -7205,7 +7239,7 @@ void PanelUpdate(const bool force = false)
          bool   rew = anc && AnchorRearActive(side);
          bool   shw = (!anc && !g_l2_on && !cu && ShallowSparseActive(side));
          bool   trw = (!anc && !g_l2_on && !cu && TrapModeActive(side));
-         if(rew) iv = AnchorRearGapPtsV2;
+         if(rew) iv = AnchorRearGapNow(side, GL());
          if(shw) iv = MathMax(iv, ShallowSparseGapPtsV1);
          if(trw) iv = MathMin(iv, TrapGapPtsV1);
          if(cu)  iv = MathMin(iv, CatchUpSpacing());
@@ -7213,7 +7247,7 @@ void PanelUpdate(const bool force = false)
          if(g_l2_on && cuw)      ivtag = "（二层开·不补仓）";
          else if(cuw && !cu)     ivtag = (TsmCtBlocked(side) ? "（补仓窗口开·状态机拦）" : "（补仓窗口开·三关未过）");
          else if(cu)             ivtag = "（补仓）";
-         else if(rew)            ivtag = "（锚点后段·1000点）";
+         else if(rew)            ivtag = StringFormat("（锚点后段·当前%.0f点）", iv);
          else if(anc)            ivtag = "（锚点前段·封顶0.1手）";
          else if(trw)            ivtag = "（深套密集）";
          else if(shw)            ivtag = "（浅套稀松）";
@@ -7843,8 +7877,8 @@ int OnInit()
    PrintFormat("手数-间隔联动：%s（v1.292默认关；第%d笔起，间隔200点×%.1f / 500点×%.1f；固定附加%.2f手）",
                (EnableLotGapLinkV2 ? "开" : "关"), LotGapLinkStartV2,
                1.0 + LotGapLinkFactorV3, 1.0 + LotGapLinkFactorV3 * 4.0, DeepAddLotsV2);
-   PrintFormat("价格锚点两段v1.301：%s（以首单开仓价为锚；未走够%.0f美元=前段，间隔原阶梯、手数下到%.2f手即彻底停单等后段；走够=后段，间隔%.0f点、手数接阶梯从0.15上爬；v1.294浮亏分档%s）",
-               (EnableAnchorGridV1 ? "开" : "关"), AnchorMoveUSD_V5, AnchorFrontMaxLotV2, AnchorRearGapPtsV2,
+   PrintFormat("价格锚点两段v1.305：%s（以首单开仓价为锚；未走够%.0f美元=前段，间隔原阶梯、手数下到%.2f手即彻底停单等后段；走够=后段，起始间隔%.0f点、每多开一笔+%.0f点累加(1000→1500→2000…)、手数接阶梯从0.15上爬；v1.294浮亏分档%s）",
+               (EnableAnchorGridV1 ? "开" : "关"), AnchorMoveUSD_V5, AnchorFrontMaxLotV2, AnchorRearGapPtsV2, AnchorRearGapStepV1,
                (EnableAnchorGridV1 ? "让位" : "生效"));
    PrintFormat("浮亏分档间隔v1.294：浅套稀松 %s（浮亏0~-%.0f刀且≥%d笔 → 间隔%.0f点）；深套密集 %s（浮亏≤-%.0f刀 → 间隔%.0f点；目标距现价%.0f点；分%d笔、单笔≤%.2f手、总量≤%.0f手；收敛缓冲%.0f点、收敛后单笔≤%.2f手）",
                (EnableShallowSparseV1 ? "开" : "关"), TrapTriggerLossV2, TrapStartCountV1, ShallowSparseGapPtsV1,

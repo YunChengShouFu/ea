@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.312"
-#property description "v1.312面板分数行对齐真实闸(用户反馈面板与实际逻辑对不上:删旧的5/4分守卫闸文案与死的HaltActive急停文案,改为≥7分显示停逆势首单与加仓/≥8分持续确认显示大行情止损全平当日停开/未触发双向正常;权威方向标签同步;只动显示层)+v1.311隐藏143个废弃参数入口+v1.310大行情止损(≥8分持续60秒全平当日停开)+v1.309面板不显示手数上限+v1.308撤销固定手数与前后段(38档阶梯+封顶0.05)+v1.303分数硬闸7分+v1.285止损全关+v1.282篮子止盈+v1.277裸奔"
+#property version   "1.313"
+#property description "v1.313取消全部下单上限(手数封顶0不封顶/笔数上限1000000实质无限/单笔0不限,38档阶梯一路下到1.0手,只剩保证金约束+7分禁逆势+8分大行情止损)+v1.312面板对齐真实闸+v1.311隐藏143废弃参数+v1.310大行情止损+v1.308撤销固定手数与前后段+v1.303分数硬闸7分+v1.285止损全关+v1.282篮子止盈+v1.277裸奔"
 
 #include <Trade\Trade.mqh>
 
@@ -18,7 +18,7 @@ input long   MagicNumberV2       = 999;           // v1.260 魔术号默认改99
 input bool   ManageAllMagics    = true;          // 认所有单：true=本品种全部持仓都管（手动单/别的EA的单也算）
 input string OrderComment       = "GoldGridPro"; // 订单注释
 input int    SlippagePoints     = 30;            // 允许滑点（点）
-input int    MaxPositionsPerSideV5 = 100;          // v1.281 单边网格最大笔数硬顶（V5强制重置图表旧值28；100=实质无限制，交给保证金约束；原28为3手封顶配套）
+input int    MaxPositionsPerSideV6 = 1000000;      // v1.313 取消笔数上限：1000000=实质无限(不能设0,否则CountPositions>=0恒真全拦死)；V6强制刷新图表旧值100
 input int    L2MaxCount          = 0;            // 第二层：单边笔数上限（0=不限）
 // v1.201：二层独立的 M5 动量预测(L2UseHaltDir/L2DirBars/L2DirDispAtr)已删除——二层改走一层全套趋势闸
 input double L2GapPoints         = 100.0;        // 第二层：固定加仓间隔（点）
@@ -43,7 +43,7 @@ input double ThEffFloor          = 0.15;         // 趋势健康度：路径效�
 input group "===== 手数阶梯（对齐参考EA 38档） ====="
 input string CustomLotsList     = "0.01,0.01,0.01,0.01,0.01,0.01,0.02,0.02,0.02,0.02,0.05,0.05,0.06,0.06,0.07,0.07,0.08,0.08,0.09,0.1,0.15,0.19,0.23,0.26,0.29,0.3,0.35,0.4,0.5,0.6,0.7,0.8,0.9,1.0,1.0,1.0,1.0,1.0"; // 逐笔手数列表（第1笔取第1个）
 input double MaxLotsPerSideV4     = 100.0;         // v1.281 单边累计手数上限100手（V4强制重置图表旧值3.0；100=实质无限制，交给保证金约束+单笔0.5上限；原3.0为28笔封顶配套）
-input double MaxOrderLotsV3       = 0.0;            // v1.288取消单笔上限：0=不限（V3强制重置图表旧值0.5）；单笔完全按38档阶梯走，最大1.0手
+input double MaxOrderLotsV4       = 0.0;            // v1.313取消单笔上限：0=不限（V4强制重置图表旧值0.5）；单笔完全按38档阶梯走，最大1.0手
 // v1.290 手数-间隔联动：v1.292 默认关（盲目×5.8导致0.49手连开22笔,止盈线仍差4000点）→换V2后缀强制刷新图表旧值
 bool   EnableLotGapLinkV2   = false;          // v1.292 关掉v1.291快收敛联动（V2重置图表旧值true；关=退回38档阶梯，改由深套专用网格接管）
 int    LotGapLinkStartV2    = 15;             // 从第几笔起联动（保留备用）
@@ -56,7 +56,7 @@ bool   EnableFixedLotV2      = false;         // v1.308 固定手数总开关（
 double FixedLotValueV2       = 0.05;          // v1.308 固定手数值（备用，V2刷新图表旧值）
 int    AnchorFrontMaxCountV2 = 20;            // v1.308 固定手数前段笔数封顶（备用，V2刷新图表旧值）
 // v1.308 全局手数封顶（用户"下到0.05就不要下了、不是无限的、不分前后端"）：不分前后段，下一档手数>此值即彻底停单。
-input double GridMaxLotCapV1       = 0.05;          // v1.308 全局手数封顶（手）：阶梯下一档>此值即永久停单；0=不封顶；约13笔封顶（新V1后缀无图表旧值）
+input double GridMaxLotCapV2       = 0.0;           // v1.313取消手数封顶：0=不封顶（V2强制刷新图表旧值0.05）；38档阶梯一路走到1.0手/笔、约38笔铺满
 
 //==================================================================
 // v1.292 单边深套专用网格：浮亏达阈值 → 间隔切密集 + 手数按目标均价反推
@@ -148,7 +148,7 @@ input double BigTrendStopScoreV1    = 8.0;         // v1.310 触发分数（0-10
 input int    BigTrendStopSecV1      = 60;          // v1.310 分数持续确认秒数（防抖，默认60秒；0=立即触发）
 // v1.265：用户改口径「放宽趋势节奏、只用大单预测预判单边、其他趋势不拦逆势、为了正常双向网格」
 //   → 恢复 v1.236「震荡全放」：只要大单预测(HaltActive)没触发，所有逆势闸一律放行，多空都按手数列表下。
-//   防套只剩两道：大单预测急停(HaltActive) + 28笔硬顶(MaxPositionsPerSideV5)。
+//   防套只剩两道：大单预测急停(HaltActive) + 28笔硬顶(MaxPositionsPerSideV6)。
 //   保险：改 StallFreeAllAdverseV4=false 可退回 v1.254 分级拦截（有单边意思就拦）。
 input bool   StallFreeAllAdverseV4 = true;        // v1.265 震荡全放总闸：默认开=只认大单预测拦逆势、其余趋势闸全放行（正常双向网格）。V4重置图表旧值false。
 input int    GuardBlockAddScoreV2   = 4;          // v1.254 ≥该分拦逆势加仓（5→4更早；V2重置旧值5）
@@ -462,7 +462,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.312"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.313"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -2128,7 +2128,7 @@ double NextLot(const int side, const int count, const int layer = 0)
    }
    if(lots <= 0.0) return 0.0;                 // 序列已铺满，不再加单
 
-   if(MaxOrderLotsV3 > 0.0 && lots > MaxOrderLotsV3) lots = MaxOrderLotsV3;
+   if(MaxOrderLotsV4 > 0.0 && lots > MaxOrderLotsV4) lots = MaxOrderLotsV4;
 
    double already = SideLots(side);
    double cap = (side == SIDE_BUY ? g_cap_side[0] : g_cap_side[1]);
@@ -2998,7 +2998,7 @@ bool StartTrendChain(const int adverse_hint = -1)
 
    double ref = (trend == SIDE_BUY) ? Ask() : Bid();
    double first_lot = seq[0];
-   if(MaxOrderLotsV3 > 0.0 && first_lot > MaxOrderLotsV3) first_lot = NormalizeLots(MaxOrderLotsV3);
+   if(MaxOrderLotsV4 > 0.0 && first_lot > MaxOrderLotsV4) first_lot = NormalizeLots(MaxOrderLotsV4);
    if(first_lot <= 0.0 || !MarginOK(trend, first_lot))
    {
       Print("【顺势链】首笔手数不足最小手或保证金不足，未启动");
@@ -3134,7 +3134,7 @@ void ManageTrendChain()
    if(moved / _Point < g_tc_gap) return;
 
    double lot = g_tc_lots[g_tc_step];
-   if(MaxOrderLotsV3 > 0.0 && lot > MaxOrderLotsV3) lot = NormalizeLots(MaxOrderLotsV3);
+   if(MaxOrderLotsV4 > 0.0 && lot > MaxOrderLotsV4) lot = NormalizeLots(MaxOrderLotsV4);
    if(lot <= 0.0 || !MarginOK(g_tc_side, lot))
    {
       g_tc_active = false;
@@ -5129,7 +5129,7 @@ void ArmCatchUp(const int halt_dir, const int kind, const double halt_extreme)
       int side = (k == 0 ? s0 : s1);
       if(side < 0) continue;
       if(CountPositions(side) <= 0) continue;                          // 没持仓不用补
-      if(CountPositions(side) >= MaxPositionsPerSideV5) continue;         // 笔数到顶，开窗也没用
+      if(CountPositions(side) >= MaxPositionsPerSideV6) continue;         // 笔数到顶，开窗也没用
       {
          // 补仓单是固定手数：只要单边上限还剩下一层就允许开窗（阶梯满了不影响固定手数补仓）
          double capp = (side == SIDE_BUY ? g_cap_side[0] : g_cap_side[1]);
@@ -6676,7 +6676,7 @@ void ManageSide(const int side)
    if(AutoSideOff(side)) return;                // v1.255 自动停侧：单边≥3分停该侧（首单+加仓一起拦）
    if(HaltBlocksSide(side)) return;             // 大单边停单/逆势硬锁
    if(!CanOpenNew(side, g_l2_on)) return;       // 全套趋势闸（首单路径v1.201已统一）
-   if(count_all >= MaxPositionsPerSideV5) return;   // 笔数上限按一+二层合计算
+   if(count_all >= MaxPositionsPerSideV6) return;   // 笔数上限按一+二层合计算
    if(g_l2_on && L2MaxCount > 0 && count >= L2MaxCount) return;   // 二层独立上限：0=不限，靠单边手数上限封顶
 
    if(g_trim_block[side]) return;               // 浮亏超线：该侧只减不加
@@ -6713,10 +6713,10 @@ void ManageSide(const int side)
       next = TrapLotForNext(side, next);
       if(next <= 0.0) return;                        // 深套总手数硬顶：停止加仓
    }
-   // v1.308 全局手数封顶（用户"下到0.05就不要下了、不是无限的、不分前后端"）：
-   //   不分前后段、不依赖锚点，38档阶梯下一档手数>GridMaxLotCapV1即彻底永久停单（约13笔封顶）。
-   //   放在刹车之前，不受手数刹车压档影响；补仓单走独立手数、也一并按封顶线管住。
-   if(GridMaxLotCapV1 > 0.0 && next > GridMaxLotCapV1 + 1e-8)
+   // v1.313 取消手数封顶（用户"手数上限、笔数上限、单笔上限都去了"）：
+   //   GridMaxLotCapV2 默认0=不封顶，38档阶梯一路走到1.0手/笔；保留本判断仅为备用
+   //   （日后把该值设>0 即恢复"下一档超过就永久停单"），默认恒不触发。
+   if(GridMaxLotCapV2 > 0.0 && next > GridMaxLotCapV2 + 1e-8)
       return;
    // v1.245 手数档位刹车：逆势侧欲上大手数且有单边苗头 → 压回小档摊平（顺势/纯震荡不刹）
    if(!catch_up) next = BrakeLotForMomentum(side, next);
@@ -6942,7 +6942,7 @@ string AddBlockReason(const int side, const int cnt)
       if(tp_base > 0.0 && SpreadPoints() >= tp_base * MaxSpreadToTpRatio) return "点差超止盈比";
    }
    if(MaxTotalLossMoney > 0.0 && TotalFloatingMoney() <= -MaxTotalLossMoney) return "总浮亏超限";
-   if(CountPositions(side) >= MaxPositionsPerSideV5) return "笔数已满";
+   if(CountPositions(side) >= MaxPositionsPerSideV6) return "笔数已满";
    if(g_trim_block[side]) return "浮亏超线只减不加";
    if(GridDeepHardMaxV2 > 0 && cnt >= GridDeepHardMaxV2 && SideProfitMoney(side) < 0.0)
       return StringFormat("浮亏侧%d笔硬顶·待减仓", GridDeepHardMaxV2);
@@ -7347,13 +7347,13 @@ void PanelUpdate(const bool force = false)
          string blk = AddBlockReason(side, cnt);
          double rawNext = NextLot(side, cnt, GL());                       // v1.245：面板显示的"下次手数"走与实际加仓同源的刹车
          // v1.308 全局手数封顶：不分前后段，下一档手数>封顶线即停单（与实际加仓同源）
-         bool frontStopped = (GridMaxLotCapV1 > 0.0 && rawNext > GridMaxLotCapV1 + 1e-8);
+         bool frontStopped = (GridMaxLotCapV2 > 0.0 && rawNext > GridMaxLotCapV2 + 1e-8);
          double showNext = (!cu && !g_l2_on) ? BrakeLotForMomentum(side, rawNext) : rawNext;
          showNext = GridDeepBrake(side, cnt, showNext);                    // v1.249：深度硬闸同源显示
          string brakeTag = (showNext < rawNext - 1e-8 ? "·刹车小档" : "");
          string nextTxt;
          if(frontStopped)
-            nextTxt = StringFormat("已封顶%.2f手·永久停单%s", GridMaxLotCapV1, (blk != "" ? " ⛔" + blk : ""));
+            nextTxt = StringFormat("已封顶%.2f手·永久停单%s", GridMaxLotCapV2, (blk != "" ? " ⛔" + blk : ""));
          else
             nextTxt = (showNext > 0.0
                        ? StringFormat("下次+%.2f@%s%.2f（%.0f点%s%s）%s", showNext,
@@ -7952,8 +7952,7 @@ int OnInit()
    if(EnableFixedLotV2)
       PrintFormat("固定手数v1.308：开（备用：主网格统一%.2f手，绕开38档阶梯）", NormalizeLots(FixedLotValueV2));
    else
-      PrintFormat("固定手数v1.308：关（走38档阶梯；全局手数封顶%.2f手：下一档>%.2f即永久停单、不分前后段）",
-                  GridMaxLotCapV1, GridMaxLotCapV1);
+      PrintFormat("固定手数v1.308：关（走38档阶梯；v1.313已取消全部下单上限：手数不封顶/笔数不限/单笔不限，阶梯一路到1.0手）");
    g_tc_auto_on  = false;                // v1.212：顺势链彻底禁用，运行时开关恒关（入口已 return false 双保险）
    // v1.183 追势单：全局变量名按 magic+品种隔离，重挂 EA / 换图表都保留当日计数
    g_rush_gv_cnt = "GP_RUSH_CNT_" + IntegerToString(MagicNumberV2) + "_" + _Symbol;
@@ -7962,7 +7961,7 @@ int OnInit()
    Print("追势单：已彻底禁用（v1.212）；存量单照常管理出场");
    g_cap_side[0] = MaxLotsPerSideV4;
    g_cap_side[1] = MaxLotsPerSideV4;
-   PrintFormat("单边上限 %.2f 手（面板 ±0.1 按钮可按侧调整），单边最多 %d 笔", MaxLotsPerSideV4, MaxPositionsPerSideV5);
+   PrintFormat("单边累计上限 %.2f 手（保证金自适应兜底，38档铺满约11.5手远未触及）；笔数上限已取消(实质无限)", MaxLotsPerSideV4);
    PrintFormat("加仓间隔（v1.242 按笔数分档）：每侧前 %d 单 %.0f 点 / 第 %d 单起 %.0f 点",
                IntervalSwitchCount, FixedInterval1, IntervalSwitchCount + 1, FixedInterval2);
    PrintFormat("v1.262 单边顺势侧0.02起逐笔拉大间隔：%s（首笔0.02→%.0f点，之后每多一笔+%.0f，不封顶；0.01照旧、逆势侧维持全拦）",
@@ -8006,7 +8005,7 @@ int OnInit()
                 ? StringFormat("逆势侧浮亏≥%.0f%% 强平 + 锁 %d 分钟", GuardCloseLossPercent, GuardLockMinutes)
                 : "只停不砍，持仓照常跑止盈"));
    PrintFormat("重开延迟 %d 秒；点差上限 %.0f 点；单边最多 %d 笔",
-               ReopenDelaySeconds, MaxSpreadPoints, MaxPositionsPerSideV5);
+               ReopenDelaySeconds, MaxSpreadPoints, MaxPositionsPerSideV6);
 
    // 账户环境自检：这套引擎靠「同一方向多笔独立持仓」，净额账户会被合并成一笔，必须提示
    ENUM_ACCOUNT_MARGIN_MODE mm = (ENUM_ACCOUNT_MARGIN_MODE)AccountInfoInteger(ACCOUNT_MARGIN_MODE);

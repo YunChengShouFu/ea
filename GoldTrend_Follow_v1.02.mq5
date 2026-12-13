@@ -2,12 +2,12 @@
 //|                                       GoldTrend_Follow_v1.02.mq5  |
 //|  顺势追击 EA v1.02                                                 |
 //|  纯顺势单边持仓(有多不开空/有空不开多) / 篮子浮盈30美分全平         |
-//|  反向止损300点 / 空仓锚点跟随 / 今日落袋随主线 / 深色自适应面板      |
+//|  反向止损300点 / 平仓双锚点重置 / 今日落袋随主线 / 深色自适应面板    |
 //|  独立于 GoldGrid_Pro(逆势网格), 魔术号998 与主线999隔离             |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
 #property version   "1.02"
-#property description "顺势追击v1.02：纯顺势单边持仓(有多不开空/有空不开多)；空仓锚点动态跟随现价；涨只加多跌只加空，间隔100/200/500点；篮子浮盈30美分整方向全平；均价逆向300点反向止损；面板显示多空与今日已落袋(随主线口径,自适应防溢出)；止盈指引线。魔术号998，与主线999隔离"
+#property description "顺势追击v1.02：纯顺势单边持仓(有多不开空/有空不开多)；平仓后双方向锚点重置到现价；涨只加多跌只加空，间隔100/200/500点；篮子浮盈30美分整方向全平；均价逆向300点反向止损；面板显示多空与今日已落袋(随主线口径,自适应防溢出)；止盈指引线。魔术号998，与主线999隔离"
 
 #include <Trade/Trade.mqh>
 CTrade trade;
@@ -529,7 +529,13 @@ void CloseSideAll(const int side, const string reason)
    }
    double pl = SideProfitMoney(side);
    double ref = (side == SIDE_BUY ? BidP() : AskP());
-   if(ResetAnchorOnFlat) g_anchor[side] = ref;
+   // 纯顺势单边：平仓后两个方向都空仓，双锚点一起刷到现价
+   //   价格须从现价重新走满首档间隔才开下一轮首单（不能每tick刷，否则顺行恒0永不首单）
+   if(ResetAnchorOnFlat)
+   {
+      g_anchor[SIDE_BUY]  = BidP();
+      g_anchor[SIDE_SELL] = AskP();
+   }
    g_last_bar[side] = TimeCurrent();
    PrintFormat("【顺势·%s】%s：全平 %d 笔，兑现 %.2f 美分%s",
                (side == SIDE_BUY ? "多" : "空"), reason, closed, pl,
@@ -577,16 +583,6 @@ void EnsureBothSidesMinOne()
    double first = FirstLots();
    if(SideCount(SIDE_BUY)  == 0) OpenOne(SIDE_BUY,  first);
    if(SideCount(SIDE_SELL) == 0) OpenOne(SIDE_SELL, first);
-}
-
-// 纯顺势：多空都空仓时锚点动态跟随当前价
-//   价格从当前价涨/跌满第一档间隔才开首单，避免老锚点卡死；
-//   平仓后不会立刻开回原方向（须从新锚点再走满一个间隔）
-void RefreshFlatAnchors()
-{
-   if(SideCount(SIDE_BUY) > 0 || SideCount(SIDE_SELL) > 0) return;
-   g_anchor[SIDE_BUY]  = BidP();
-   g_anchor[SIDE_SELL] = AskP();
 }
 
 // 单边分数达标 → 只平逆势侧；平后该侧停开，分数回落并确认后恢复
@@ -986,7 +982,7 @@ int OnInit()
       return INIT_FAILED;
    }
 
-   PrintFormat("顺势追击v1.02 初始化：魔术号%d 纯顺势单边持仓(有多不开空/有空不开多) 空仓锚点动态跟随 间隔%.0f/%.0f/%.0f点 止盈固定%.0f美分 反向止损均价%d点 今日已落袋随主线 阶梯%d档",
+   PrintFormat("顺势追击v1.02 初始化：魔术号%d 纯顺势单边持仓(有多不开空/有空不开多) 平仓双锚点重置 间隔%.0f/%.0f/%.0f点 止盈固定%.0f美分 反向止损均价%d点 今日已落袋随主线 阶梯%d档",
                MagicNumber, Gap1Pts, Gap2Pts, Gap3Pts,
                TargetProfitCentsV4, ReverseStopPts, ArraySize(g_lots));
    return INIT_SUCCEEDED;
@@ -1005,9 +1001,19 @@ bool ParseLots()
 
 void OnTick()
 {
-   RefreshFlatAnchors();
    ProcessSide(SIDE_BUY);
    ProcessSide(SIDE_SELL);
+
+   // 每60秒打印一次空仓诊断，便于确认锚点与顺行点数是否正常推进
+   static datetime last_diag = 0;
+   if(TimeCurrent() - last_diag >= 60)
+   {
+      last_diag = TimeCurrent();
+      if(SideCount(SIDE_BUY) == 0 && SideCount(SIDE_SELL) == 0)
+         PrintFormat("【顺势·诊断】空仓 多顺行%.0f/%.0f点(锚%.2f) 空顺行%.0f/%.0f点(锚%.2f)",
+                     FavorablePoints(SIDE_BUY), Gap1Pts, g_anchor[SIDE_BUY],
+                     FavorablePoints(SIDE_SELL), Gap1Pts, g_anchor[SIDE_SELL]);
+   }
    UpdateTpGuideLines();
    PanelUpdate();
 }

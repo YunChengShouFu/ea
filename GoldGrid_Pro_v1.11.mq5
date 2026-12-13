@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.311"
-#property description "v1.311隐藏143个废弃/备用参数入口(用户要求删没用到的功能,选全部含组合止损栈+只隐藏入口:去掉input前缀改普通变量,默认值与代码引用保留、逻辑零改动、行为不变;保留诊断CSV自检与当前生效链路)+v1.310大行情止损(分数≥8持续60秒→多空全平+当日停开,独立闸绕过裸奔总闸)+v1.309面板不显示手数上限+v1.308撤销固定手数与前后段(38档阶梯+全局封顶0.05约13笔停单)+v1.307固定手数弃用+v1.306后段触发200美元+v1.305后段间隔累加+v1.304间隔500→1000+v1.303分数硬闸6→7+v1.302面板分数常显;v1.298删解锁按钮;v1.285止损全关;v1.282篮子止盈;v1.277裸奔"
+#property version   "1.312"
+#property description "v1.312面板分数行对齐真实闸(用户反馈面板与实际逻辑对不上:删旧的5/4分守卫闸文案与死的HaltActive急停文案,改为≥7分显示停逆势首单与加仓/≥8分持续确认显示大行情止损全平当日停开/未触发双向正常;权威方向标签同步;只动显示层)+v1.311隐藏143个废弃参数入口+v1.310大行情止损(≥8分持续60秒全平当日停开)+v1.309面板不显示手数上限+v1.308撤销固定手数与前后段(38档阶梯+封顶0.05)+v1.303分数硬闸7分+v1.285止损全关+v1.282篮子止盈+v1.277裸奔"
 
 #include <Trade\Trade.mqh>
 
@@ -462,7 +462,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.311"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.312"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -6976,43 +6976,36 @@ void PanelUpdate(const bool force = false)
    int sc  = BigTrendScore(dir);
    string gtxt;
    color  gclr;
-   if(!g_guard_on || !g_big_on)
+   // v1.312 面板分数行全面对齐真实生效闸（用户"面板和实际逻辑对不上"）：
+   //   旧口径 GuardBlockFirst=5/Add=4 早被裸奔总闸 WideStallFree 短路、根本不拦；HaltActive 恒false
+   //   (StopAllOnBigTrendV2=false)，那套急停文案是死代码。全删，改为只反映当前真正生效的两道独立闸：
+   //     ①v1.310 大行情止损：分数≥BigTrendStopScoreV1(8)持续BigTrendStopSecV1秒 → 多空全平+当日停开
+   //     ②v1.303 分数独立硬闸：分数≥ScoreBlockPtsV2(7)且方向明确 → 拦逆势侧首单+加仓
+   //   两道都是独立开关(EnableBigTrendStopV1/EnableScoreBlockV2)，不受 g_guard_on/g_big_on 控制，
+   //   故删掉"守卫关闭=全部放行"的误导文案。
+   bool bStopHeld = BigTrendStopBlocks();                                             // 已触发：全平+当日停开中
+   bool bStopCnt  = (EnableBigTrendStopV1 && !bStopHeld && g_bigstop_since > 0);      // 8分达标、持续确认中
+   bool bScoreBlk = (EnableScoreBlockV2 && ScoreBlockPtsV2 > 0.0 && dir != 0 &&
+                     sc >= (int)MathCeil(ScoreBlockPtsV2));                            // 7分硬闸达标
+   if(bStopHeld)
    {
-      gtxt = (!g_big_on ? "大单边预测   已关闭（面板开关：不停单·不拦逆势）" : "大单边预测   已关闭（全部放行）");
-      gclr = CLR_DIM;
-   }
-   else if(HaltActive())
-   {
-      string dtxt = (g_halt_dir > 0 ? "单边上涨" : "单边下跌");
-      string rn   = (g_halt_renew > 0 ? StringFormat(" · 续%d", g_halt_renew) : "");
-      if(g_halt_quiet_from > 0 && HaltExitConfirmSec > 0)
-         rn += StringFormat(" · 平静确认 %d/%ds", (int)(TimeCurrent() - g_halt_quiet_from), HaltExitConfirmSec);
-      if(g_halt_kind == 2)
-         gtxt = StringFormat("大单边冲突急停   %d 判据一边倒 %s   双向停单%s（方向不明；行情停住即恢复）", g_halt_feat, dtxt, rn);
-      else if(g_halt_kind == 1)
-         gtxt = StringFormat("大单边急停   M15 直冲 %s   只停%s（顺势照常）%s", dtxt,
-                             (g_halt_dir > 0 ? "空单" : "多单"), rn);
-      else
-         gtxt = StringFormat("大单边预测   触发 %d/10 分 %s   只停%s（顺势照常）%s", g_halt_score, dtxt,
-                             (g_halt_dir > 0 ? "空单" : "多单"), rn);
+      gtxt = StringFormat("大行情止损   %d/10 分   单边%s   多空已全平·当日停开（切日恢复）",
+                          sc, (g_bigstop_dir > 0 ? "上涨" : "下跌"));
       gclr = CLR_STOP;
    }
-   else if(TimeCurrent() < g_halt_manual)
+   else if(bStopCnt)
    {
-      gtxt = StringFormat("守卫手动放开中（剩余 %d 分钟）· 点「恢复守卫」可提前生效",
-                          MathMax(1, (int)MathCeil((g_halt_manual - TimeCurrent()) / 60.0)));
-      gclr = CLR_WARN;
+      gtxt = StringFormat("大行情止损确认   %d/10 分   %d/%ds（够即全平+当日停开）",
+                          sc, (int)(TimeCurrent() - g_bigstop_since), BigTrendStopSecV1);
+      gclr = CLR_STOP;
    }
-   else if(sc >= GuardBlockFirstScoreV2 && dir != 0)
+   else if(bScoreBlk)
    {
-      gtxt = StringFormat("大单边预测   %d/10 分   %s   停逆势首单与加仓",
-                          sc, (dir > 0 ? "单边上涨" : "单边下跌"));
-      gclr = CLR_WARN;
-   }
-   else if(sc >= GuardBlockAddScoreV2 && dir != 0)
-   {
-      gtxt = StringFormat("大单边预测   %d/10 分   %s   停%s加仓", sc, (dir > 0 ? "单边上涨" : "单边下跌"),
-                          (dir > 0 ? "空单" : "多单"));
+      int advSide = (dir > 0 ? SIDE_SELL : SIDE_BUY);                                 // 逆势侧
+      gtxt = StringFormat("大单边预测   %d/10 分   %s   停%s首单与加仓%s",
+                          sc, (dir > 0 ? "单边上涨" : "单边下跌"),
+                          (dir > 0 ? "空单" : "多单"),
+                          (UniForceActive(advSide) ? "（已强制放行）" : ""));
       gclr = CLR_WARN;
    }
    else
@@ -7026,7 +7019,8 @@ void PanelUpdate(const bool force = false)
       }
       else
       {
-         gtxt = StringFormat("大单边预测   %d/10 分   未触发，双向正常", sc);
+         gtxt = StringFormat("大单边预测   %d/10 分   未触发，双向正常（≥%.0f拦逆势/≥%.0f止损）",
+                             sc, ScoreBlockPtsV2, BigTrendStopScoreV1);
          gclr = CLR_DIM;
       }
    }
@@ -7124,8 +7118,11 @@ void PanelUpdate(const bool force = false)
    {
       string staleTag = (g_trend_stale ? "（横盘沿用）" : "");   // v1.230：删「仅保超11笔侧」，11笔概念 v1.228 已废止
       string dirTxt = (g_trend_dir > 0 ? "涨" : (g_trend_dir < 0 ? "跌" : "无"));
+      // v1.312：对齐真实闸——7分硬闸/8分止损绕过 WideStallFree，触发时不能还写"逆势放行"打架
       string authTail = (g_trend_dir == 0 ? "（方向未明确）"
-                         : (bFree ? "（震荡·逆势放行）" : (g_trend_dir > 0 ? "（禁逆势空）" : "（禁逆势多）")));
+                         : (bStopHeld ? "（止损·当日停开）"
+                           : (bScoreBlk ? "（分数闸·停逆势）"
+                             : (bFree ? "（震荡·逆势放行）" : (g_trend_dir > 0 ? "（禁逆势空）" : "（禁逆势多）")))));
       string authTxt = "权威方向 " + dirTxt + authTail + staleTag;
       trendTip += "\n" + authTxt + "｜v1.224 起慢趋势/健康/预警/状态机均以此方向为准；横盘期沿用最后方向";   // v1.230：删「≤11笔侧仍放行」
       trendTxt += " ｜" + (g_trend_dir > 0 ? "权威↑涨" : (g_trend_dir < 0 ? "权威↓跌" : "权威—")) +

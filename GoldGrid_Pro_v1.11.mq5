@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.310"
-#property description "v1.310大行情止损(用户\"增加止损,遇到大行情平仓止损,暂停开单\";讨论后选分数判据触发+多空全平+当日停开:分数≥8持续60秒→多空两侧全平+停开到当日切日,次日自动恢复;独立闸绕过裸奔总闸、强制放行不可解;拦截挂全部3个下单出口;不动v1.303的7分逆势闸)+v1.309面板不再显示手数上限(只动显示、后台100手上限参数仍在)+v1.308撤销固定手数与前后段(恢复38档阶梯,新增全局手数封顶0.05,下一档>0.05即永久停单约13笔,无后段)+v1.307固定手数(已弃用)+v1.306后段触发100→200美元+v1.305后段间隔累加+v1.304后段间隔500→1000点+v1.303分数独立硬闸阈值6→7+v1.302面板分数行常显;v1.298删超线解锁按钮;v1.296前段0.1停单;v1.295价格锚点两段;v1.285止损全关;v1.282篮子止盈;v1.277裸奔"
+#property version   "1.311"
+#property description "v1.311隐藏143个废弃/备用参数入口(用户要求删没用到的功能,选全部含组合止损栈+只隐藏入口:去掉input前缀改普通变量,默认值与代码引用保留、逻辑零改动、行为不变;保留诊断CSV自检与当前生效链路)+v1.310大行情止损(分数≥8持续60秒→多空全平+当日停开,独立闸绕过裸奔总闸)+v1.309面板不显示手数上限+v1.308撤销固定手数与前后段(38档阶梯+全局封顶0.05约13笔停单)+v1.307固定手数弃用+v1.306后段触发200美元+v1.305后段间隔累加+v1.304间隔500→1000+v1.303分数硬闸6→7+v1.302面板分数常显;v1.298删解锁按钮;v1.285止损全关;v1.282篮子止盈;v1.277裸奔"
 
 #include <Trade\Trade.mqh>
 
@@ -45,16 +45,16 @@ input string CustomLotsList     = "0.01,0.01,0.01,0.01,0.01,0.01,0.02,0.02,0.02,
 input double MaxLotsPerSideV4     = 100.0;         // v1.281 单边累计手数上限100手（V4强制重置图表旧值3.0；100=实质无限制，交给保证金约束+单笔0.5上限；原3.0为28笔封顶配套）
 input double MaxOrderLotsV3       = 0.0;            // v1.288取消单笔上限：0=不限（V3强制重置图表旧值0.5）；单笔完全按38档阶梯走，最大1.0手
 // v1.290 手数-间隔联动：v1.292 默认关（盲目×5.8导致0.49手连开22笔,止盈线仍差4000点）→换V2后缀强制刷新图表旧值
-input bool   EnableLotGapLinkV2   = false;          // v1.292 关掉v1.291快收敛联动（V2重置图表旧值true；关=退回38档阶梯，改由深套专用网格接管）
-input int    LotGapLinkStartV2    = 15;             // 从第几笔起联动（保留备用）
-input double LotGapLinkFactorV3   = 1.2;            // v1.292 保留备用（V3重置旧值）
-input double DeepAddLotsV2        = 0.0;            // v1.292 关掉固定附加手数（V2重置图表旧值0.08）
+bool   EnableLotGapLinkV2   = false;          // v1.292 关掉v1.291快收敛联动（V2重置图表旧值true；关=退回38档阶梯，改由深套专用网格接管）
+int    LotGapLinkStartV2    = 15;             // 从第几笔起联动（保留备用）
+double LotGapLinkFactorV3   = 1.2;            // v1.292 保留备用（V3重置旧值）
+double DeepAddLotsV2        = 0.0;            // v1.292 关掉固定附加手数（V2重置图表旧值0.08）
 
 // v1.308 固定手数模式已弃用（用户推翻"每笔固定0.05无限下"，改回38档阶梯 + 手数封顶0.05永久停单）。
 //   换V2后缀强制刷新图表旧值true，参数保留仅作备用；补仓★补(0.02)/追势★追(0.1)/顺势链/深水单独立通道始终不受影响。
-input bool   EnableFixedLotV2      = false;         // v1.308 固定手数总开关（已弃用，默认关；开=回到v1.307固定手数行为；V2刷新图表旧值true）
-input double FixedLotValueV2       = 0.05;          // v1.308 固定手数值（备用，V2刷新图表旧值）
-input int    AnchorFrontMaxCountV2 = 20;            // v1.308 固定手数前段笔数封顶（备用，V2刷新图表旧值）
+bool   EnableFixedLotV2      = false;         // v1.308 固定手数总开关（已弃用，默认关；开=回到v1.307固定手数行为；V2刷新图表旧值true）
+double FixedLotValueV2       = 0.05;          // v1.308 固定手数值（备用，V2刷新图表旧值）
+int    AnchorFrontMaxCountV2 = 20;            // v1.308 固定手数前段笔数封顶（备用，V2刷新图表旧值）
 // v1.308 全局手数封顶（用户"下到0.05就不要下了、不是无限的、不分前后端"）：不分前后段，下一档手数>此值即彻底停单。
 input double GridMaxLotCapV1       = 0.05;          // v1.308 全局手数封顶（手）：阶梯下一档>此值即永久停单；0=不封顶；约13笔封顶（新V1后缀无图表旧值）
 
@@ -65,7 +65,6 @@ input double GridMaxLotCapV1       = 0.05;          // v1.308 全局手数封顶
 //   合约：XAUUSD.c 实测 1手=1盎司（0.49手×价差80.34=浮亏39.37→系数1.0），
 //         @1:500 每手保证金约7.5美元，$1000可开约130手——加仓空间远大于此前误算的1.25手。
 //==================================================================
-input group "===== v1.308 价格锚点前后两段网格（用户要求取消·已默认关） ====="
 // v1.301：以该侧「首单开仓价」为锚点，按价格位移分前后两段。与浮亏无关（v1.294 浮亏分档让位）。
 //   前段 = 现价离首单价未达 AnchorMoveUSD_V6：间隔走原38档阶梯，手数一路下到 AnchorFrontMaxLotV2（0.1）那一笔
 //          → 下一档超过0.1即彻底停单（不再压到0.1继续下），空等到后段触发。
@@ -73,11 +72,11 @@ input group "===== v1.308 价格锚点前后两段网格（用户要求取消·�
 //          （起始 AnchorRearGapPtsV2=1000，每多开一笔后段单 +AnchorRearGapStepV1=500：1000→1500→2000…），
 //          手数接阶梯从0.15往上爬（解除前段停单）。
 //   v1.306：触发 100→200 美元（用户调整），前段封顶(约25美元处)到后段之间空窗约175美元。
-input bool   EnableAnchorGridV2     = false;       // v1.308 价格锚点两段网格总开关（用户"不分前后端"→默认关；V2刷新图表旧值true；关=退回单数阶梯间隔、无后段续加）
-input double AnchorMoveUSD_V6       = 200.0;       // v1.306 后段触发：100→200美元（用户调整）；换V6后缀刷新图表旧值100；现价顺单边离首单开仓价达此数切后段
-input double AnchorFrontMaxLotV2    = 0.1;         // v1.296 前段停单阈值（手）：阶梯下到0.1那笔即停，下一档>0.1不再下单（V2重置旧值语义）
-input double AnchorRearGapPtsV2     = 1000.0;      // v1.305 后段起始间隔（点）：后段第1单间隔；V2后缀刷新图表旧值500
-input double AnchorRearGapStepV1    = 500.0;       // v1.305 后段间隔累加步长（点）：每多开一笔后段单间隔+500（1000→1500→2000→2500…）；0=固定不累加；新参数V1无图表旧值
+bool   EnableAnchorGridV2     = false;       // v1.308 价格锚点两段网格总开关（用户"不分前后端"→默认关；V2刷新图表旧值true；关=退回单数阶梯间隔、无后段续加）
+double AnchorMoveUSD_V6       = 200.0;       // v1.306 后段触发：100→200美元（用户调整）；换V6后缀刷新图表旧值100；现价顺单边离首单开仓价达此数切后段
+double AnchorFrontMaxLotV2    = 0.1;         // v1.296 前段停单阈值（手）：阶梯下到0.1那笔即停，下一档>0.1不再下单（V2重置旧值语义）
+double AnchorRearGapPtsV2     = 1000.0;      // v1.305 后段起始间隔（点）：后段第1单间隔；V2后缀刷新图表旧值500
+double AnchorRearGapStepV1    = 500.0;       // v1.305 后段间隔累加步长（点）：每多开一笔后段单间隔+500（1000→1500→2000→2500…）；0=固定不累加；新参数V1无图表旧值
 
 input group "===== v1.294 浮亏分档间隔（前稀后密·v1.295开启时让位） ====="
 // v1.294：浮亏未达深套阈值时「稀松」少下单，越过阈值后「密集」+反推手数拉均价。
@@ -97,31 +96,30 @@ input double TrapConvergeBufPtsV1    = 300.0;       // v1.293 收敛缓冲（点
 input double TrapConvergedCapLotV1   = 0.15;        // v1.293 收敛后单笔封顶0.15手（0=不封顶，退回原阶梯）；真正实现"手数更省"
 input double TrapTpPtsV1             = 25.0;        // 深套止盈目标（点）：比v1.290的35点更贴均价，仍过点差+10保底
 
-input group "===== 加仓间隔 ====="
 // v1.242：间隔改回「按笔数」分档：每侧前 IntervalSwitchCount 单用 FixedInterval1，之后一律 FixedInterval2。
 // 原来的按手数分档作废，FixedInterval3(200 点) 已删除；手数阶梯照旧爬升，只是不再决定间隔。
-input int    IntervalSwitchCount = 15;           // 前多少单用 100 点档（默认15；从下一单起用 150 点档）
-input double FixedInterval1     = 100.0;         // 前 N 单的加仓间隔（点）
-input double FixedInterval2     = 150.0;         // 第 N+1 单起的加仓间隔（点）
+int    IntervalSwitchCount = 15;           // 前多少单用 100 点档（默认15；从下一单起用 150 点档）
+double FixedInterval1     = 100.0;         // 前 N 单的加仓间隔（点）
+double FixedInterval2     = 150.0;         // 第 N+1 单起的加仓间隔（点）
 // v1.262：单边顺势侧「0.02起逐笔拉大间隔」——没单边照旧(100/150)，单边时只让顺势侧从0.02那笔起拉大。
 // 判据复用现有分数闸 BigTrendScore(dir) 的 dir≠0 且 sc≥AutoSideOffScoreV1(=3)：与自动停侧同一时刻、同一判据，最早触发。
 // 手数阶梯 0.01×7 → 0.02×4 → …：前7笔0.01照旧(100/150)，第8笔(首笔0.02)起 = Base + (已铺0.02+笔数)×Step，不封顶。
 // 用 V1 后缀重置图表旧值；改这些参数免重编译，重挂即生效。
-input bool   EnableWideGapTrendV1   = true;      // v1.262 单边顺势侧0.02起逐笔拉大间隔总开关
-input double WideGapTrendBaseV1     = 200.0;     // v1.262 首笔0.02的间隔（点）：200
-input double WideGapTrendStepV1     = 100.0;     // v1.262 之后每多一笔0.02+再加的点数：100（200→300→400…不封顶）
+bool   EnableWideGapTrendV1   = true;      // v1.262 单边顺势侧0.02起逐笔拉大间隔总开关
+double WideGapTrendBaseV1     = 200.0;     // v1.262 首笔0.02的间隔（点）：200
+double WideGapTrendStepV1     = 100.0;     // v1.262 之后每多一笔0.02+再加的点数：100（200→300→400…不封顶）
 // --- 波动自适应：间隔与止盈同倍数放大。100 点间隔遇上 H1 ATR=$21 的行情，一根 K 线就走穿 20 层 ---
-input bool   EnableAtrAdaptive  = false;         // 间隔/止盈按 H1 ATR 自适应放大（默认关＝对齐参考EA固定间隔）
-input double AtrAdaptRef        = 8.0;           // 基准波动：H1 ATR=该值（价格）时用原始间隔/止盈
-input double AtrAdaptMinMult    = 1.0;           // 最小倍数（波动小时不缩小，避免变成日内高频）
-input double AtrAdaptMaxMult    = 3.5;           // 最大倍数（波动极端时封顶）
+bool   EnableAtrAdaptive  = false;         // 间隔/止盈按 H1 ATR 自适应放大（默认关＝对齐参考EA固定间隔）
+double AtrAdaptRef        = 8.0;           // 基准波动：H1 ATR=该值（价格）时用原始间隔/止盈
+double AtrAdaptMinMult    = 1.0;           // 最小倍数（波动小时不缩小，避免变成日内高频）
+double AtrAdaptMaxMult    = 3.5;           // 最大倍数（波动极端时封顶）
 // --- 逆势越深、间隔越宽：防止一根单边行情里「涨一下就加一笔大手数」，越加越套 ---
 
 input group "===== 止盈（默认整方向统一止盈线 / 可切逐单独立） ====="
 input double InitialTpPoints    = 100.0;         // 第1笔止盈点数
 input double DecreaseTpPoints   = 1.0;           // 每多一笔递减点数
 input double MinTpPoints        = 0.0;           // 止盈点数下限
-input bool   TpUseAtrAdapt      = false;         // 止盈随ATR放大（false=参考EA原版：100点递减不放大）
+bool   TpUseAtrAdapt      = false;         // 止盈随ATR放大（false=参考EA原版：100点递减不放大）
 input double TpMinProfitPoints  = 10.0;          // 保底：目标不低于「点差+该值」
 // v1.290 深套止盈压缩：15单后止盈目标主动压向保底，让止盈线贴近均价/现价（配合手数联动的摊平）
 input bool   EnableDeepTpCompressV1 = true;      // v1.290 深套止盈压缩总开关（关=退回v1.289的100-1×笔数递减）
@@ -156,35 +154,35 @@ input bool   StallFreeAllAdverseV4 = true;        // v1.265 震荡全放总闸�
 input int    GuardBlockAddScoreV2   = 4;          // v1.254 ≥该分拦逆势加仓（5→4更早；V2重置旧值5）
 input int    GuardBlockFirstScoreV2 = 5;          // v1.254 ≥该分连逆势首单也不开（6→5更早；V2重置旧值6）
 // v1.265：首单分数闸也不吃「震荡全放」，用户要正常双向网格 → 加独立开关默认关（V1后缀重置）。需要恢复早拦首单时改回 true。
-input bool   EnableFirstScoreBlockV1 = false;     // v1.265 首单5分闸总开关：默认关=不因分数拦首单（配合震荡全放）；true=恢复有单边意思就拦首单
+bool   EnableFirstScoreBlockV1 = false;     // v1.265 首单5分闸总开关：默认关=不因分数拦首单（配合震荡全放）；true=恢复有单边意思就拦首单
 input int    GuardStopAllScoreV4    = 8;           // v1.276 ≥该分双向停单(7→8:误报58%,抬高门槛少误停,真单边仍保;V4重置图表旧值7)
 // v1.265：用户要「只用大单预测拦逆势、正常双向网格」→ 关掉 3 分自动停侧（它会提前点亮按钮拦单，与全放冲突）。
 //   V2 后缀重置图表旧值 true→false；如需恢复旧的3分自动停侧，改回 true 即可。
-input bool   EnableAutoSideOffV2   = false;       // v1.265 3分自动停逆势侧：默认关=不提前拦（只认大单预测）。V2重置旧值true。
-input int    AutoSideOffScoreV1    = 3;           // v1.255 自动停侧触发分数（需方向明确 dir≠0）
-input int    AutoSideOffReleaseSecV1= 20;         // v1.255 分数/方向不达标持续该秒数 → 自动解除停侧（防抖）
+bool   EnableAutoSideOffV2   = false;       // v1.265 3分自动停逆势侧：默认关=不提前拦（只认大单预测）。V2重置旧值true。
+int    AutoSideOffScoreV1    = 3;           // v1.255 自动停侧触发分数（需方向明确 dir≠0）
+int    AutoSideOffReleaseSecV1= 20;         // v1.255 分数/方向不达标持续该秒数 → 自动解除停侧（防抖）
 // v1.257 统一逆势停侧：把所有逆势闸（分数/急停/判据/新闻）收敛成一个可见可操作的「停多单/停空单」按钮状态。
 //   按钮亮=该侧被逆势闸拦、灭=放行；点亮的按钮点击=强制解除并冷却 N 分钟。全部 V1 后缀重置图表旧值。
 input bool   EnableUniSideV1       = true;        // v1.257 统一逆势停侧总开关（所有逆势闸汇总驱动按钮；关=退回v1.256各自为政）
 input int    UniForceOpenMinV1     = 5;           // v1.257 点击「停X单」强制解除该侧逆势拦截的冷却分钟（期间该侧逆势闸全部让行）
 input bool   GuardFastStop        = true;        // 急停：不看总分，命中任一形态即双向停单
 input double GuardFastBodyAtr     = 0.35;        // 急停 B：连收平均实体 ≥ 该倍数×M15 ATR（过滤小碎步误报）
-input bool   GuardConflictStop    = false;       // 冲突急停：短周期一边倒但净分很低（多空打架）→ 双向停单；关=小单边不因此停单
-input int    GuardConflictMinFeat = 5;           // 冲突急停：单向判据数 ≥ 该值
-input int    GuardConflictMaxScore= 3;           // 冲突急停：净分 ≤ 该值
+bool   GuardConflictStop    = false;       // 冲突急停：短周期一边倒但净分很低（多空打架）→ 双向停单；关=小单边不因此停单
+int    GuardConflictMinFeat = 5;           // 冲突急停：单向判据数 ≥ 该值
+int    GuardConflictMaxScore= 3;           // 冲突急停：净分 ≤ 该值
 input int    GuardMaxRenew        = 18;          // 续期上限（每次 10 分钟），到顶强制解除，防止无限停
 input int    GuardStopAllMinutes  = 30;          // 停单保持分钟（分数一直高就自动续期）
 input double HaltRetraceAtr       = 1.0;         // 价格从停单期极值回撤该倍数 ATR → 视为单边结束，立即解除
 input int    HaltExitConfirmSec    = 120;         // 预测已无涨跌后，还需连续平静该秒数才退回震荡（0=立即放行）
 // --- 单边结束后的「补仓窗口」：停单期间逆势侧没加上，单边一结束就按当前手数继续补齐，不用等价格回到老间隔 ---
-input bool   EnableHaltCatchUp    = false;       // 单边解除后自动补仓（逆势侧）【已关闭：补仓功能暂时不用，改 true 即恢复】
-input int    CatchUpMinutes       = 30;          // 补仓窗口时长（分钟），过时不补
-input int    CatchUpMaxOrders     = 5;           // 每个窗口最多补几层（防止一口气打满）
-input double CatchUpLots           = 0.02;        // 补仓单固定手数（不跟阶梯爬升，避免顶部大手数）
-input int    CatchUpSpacingPoints = 60;          // 补仓间隔（点），远小于正常间隔；50 美分/手账户下 60 点≈0.6 美元
-input bool   CatchUpIgnoreScore   = false;       // 补仓窗口内忽略「分数停加仓」（默认关：补仓也守逆势禁令）
-input bool   CatchUpRespectGuard  = true;        // 补仓也遵守「逆势禁令」（推荐开；关掉回到老行为）
-input int    CatchUpCooldownMinutes = 60;        // 补仓窗口用完后冷却（分钟）：这段时间内不再补，回到正常间隔
+bool   EnableHaltCatchUp    = false;       // 单边解除后自动补仓（逆势侧）【已关闭：补仓功能暂时不用，改 true 即恢复】
+int    CatchUpMinutes       = 30;          // 补仓窗口时长（分钟），过时不补
+int    CatchUpMaxOrders     = 5;           // 每个窗口最多补几层（防止一口气打满）
+double CatchUpLots           = 0.02;        // 补仓单固定手数（不跟阶梯爬升，避免顶部大手数）
+int    CatchUpSpacingPoints = 60;          // 补仓间隔（点），远小于正常间隔；50 美分/手账户下 60 点≈0.6 美元
+bool   CatchUpIgnoreScore   = false;       // 补仓窗口内忽略「分数停加仓」（默认关：补仓也守逆势禁令）
+bool   CatchUpRespectGuard  = true;        // 补仓也遵守「逆势禁令」（推荐开；关掉回到老行为）
+int    CatchUpCooldownMinutes = 60;        // 补仓窗口用完后冷却（分钟）：这段时间内不再补，回到正常间隔
 // --- 手动补仓按钮：点一次补一笔，完全绕过行情拦截，只守硬上限（手数/笔数/保证金） ---
 // --- 顺势链：逆势被套 → 顺势方向铺一条「手数递减」的单链（按钮手动 / 自动两种启动方式） ---
 input int    TrendTpPoints         = 150;         // 顺势链每笔固定止盈点数（逐单独立挂TP；0=不挂）
@@ -207,18 +205,18 @@ input group "===== 今日已落袋（面板首行） ====="
 input int    TodayCutHour          = 7;            // 切日时刻（北京时间几点，默认7=DPrime 美区0点冬令时口径；夏令时改6）
 input double TodayPnlScaleV2       = 1.0;          // v1.210 今日倍率：实测成交单原始值已是美分，固定 1（改名强制刷新，旧 TodayPnlScale=100 作废，会把 468.41 放大成 46841）
 // --- 补仓智能门控：单边结束后不再「一解除就无脑补」，必须三关全过才真补 ---
-input bool   EnableCatchUpSmart   = true;        // 补仓智能门控（推荐开：避免单边一结束就盲目补仓）
-input double CatchUpGapAtr        = 0.6;         // 关1 真缺口：停单极值偏离逆势最后一笔 ≥该倍数×ATR（没跳过档位就不补）
-input double CatchUpRetraceAtr    = 0.25;        // 关2 真回撤：价格从极值回落/反弹 ≥该倍数×ATR（确认转向，不是中途停顿）
-input double CatchUpMinLossAtr    = 0.3;         // 关3 仍浮亏：逆势侧整体浮亏 ≥该倍数×ATR（已回本/浮盈就不补）
+bool   EnableCatchUpSmart   = true;        // 补仓智能门控（推荐开：避免单边一结束就盲目补仓）
+double CatchUpGapAtr        = 0.6;         // 关1 真缺口：停单极值偏离逆势最后一笔 ≥该倍数×ATR（没跳过档位就不补）
+double CatchUpRetraceAtr    = 0.25;        // 关2 真回撤：价格从极值回落/反弹 ≥该倍数×ATR（确认转向，不是中途停顿）
+double CatchUpMinLossAtr    = 0.3;         // 关3 仍浮亏：逆势侧整体浮亏 ≥该倍数×ATR（已回本/浮盈就不补）
 // --- 逆势硬锁：大单边升分到6（只停逆势那档）时，给逆势侧上一段时间硬锁，防判据抖动漏单 ---
-input int    AdverseLockMinutesV2   = 0;           // v1.266 逆势硬锁：默认0=彻底关闭(v1.265全放后这道闸2分微弱方向就锁逆势5分钟,导致没单边也停单;拦逆势只留大单预测+20笔硬顶)。设>0重新启用,V2重置图表旧值5
-input double AdverseLockScore     = 6.0;         // 触发硬锁的最低大单边分数（默认6；设7=只在双向停单档锁）
-input double AdverseLockReleaseScore = 4.0;      // 硬锁提前解锁：分数跌回该值以下且平静够秒数 → 提前解锁（默认4；0=不提前解，干等满时长）
-input int    AdverseLockReleaseSec = 60;         // 硬锁提前解锁：分数低于解锁线需持续平静的秒数（默认60）
-input int    AdverseLockMinHoldSec = 180;        // 最短锁定期：上锁后至少锁满这些秒才允许提前解锁（默认180=3分钟；0=不设最短期）
-input bool   AdverseLockRequireScore = false;    // 硬锁是否要求评分门槛（默认false=不看分数，方向明确+超11笔就锁；true=回到旧的≥6分门槛）
-input int    AdverseLockManualReleaseMin = 5;      // v1.222 面板「解锁硬锁」手动解除后的不重锁冷却分钟（默认5；解后该时段内不自动重锁，其他风控闸照常）
+int    AdverseLockMinutesV2   = 0;           // v1.266 逆势硬锁：默认0=彻底关闭(v1.265全放后这道闸2分微弱方向就锁逆势5分钟,导致没单边也停单;拦逆势只留大单预测+20笔硬顶)。设>0重新启用,V2重置图表旧值5
+double AdverseLockScore     = 6.0;         // 触发硬锁的最低大单边分数（默认6；设7=只在双向停单档锁）
+double AdverseLockReleaseScore = 4.0;      // 硬锁提前解锁：分数跌回该值以下且平静够秒数 → 提前解锁（默认4；0=不提前解，干等满时长）
+int    AdverseLockReleaseSec = 60;         // 硬锁提前解锁：分数低于解锁线需持续平静的秒数（默认60）
+int    AdverseLockMinHoldSec = 180;        // 最短锁定期：上锁后至少锁满这些秒才允许提前解锁（默认180=3分钟；0=不设最短期）
+bool   AdverseLockRequireScore = false;    // 硬锁是否要求评分门槛（默认false=不看分数，方向明确+超11笔就锁；true=回到旧的≥6分门槛）
+int    AdverseLockManualReleaseMin = 5;      // v1.222 面板「解锁硬锁」手动解除后的不重锁冷却分钟（默认5；解后该时段内不自动重锁，其他风控闸照常）
 input double AdxStrongLevel       = 30.0;        // 判据1：H1 ADX 强度
 input double DiSeparationMin      = 6.0;         // 判据1：H1 DI+/- 最小间距
 input double DeviationAtrMult     = 2.5;         // 判据2：偏离 H1 EMA55 的 ATR 倍数
@@ -265,13 +263,13 @@ input double TsmTrendMaxLotsV2    = 3.00;        // v1.268 S3顺势侧最大总�
 input int    TsmTrendMaxCount     = 10;          // S3：顺势侧最大持仓笔数（0=不限）
 
 input group "===== 逐单追踪止盈（动态止盈） ====="
-input bool   EnableDynTrailV1     = false;       // v1.284动态止盈总开关（默认关；false=彻底禁用，面板按钮点了也不生效；true=恢复旧行为需手动点按钮开）
-input double DynTpArmPercent      = 50.0;        // 浮盈达单笔止盈目标的该百分比后开始追踪（%）
-input double DynTpGiveBackPct     = 30.0;        // 从峰值回落该百分比即平掉这一笔（%）
-input int    DynTpStallSeconds    = 30;          // 峰值停滞该秒数未创新高即平掉这一笔
-input double DynTpMinMoney        = 0.0;         // 峰值浮盈金额不低于该值才落袋（美分，0=不限）
-input double GuardCloseLossPercent = 0.0;        // 逆势侧浮亏≥余额% 强平（0=只停不砍）
-input int    GuardLockMinutes     = 90;          // 强平后封锁该方向的分钟数
+bool   EnableDynTrailV1     = false;       // v1.284动态止盈总开关（默认关；false=彻底禁用，面板按钮点了也不生效；true=恢复旧行为需手动点按钮开）
+double DynTpArmPercent      = 50.0;        // 浮盈达单笔止盈目标的该百分比后开始追踪（%）
+double DynTpGiveBackPct     = 30.0;        // 从峰值回落该百分比即平掉这一笔（%）
+int    DynTpStallSeconds    = 30;          // 峰值停滞该秒数未创新高即平掉这一笔
+double DynTpMinMoney        = 0.0;         // 峰值浮盈金额不低于该值才落袋（美分，0=不限）
+double GuardCloseLossPercent = 0.0;        // 逆势侧浮亏≥余额% 强平（0=只停不砍）
+int    GuardLockMinutes     = 90;          // 强平后封锁该方向的分钟数
 input bool   LogTrendCsv          = true;        // 大单边特征写入 CSV（复盘研究用）
 input int    TrendCsvMinutes      = 5;           // CSV 采样间隔（分钟）
 input bool   RunTrendSelfCheck    = true;        // 挂载时用终端历史自检判据（只打印，不下单）
@@ -301,34 +299,31 @@ input int    TwBreakBars         = 12;          // ⑤ 突破最近 N 根 M5 高
 input int    TwLevel1Count       = 3;           // 一级预警：命中 ≥ 该数 → 禁逆势加仓
 input int    TwLevel2Count       = 4;           // 二级预警：命中 ≥ 该数 → 禁逆势首单+准备对冲
 
-input group "===== 逆势减仓（兜底，v1.246起默认关，可在参数里开回只减不加） ====="
-input bool   EnableTrimWorstV2     = false;       // v1.246 默认关：单侧浮亏 ≥ 余额该百分比 → 该侧只减不加（改名V2强制重置图表旧值true；要恢复只减不加在参数里开回来）
-input double TrimLossBalancePct   = 6.0;         // 触发线（余额百分比；按自己账户规模调）
-input bool   TrimAutoClose        = false;       // 是否自动平掉最差的一笔（默认关＝只拦加仓）
-input int    TrimEveryMinutes     = 20;          // 自动减仓间隔（分钟，仅 TrimAutoClose 生效）
-input int    TrimMaxPerDay        = 4;           // 每天最多自动减几笔
+bool   EnableTrimWorstV2     = false;       // v1.246 默认关：单侧浮亏 ≥ 余额该百分比 → 该侧只减不加（改名V2强制重置图表旧值true；要恢复只减不加在参数里开回来）
+double TrimLossBalancePct   = 6.0;         // 触发线（余额百分比；按自己账户规模调）
+bool   TrimAutoClose        = false;       // 是否自动平掉最差的一笔（默认关＝只拦加仓）
+int    TrimEveryMinutes     = 20;          // 自动减仓间隔（分钟，仅 TrimAutoClose 生效）
+int    TrimMaxPerDay        = 4;           // 每天最多自动减几笔
 // v1.214 超线解锁：让回调时能补仓摊平解套（原「只减不加」只看浮亏，无解锁口子）
-input bool   TrimReleaseOnReversal = true;       // 转向确认自动解锁：行情确认朝该侧转向（该侧由逆势变顺势）→ 放开该侧补仓；复用回调确认秒数 CtBanRevConfirmSec
-input int    TrimManualReleaseMin  = 30;         // 手动解锁持续分钟（面板「超线解锁」按钮，点一次解除该侧，到点自动恢复只减不加；0=按30分）
+bool   TrimReleaseOnReversal = true;       // 转向确认自动解锁：行情确认朝该侧转向（该侧由逆势变顺势）→ 放开该侧补仓；复用回调确认秒数 CtBanRevConfirmSec
+int    TrimManualReleaseMin  = 30;         // 手动解锁持续分钟（面板「超线解锁」按钮，点一次解除该侧，到点自动恢复只减不加；0=按30分）
 // v1.215 A+C 解锁加固：堵「小回调骗过转向确认→补仓→继续单边→亏损放大」
-input double TrimReleaseScoreGate  = 4.0;        // A 分数关：大单边评分须跌破该值才允许转向解锁（≥该值=单边没熄火，判假回调不解锁）
-input bool   TrimReleaseOneShot    = true;       // C 一次性：每轮转向确认只放行 1 笔补仓，下完立即重锁（关=回到多笔放行）
-input int    TrimFlatReopenMin     = 30;         // v1.215 超线侧减到0笔后重开冷却分钟（防砍光后下一tick立刻重开首单又套；0=不设冷却）
+double TrimReleaseScoreGate  = 4.0;        // A 分数关：大单边评分须跌破该值才允许转向解锁（≥该值=单边没熄火，判假回调不解锁）
+bool   TrimReleaseOneShot    = true;       // C 一次性：每轮转向确认只放行 1 笔补仓，下完立即重锁（关=回到多笔放行）
+int    TrimFlatReopenMin     = 30;         // v1.215 超线侧减到0笔后重开冷却分钟（防砍光后下一tick立刻重开首单又套；0=不设冷却）
 
-input group "===== v1.254 手数列表原样执行（关掉所有压手数的中间闸；单边靠判据拦逆势） ====="
-input bool   EnableLotBrakeV3      = false;        // v1.254 默认关：非单边严格按手数列表下，不再因"苗头"压0.02（改名V3重置旧值true；true=恢复旧刹车）
-input double BrakeTriggerLot       = 0.05;         // 触发刹车的手数门槛（欲开手数≥此值才检查）
-input double BrakeSmallLot         = 0.02;         // 刹车后压回的小档手数（用小档摊平，不爬大手数）
-input int    BrakeMinScore         = 4;            // 单边苗头分数门槛（0-10分；≥此分视为有单边苗头）
-input int    TrimReleaseQuotaV2    = 3;            // 超线解锁放行笔数（v1.215一次性1笔→3笔小档摊平后重锁；V2规避图表旧值）
+bool   EnableLotBrakeV3      = false;        // v1.254 默认关：非单边严格按手数列表下，不再因"苗头"压0.02（改名V3重置旧值true；true=恢复旧刹车）
+double BrakeTriggerLot       = 0.05;         // 触发刹车的手数门槛（欲开手数≥此值才检查）
+double BrakeSmallLot         = 0.02;         // 刹车后压回的小档手数（用小档摊平，不爬大手数）
+int    BrakeMinScore         = 4;            // 单边苗头分数门槛（0-10分；≥此分视为有单边苗头）
+int    TrimReleaseQuotaV2    = 3;            // 超线解锁放行笔数（v1.215一次性1笔→3笔小档摊平后重锁；V2规避图表旧值）
 
-input group "===== v1.254 网格深度闸已关（非单边按手数列表；单边靠判据拦逆势） ====="
-input bool   EnableGridDeepBrakeV2 = false;        // v1.254 默认关：非单边浮亏侧不再被封顶0.02，严格按列表爬（改名V2重置旧值true；true=恢复旧硬闸）
-input int    GridDeepBrakeCount    = 6;            // 第几笔起刹车（已有N笔持仓时，下一笔开始封顶）
-input double GridDeepBrakeMaxLot   = 0.02;         // 封顶手数（小档摊平，不爬0.05+大手数）
-input int    GridDeepMaxAddsV2     = 0;            // v1.252 暂停状态机：已撤销(0=不暂停)。改名V2强制重置图表旧值3
-input double GridDeepRecoveryPtsV2 = 200;          // v1.252 恢复距离（暂停已撤，此参数仅留档；改名V2重置）
-input int    GridDeepHardMaxV2     = 0;            // v1.252 笔数硬顶：已撤销(0=不启用)。改名V2强制重置图表旧值9
+bool   EnableGridDeepBrakeV2 = false;        // v1.254 默认关：非单边浮亏侧不再被封顶0.02，严格按列表爬（改名V2重置旧值true；true=恢复旧硬闸）
+int    GridDeepBrakeCount    = 6;            // 第几笔起刹车（已有N笔持仓时，下一笔开始封顶）
+double GridDeepBrakeMaxLot   = 0.02;         // 封顶手数（小档摊平，不爬0.05+大手数）
+int    GridDeepMaxAddsV2     = 0;            // v1.252 暂停状态机：已撤销(0=不暂停)。改名V2强制重置图表旧值3
+double GridDeepRecoveryPtsV2 = 200;          // v1.252 恢复距离（暂停已撤，此参数仅留档；改名V2重置）
+int    GridDeepHardMaxV2     = 0;            // v1.252 笔数硬顶：已撤销(0=不启用)。改名V2强制重置图表旧值9
 
 input group "===== v1.253 慢磨单边早判·提前提速（更早判出+保准；首单+加仓一起拦逆势侧） ====="
 input bool   EnableGrindEarlyV2         = true;    // 慢磨早判总开关（V2改名重置旧值；关=回到v1.252前判据）
@@ -338,90 +333,83 @@ input double GrindEarlyRetraceRatioV2   = 0.6;     // 途中最大逆行/净推�
 input int    GrindEarlyRunBarsV2        = 2;       // 连续同向收盘根数（3→2，更早；配合比例回撤保准）
 input double GrindEarlyReverseAtrV2     = 0.5;     // 最近一根反向实体>X ATR 则不判（防刚转向的假单边；0=不启用此保护）
 
-input group "===== v1.247 被套自动对冲（自动检测被套→自动开对冲解套） ====="
-input bool   AutoHedgeOnTrapV3      = false;         // v1.284被套自动对冲总开关（默认关；V3强制重置图表旧值true；关=不再自动开对冲解套）
-input double AutoHedgeTrapOnPct     = 3.0;           // v1.248 触发线：单侧浮亏≥余额该%→自动开对冲（由6%改3%；独立参数不复用逆势减仓线）
-input double AutoHedgeTrapOffPct    = 1.5;           // 关闭线：浮亏收窄到余额该%内→自动关该侧对冲（滞回，须小于触发线；由3%改1.5%）
-input int    AutoHedgeNoWinLogSec   = 60;            // 无盈利单可配对时的报警节流秒（防每tick刷屏；0=每次都报）
-input bool   AutoHedgeCrossSide      = true;          // v1.248 跨侧配对：同侧凑不成时用对侧盈利单配被套侧深套单（关=退回v1.247纯同侧）
+bool   AutoHedgeOnTrapV3      = false;         // v1.284被套自动对冲总开关（默认关；V3强制重置图表旧值true；关=不再自动开对冲解套）
+double AutoHedgeTrapOnPct     = 3.0;           // v1.248 触发线：单侧浮亏≥余额该%→自动开对冲（由6%改3%；独立参数不复用逆势减仓线）
+double AutoHedgeTrapOffPct    = 1.5;           // 关闭线：浮亏收窄到余额该%内→自动关该侧对冲（滞回，须小于触发线；由3%改1.5%）
+int    AutoHedgeNoWinLogSec   = 60;            // 无盈利单可配对时的报警节流秒（防每tick刷屏；0=每次都报）
+bool   AutoHedgeCrossSide      = true;          // v1.248 跨侧配对：同侧凑不成时用对侧盈利单配被套侧深套单（关=退回v1.247纯同侧）
 
-input group "===== 风控与节奏 ====="
-input double MaxSpreadPoints    = 0.0;           // 点差超过该值暂停开新单（0=不限；默认0＝对齐参考EA不设点差闸）
-input double MaxSpreadToTpRatio = 0.0;           // 点差 ≥ 止盈目标该比例 → 不开新单（0=不限；默认0＝对齐参考EA）
-input bool   EnableChaseGuard   = false;         // 追高保护：急冲末端不追同向首单（默认关＝对齐参考EA）
-input double ChaseBurstAtr      = 0.9;           // 近 FastBurstSec 秒同向推进 ≥ 该倍数 ATR → 不追
-input double MaxTotalLossMoney  = 0.0;           // 双向总浮亏达到该金额暂停开新单（0=关闭）
-input int    ReopenDelaySeconds = 0;             // 平仓后重开延迟秒数（0=立刻重开）
-input bool   EnableTimeFilter   = false;         // 启用交易时段
-input int    StartHour          = 0;             // 开始小时（服务器时间）
-input int    EndHour            = 23;            // 结束小时
+double MaxSpreadPoints    = 0.0;           // 点差超过该值暂停开新单（0=不限；默认0＝对齐参考EA不设点差闸）
+double MaxSpreadToTpRatio = 0.0;           // 点差 ≥ 止盈目标该比例 → 不开新单（0=不限；默认0＝对齐参考EA）
+bool   EnableChaseGuard   = false;         // 追高保护：急冲末端不追同向首单（默认关＝对齐参考EA）
+double ChaseBurstAtr      = 0.9;           // 近 FastBurstSec 秒同向推进 ≥ 该倍数 ATR → 不追
+double MaxTotalLossMoney  = 0.0;           // 双向总浮亏达到该金额暂停开新单（0=关闭）
+int    ReopenDelaySeconds = 0;             // 平仓后重开延迟秒数（0=立刻重开）
+bool   EnableTimeFilter   = false;         // 启用交易时段
+int    StartHour          = 0;             // 开始小时（服务器时间）
+int    EndHour            = 23;            // 结束小时
 
-input group "===== v1.267 组合止损栈（统一风控·全基于净值equity） ====="
-input bool   EnableComboGuardV2     = false;       // v1.285组合止损总开关（默认关；V2强制重置图表旧值true；关=5层止损栈全停,单侧回撤10%+日熔断18%均不砍仓不封锁）
+bool   EnableComboGuardV2     = false;       // v1.285组合止损总开关（默认关；V2强制重置图表旧值true；关=5层止损栈全停,单侧回撤10%+日熔断18%均不砍仓不封锁）
 // --- 第1层 ATR动态调节：波动大放宽回撤线、波动小收紧，钳制在倍率区间 ---
-input bool   ComboAtrAdaptV2        = false;       // v1.271关掉ATR动态止损：回撤线固定不再随ATR缩放（V2重置图表旧值true；想恢复设true）
-input double ComboAtrRefV1          = 8.0;         // 基准H1 ATR（价格）：当前ATR/基准=调节倍数
-input double ComboAtrMinMultV1      = 0.7;         // 调节倍数下限（波动小也别收太紧）
-input double ComboAtrMaxMultV1      = 2.0;         // 调节倍数上限（波动大最多放宽到2倍）
+bool   ComboAtrAdaptV2        = false;       // v1.271关掉ATR动态止损：回撤线固定不再随ATR缩放（V2重置图表旧值true；想恢复设true）
+double ComboAtrRefV1          = 8.0;         // 基准H1 ATR（价格）：当前ATR/基准=调节倍数
+double ComboAtrMinMultV1      = 0.7;         // 调节倍数下限（波动小也别收太紧）
+double ComboAtrMaxMultV1      = 2.0;         // 调节倍数上限（波动大最多放宽到2倍）
 // --- 第2层 单侧回撤保护：某侧浮亏达净值该% → 平该侧+封锁 ---
-input bool   ComboSideGuardV1       = true;        // 单侧回撤保护开关
-input double ComboSidePctV2         = 10.0;        // v1.268 单侧浮亏回撤线（净值%）：3手满仓约金价逆向$33触发，单次认赔$100（V2重置图表旧值3%）
-input int    ComboSideLockMinV1     = 90;          // 平该侧后封锁分钟（防立刻重开又套）
+bool   ComboSideGuardV1       = true;        // 单侧回撤保护开关
+double ComboSidePctV2         = 10.0;        // v1.268 单侧浮亏回撤线（净值%）：3手满仓约金价逆向$33触发，单次认赔$100（V2重置图表旧值3%）
+int    ComboSideLockMinV1     = 90;          // 平该侧后封锁分钟（防立刻重开又套）
 // --- 第3层 趋势反转止损：权威方向明确+分数达标且持续确认 → 砍逆势侧 ---
-input bool   ComboRevGuardV2        = false;       // 趋势反转止损开关（v1.273 关闭：权威分数判据滞后、回测砍完就反弹，兜底交给单侧回撤10%+日熔断18%两条浮亏硬线）
-input int    ComboRevScoreV1        = 5;           // 触发最低大单边分数（5=只停逆势档；6=更强确认）
-input int    ComboRevConfirmSecV1   = 120;         // 方向+分数需持续确认秒数（防判据抖动误砍；0=立即）
-input int    ComboRevLockMinV1      = 90;          // 反转砍仓后封锁该侧分钟
+bool   ComboRevGuardV2        = false;       // 趋势反转止损开关（v1.273 关闭：权威分数判据滞后、回测砍完就反弹，兜底交给单侧回撤10%+日熔断18%两条浮亏硬线）
+int    ComboRevScoreV1        = 5;           // 触发最低大单边分数（5=只停逆势档；6=更强确认）
+int    ComboRevConfirmSecV1   = 120;         // 方向+分数需持续确认秒数（防判据抖动误砍；0=立即）
+int    ComboRevLockMinV1      = 90;          // 反转砍仓后封锁该侧分钟
 // --- 第4层 波动率异常：短期ATR骤增 → 只禁开新仓，已有持仓不动 ---
-input bool   ComboVolGuardV2        = false;       // 波动率异常禁开仓开关（v1.272 关闭：极端波动照常开仓，兜底交给单侧回撤/趋势反转/日熔断）
-input double ComboVolRatioV1        = 2.5;         // M15 ATR(5)/ATR(20) ≥该倍数判异常（用户原提3倍，收紧到2.5早一步）
-input int    ComboVolPauseMinV1     = 30;          // 异常后禁开新仓分钟（只拦开仓，不砍仓）
+bool   ComboVolGuardV2        = false;       // 波动率异常禁开仓开关（v1.272 关闭：极端波动照常开仓，兜底交给单侧回撤/趋势反转/日熔断）
+double ComboVolRatioV1        = 2.5;         // M15 ATR(5)/ATR(20) ≥该倍数判异常（用户原提3倍，收紧到2.5早一步）
+int    ComboVolPauseMinV1     = 30;          // 异常后禁开新仓分钟（只拦开仓，不砍仓）
 // --- 第5层 日熔断：当日净亏损达净值该% → 全平+当日停开，次日切日自动重置 ---
-input bool   ComboDayGuardV1        = true;        // 日熔断开关
-input double ComboDayLossPctV2      = 18.0;        // v1.268 当日净亏损熔断线（净值%）：3手满仓约金价逆向$60触发，单次认赔$180（V2重置图表旧值6%）
+bool   ComboDayGuardV1        = true;        // 日熔断开关
+double ComboDayLossPctV2      = 18.0;        // v1.268 当日净亏损熔断线（净值%）：3手满仓约金价逆向$60触发，单次认赔$180（V2重置图表旧值6%）
 
-input group "===== v1.268 动态上限（顺势恒基准 / 逆势随权威分数收紧） ====="
-input bool   EnableDynCapV2         = false;       // v1.288取消动态手数上限：false=V2重置图表旧值true；两侧上限恒MaxLotsPerSideV4=100手，逆势侧不再被压0.5/1.5手
-input double DynCapMidLotsV1        = 1.50;        // 逆势侧：分数3~4时上限压到该手数
-input double DynCapStrongLotsV1     = 0.50;        // 逆势侧：分数≥5时上限压到该手数
-input int    DynCapScoreMidV1       = 3;           // 中档起始分数（与自动停侧同判据）
-input int    DynCapScoreStrongV1    = 5;           // 强档起始分数（与趋势反转止损同判据）
-input int    DynCapRelaxSecV1       = 30;          // 分数<中档持续该秒数才恢复基准上限（防抖）
-input bool   DynCapCalmReleaseV1    = true;        // 横盘放行期(权威方向=0)直接恢复基准上限
+bool   EnableDynCapV2         = false;       // v1.288取消动态手数上限：false=V2重置图表旧值true；两侧上限恒MaxLotsPerSideV4=100手，逆势侧不再被压0.5/1.5手
+double DynCapMidLotsV1        = 1.50;        // 逆势侧：分数3~4时上限压到该手数
+double DynCapStrongLotsV1     = 0.50;        // 逆势侧：分数≥5时上限压到该手数
+int    DynCapScoreMidV1       = 3;           // 中档起始分数（与自动停侧同判据）
+int    DynCapScoreStrongV1    = 5;           // 强档起始分数（与趋势反转止损同判据）
+int    DynCapRelaxSecV1       = 30;          // 分数<中档持续该秒数才恢复基准上限（防抖）
+bool   DynCapCalmReleaseV1    = true;        // 横盘放行期(权威方向=0)直接恢复基准上限
 
-input group "===== v1.269 逆势侧动态间隔（复用v1.268档位，顺势侧不变） ====="
-input bool   EnableAdverseGapV1     = true;        // 逆势侧动态间隔总开关（V1重置图表旧值；关=退回固定100/150点）
-input double AdvGapMidMultV1        = 1.5;         // 逆势侧中档(分数3~4)间隔倍率：100/150→150/225点
-input double AdvGapStrongMultV1     = 2.0;         // 逆势侧强档(分数≥5)间隔倍率：100/150→200/300点
+bool   EnableAdverseGapV1     = true;        // 逆势侧动态间隔总开关（V1重置图表旧值；关=退回固定100/150点）
+double AdvGapMidMultV1        = 1.5;         // 逆势侧中档(分数3~4)间隔倍率：100/150→150/225点
+double AdvGapStrongMultV1     = 2.0;         // 逆势侧强档(分数≥5)间隔倍率：100/150→200/300点
 
-input group "===== v1.270 动态网格间隔（照抄提案完整系统；美元×100→点） ====="
-input bool   EnableDynamicGridV1    = true;        // 动态网格总开关（V1重置；关=退回v1.269固定100/150+逆势倍率）
-input int    ATRPeriodV1            = 14;          // ATR周期（提案=14；复用H1 ATR句柄时以句柄周期为准）
-input double GridBaseMultiplierV1   = 0.8;         // 基础间隔系数K：GridBase=ATR×K（美元，再×100→点）
-input double GridMinV1              = 2.0;         // 网格最小间隔（美元，提案=2.0）
-input double GridMaxV1              = 15.0;        // 网格最大间隔（美元，提案=15.0）
-input double ADX_RangeV2            = 28.0;        // v1.280重标定:ADX<28=震荡(黄金H1 ADX普遍30~48,旧18档永远摸不到),间隔100点
-input double ADX_WeakV2             = 33.0;        // 28~33弱趋势:间隔150点
-input double ADX_MediumV2           = 40.0;        // 33~40中等:间隔350点
-input double ADX_StrongV2           = 52.0;        // 40~52强趋势:800点 / ≥52极强:1500点(黄金p75=47,p90=60)
-input double ConsecutiveFactor2V1   = 1.2;         // 10分钟内连加2次→下期间隔×1.2
-input double ConsecutiveFactor3V1   = 1.5;         // 10分钟内连加3次→下期间隔×1.5（≥4次暂停该侧）
-input int    ConsecutiveWindowSecV1 = 600;         // 连续加仓统计窗口（秒，提案=10分钟）
-input bool   EnableVolProtectionV1  = true;        // 波动率异常保护（ATR/ATR_MA分级）
-input bool   EnableTrendProtectV1   = true;        // 极端趋势暂停逆势加仓（复用v1.267封锁出口）
-input bool   EnableSmoothRecoveryV1 = true;        // 平滑恢复：GridNew=Old+α×(Target-Old)
-input double GridSmoothAlphaV1      = 0.2;         // 平滑系数α（提案建议0.1~0.3）
-input bool   UseRsiAndEmaV1         = true;        // RSI14动能辅助+EMA20/60方向确认（提案开发要求3/4）
+bool   EnableDynamicGridV1    = true;        // 动态网格总开关（V1重置；关=退回v1.269固定100/150+逆势倍率）
+int    ATRPeriodV1            = 14;          // ATR周期（提案=14；复用H1 ATR句柄时以句柄周期为准）
+double GridBaseMultiplierV1   = 0.8;         // 基础间隔系数K：GridBase=ATR×K（美元，再×100→点）
+double GridMinV1              = 2.0;         // 网格最小间隔（美元，提案=2.0）
+double GridMaxV1              = 15.0;        // 网格最大间隔（美元，提案=15.0）
+double ADX_RangeV2            = 28.0;        // v1.280重标定:ADX<28=震荡(黄金H1 ADX普遍30~48,旧18档永远摸不到),间隔100点
+double ADX_WeakV2             = 33.0;        // 28~33弱趋势:间隔150点
+double ADX_MediumV2           = 40.0;        // 33~40中等:间隔350点
+double ADX_StrongV2           = 52.0;        // 40~52强趋势:800点 / ≥52极强:1500点(黄金p75=47,p90=60)
+double ConsecutiveFactor2V1   = 1.2;         // 10分钟内连加2次→下期间隔×1.2
+double ConsecutiveFactor3V1   = 1.5;         // 10分钟内连加3次→下期间隔×1.5（≥4次暂停该侧）
+int    ConsecutiveWindowSecV1 = 600;         // 连续加仓统计窗口（秒，提案=10分钟）
+bool   EnableVolProtectionV1  = true;        // 波动率异常保护（ATR/ATR_MA分级）
+bool   EnableTrendProtectV1   = true;        // 极端趋势暂停逆势加仓（复用v1.267封锁出口）
+bool   EnableSmoothRecoveryV1 = true;        // 平滑恢复：GridNew=Old+α×(Target-Old)
+double GridSmoothAlphaV1      = 0.2;         // 平滑系数α（提案建议0.1~0.3）
+bool   UseRsiAndEmaV1         = true;        // RSI14动能辅助+EMA20/60方向确认（提案开发要求3/4）
 
-input group "===== v1.278 ADX分档间隔（真动态100~1500点，替代ATR绝对基准） ====="
-input bool   EnableAdxGapV1         = true;        // v1.278 ADX分档直给点数间隔总开关（关=退回v1.270 ATR绝对基准旧公式）
-input double AdxGapRangePtsV1       = 100.0;       // ADX<18 震荡：间隔点数（密铺多落袋）
-input double AdxGapWeakPtsV1        = 150.0;       // ADX 18~23：间隔点数
-input double AdxGapMidPtsV1         = 350.0;       // ADX 23~30：间隔点数
-input double AdxGapStrongPtsV1      = 800.0;       // ADX 30~40：间隔点数
-input double AdxGapExtremePtsV1     = 1500.0;      // ADX>=40 极强趋势：间隔点数（封顶保护）
-input double AdxGapAdverseMultV1    = 1.3;         // 逆势侧间隔倍率（逆势更保守）
-input bool   AdxGapWidenInstantV1   = true;        // 放宽立即生效（安全配套；关=退回旧平滑滞后，裸奔模式危险）
+bool   EnableAdxGapV1         = true;        // v1.278 ADX分档直给点数间隔总开关（关=退回v1.270 ATR绝对基准旧公式）
+double AdxGapRangePtsV1       = 100.0;       // ADX<18 震荡：间隔点数（密铺多落袋）
+double AdxGapWeakPtsV1        = 150.0;       // ADX 18~23：间隔点数
+double AdxGapMidPtsV1         = 350.0;       // ADX 23~30：间隔点数
+double AdxGapStrongPtsV1      = 800.0;       // ADX 30~40：间隔点数
+double AdxGapExtremePtsV1     = 1500.0;      // ADX>=40 极强趋势：间隔点数（封顶保护）
+double AdxGapAdverseMultV1    = 1.3;         // 逆势侧间隔倍率（逆势更保守）
+bool   AdxGapWidenInstantV1   = true;        // 放宽立即生效（安全配套；关=退回旧平滑滞后，裸奔模式危险）
 
 input group "===== v1.281 单数阶梯间隔（纯按持仓笔数，完全不读行情） ====="
 input bool   EnableCountGapV1       = true;        // v1.281总开关（V1重置图表旧值；true=间隔纯按笔数分档；false=退回v1.280 ADX五档动态）
@@ -474,7 +462,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.310"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.311"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -7954,6 +7942,7 @@ int OnInit()
 
    PrintFormat("=== 黄金网格 Pro " EA_VER " 启动 ===  品种=%s 点值=%.5f 手数档=%d",
                _Symbol, _Point, ArraySize(g_lots));
+   Print("参数整理v1.311：143个废弃/备用参数已从面板隐藏(代码与默认值保留、行为不变)；诊断CSV自检与当前生效参数保留");
    // 实际下单序列：首单固定 InitialLots，之后逐笔吃阶梯 → 启动时打前 14 笔方便肉眼核对
    string ladd = "";
    for(int k = 1; k <= 14; k++)

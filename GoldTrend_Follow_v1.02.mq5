@@ -703,13 +703,22 @@ void DrawTpGuide(const int side, const string name, const color clr, const strin
 
    int    secs = PeriodSeconds(PERIOD_CURRENT);
    if(secs <= 0) secs = 60;
-   double px[];
-   datetime t_right = 0, t_left = 0;
-   int sub = 0;
-   datetime b0 = iTime(_Symbol, PERIOD_CURRENT, 0);
-   if(b0 <= 0) b0 = TimeCurrent();
-   t_right = b0 + (datetime)((long)3 * secs);
-   t_left  = b0 - (datetime)((long)40 * secs);
+   // 与主线同法：用屏幕可见区域坐标换算时间，确保线一定画在当前可见图表上
+   int      sub = 0;
+   double   ppx = 0.0;
+   int      lx  = (int)ChartGetInteger(0, CHART_WIDTH_IN_PIXELS);
+   int      rx  = lx;
+   datetime t_left = 0, t_right = 0;
+   if(lx <= 0) lx = 800;
+   if(!ChartXYToTimePrice(0, (int)(lx * 0.15), 6, sub, t_left, ppx) || t_left <= 0)
+   {
+      datetime b0 = iTime(_Symbol, PERIOD_CURRENT, 0);
+      if(b0 <= 0) b0 = TimeCurrent();
+      t_left = b0 - (datetime)((long)40 * secs);
+   }
+   if(!ChartXYToTimePrice(0, (int)(lx * 0.92), 6, sub, t_right, ppx) || t_right <= 0)
+      t_right = t_left + (datetime)((long)3 * secs);
+   if(t_right <= t_left) t_right = t_left + (datetime)((long)3 * secs);
 
    if(ObjectFind(0, name) >= 0 && ObjectGetInteger(0, name, OBJPROP_TYPE) != OBJ_TREND)
       ObjectDelete(0, name);
@@ -740,7 +749,7 @@ void UpdateTpGuideLines()
       ObjectDelete(0, "TF_TP_SELL");
       return;
    }
-   DrawTpGuide(SIDE_BUY,  "TF_TP_BUY",  CLR_UP,   StringFormat("多单止盈指引 %.2f", 0.0));
+   DrawTpGuide(SIDE_BUY,  "TF_TP_BUY",  CLR_UP,   "多单止盈指引");
    DrawTpGuide(SIDE_SELL, "TF_TP_SELL", CLR_DOWN, "空单止盈指引");
 }
 
@@ -796,24 +805,18 @@ void PanelUpdate()
       return;
    }
 
-   const int W = 430;
-   const int H = 236;
+   const int W = 560;
+   const int H = 280;
    const int px = PanelX, py = PanelY;
    UI_Rect("TF_BG", px, py, W, H, CLR_BG);
 
-   int dir = 0;
-   int sc  = TrendScore(dir);
-   string dirTxt = (dir > 0 ? "上涨(多顺势)" : (dir < 0 ? "下跌(空顺势)" : "未明"));
+   string t[9];
+   color  c[9];
+   int    f[9];
+   bool   sp[9];
 
-   string t[10];
-   color  c[10];
-   int    f[10];
-   bool   sp[10];
-
-   t[0] = "=== 顺势追击 v1.02 · 双向保底 ===";  c[0] = CLR_TITLE; f[0] = 11; sp[0] = false;
+   t[0] = "=== 顺势追击 v1.02 · 双向保底 ===";  c[0] = CLR_TITLE; f[0] = 14; sp[0] = false;
    t[1] = "";  c[1] = CLR_LINE; f[1] = 1; sp[1] = true;
-   t[2] = StringFormat("趋势  分数 %d/10   方向 %s   净分%+.0f", sc, dirTxt, g_score100);
-   c[2] = (sc >= 8 ? CLR_UP : CLR_TEXT); f[2] = 10; sp[2] = false;
 
    int cb = SideCount(SIDE_BUY), cs = SideCount(SIDE_SELL);
    double lb = SideLots(SIDE_BUY), ls = SideLots(SIDE_SELL);
@@ -822,32 +825,30 @@ void PanelUpdate()
    string stopB = (g_stopped_side[SIDE_BUY]  > 0 ? " [停开中]" : "");
    string stopS = (g_stopped_side[SIDE_SELL] > 0 ? " [停开中]" : "");
 
-   t[3] = "";  c[3] = CLR_LINE; f[3] = 1; sp[3] = true;
-   t[4] = StringFormat("多   %d笔 %.2f手  浮盈%+.2f  锚点%.*f  顺行%.0f/%.0f点%s",
-                       cb, lb, pb, _Digits, g_anchor[SIDE_BUY], fb, GapForCount(cb), stopB);
-   c[4] = CLR_UP; f[4] = 9; sp[4] = false;
-   t[5] = StringFormat("空   %d笔 %.2f手  浮盈%+.2f  锚点%.*f  顺行%.0f/%.0f点%s",
-                       cs, ls, ps, _Digits, g_anchor[SIDE_SELL], fs, GapForCount(cs), stopS);
-   c[5] = CLR_DOWN; f[5] = 9; sp[5] = false;
+   t[2] = StringFormat("多  %d笔 %.2f手  浮盈%+.2f 美分", cb, lb, pb);
+   c[2] = CLR_UP; f[2] = 13; sp[2] = false;
+   t[3] = StringFormat("     锚点%.*f  顺行%.0f/%.0f点%s", _Digits, g_anchor[SIDE_BUY], fb, GapForCount(cb), stopB);
+   c[3] = CLR_UP; f[3] = 11; sp[3] = false;
+   t[4] = StringFormat("空  %d笔 %.2f手  浮盈%+.2f 美分", cs, ls, ps);
+   c[4] = CLR_DOWN; f[4] = 13; sp[4] = false;
+   t[5] = StringFormat("     锚点%.*f  顺行%.0f/%.0f点%s", _Digits, g_anchor[SIDE_SELL], fs, GapForCount(cs), stopS);
+   c[5] = CLR_DOWN; f[5] = 11; sp[5] = false;
 
    t[6] = "";  c[6] = CLR_LINE; f[6] = 1; sp[6] = true;
    double avgB = SideAvgPrice(SIDE_BUY), avgS = SideAvgPrice(SIDE_SELL);
    string tpB = (cb > 0 && lb > 0) ? StringFormat("%.*f", _Digits, avgB + TargetProfitCentsV3 / 100.0 / lb) : "--";
    string tpS = (cs > 0 && ls > 0) ? StringFormat("%.*f", _Digits, avgS - TargetProfitCentsV3 / 100.0 / ls) : "--";
-   t[7] = StringFormat("止盈 固定%.0f美分  多线%s  空线%s", TargetProfitCentsV3, tpB, tpS);
-   c[7] = CLR_TEXT; f[7] = 9; sp[7] = false;
-   t[8] = StringFormat("单边闸≥%d分平逆势(平后停开%ds/分数<%g恢复)  间隔%.0f/%.0f/%.0f点",
-                       (int)OneSideStopScore, OneSideCoolSec, OneSideResumeScore, Gap1Pts, Gap2Pts, Gap3Pts);
-   c[8] = CLR_DIM; f[8] = 8; sp[8] = false;
+   t[7] = StringFormat("止盈%.0f美分  多线%s  空线%s", TargetProfitCentsV3, tpB, tpS);
+   c[7] = CLR_TEXT; f[7] = 11; sp[7] = false;
 
    double todayPnl = TodayRealizedPnL();
    int    ti = (int)MathFloor(MathAbs(todayPnl) + 0.5);
    string todayTxt = (todayPnl < 0 ? "-" : "+") + IntegerToString(ti) + " 美分";
-   t[9] = "今日已落袋 " + todayTxt + "   (北京" + IntegerToString(TodayCutHour) + "点切日,含手续费/库存费)";
-   c[9] = (todayPnl < 0 ? CLR_UP : CLR_TEXT); f[9] = 9; sp[9] = false;
+   t[8] = "今日已落袋 " + todayTxt + "   (北京" + IntegerToString(TodayCutHour) + "点切日,含手续费/库存费)";
+   c[8] = (todayPnl < 0 ? CLR_UP : CLR_TEXT); f[8] = 11; sp[8] = false;
 
    int cy = py + 8;
-   for(int i = 0; i < 10; i++)
+   for(int i = 0; i < 9; i++)
    {
       if(sp[i])
       {
@@ -859,7 +860,7 @@ void PanelUpdate()
       {
          UI_Label("TF_R" + IntegerToString(i), px + 10, cy, t[i], c[i], f[i]);
          ObjectDelete(0, "TF_SP" + IntegerToString(i));
-         cy += (i == 0 ? 24 : 22);
+         cy += (i == 0 ? 32 : 28);
       }
    }
 }

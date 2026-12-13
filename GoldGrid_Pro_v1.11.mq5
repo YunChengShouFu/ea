@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.313"
-#property description "v1.313取消全部下单上限(手数封顶0不封顶/笔数上限1000000实质无限/单笔0不限,38档阶梯一路下到1.0手,只剩保证金约束+7分禁逆势+8分大行情止损)+v1.312面板对齐真实闸+v1.311隐藏143废弃参数+v1.310大行情止损+v1.308撤销固定手数与前后段+v1.303分数硬闸7分+v1.285止损全关+v1.282篮子止盈+v1.277裸奔"
+#property version   "1.314"
+#property description "v1.314预测单边三刀加深(一解实时升分封顶6→8并新增强实时直达8分止损档RtBoostStopAtrV1/二权重重配大周期30→25中周期30→25推进突破25→40波动15→10/三新增M5前兆判据现价偏离M5 EMA21达阈值即预警,均换后缀防图表旧值)+v1.313取消全部下单上限+v1.312面板对齐真实闸+v1.311隐藏143废弃参数+v1.310大行情止损+v1.303分数硬闸7分+v1.282篮子止盈+v1.277裸奔"
 
 #include <Trade\Trade.mqh>
 
@@ -23,12 +23,18 @@ input int    L2MaxCount          = 0;            // 第二层：单边笔数上�
 // v1.201：二层独立的 M5 动量预测(L2UseHaltDir/L2DirBars/L2DirDispAtr)已删除——二层改走一层全套趋势闸
 input double L2GapPoints         = 100.0;        // 第二层：固定加仓间隔（点）
 input int    FastStopMinScoreV2    = 30;           // M15直冲急停：最低总分 0-100（30=3/10；v1.244由50降30=快线早一档M15放行；0=不校验；加V2强制刷新图表旧值）
-// --- 实时强信号升分：收盘判据滞后时，把回撤转向/慢趋势/秒级急冲/实时直冲的幅度折算进大单边评分 ---
-// 只升分数不动方向，封顶 RealtimeBoostCap 分（默认6；v1.218 起停单线恢复7，升到6只停逆势侧、不双向停）
+// --- 实时强信号升分：收盘判据滞后时，把回撤转向/慢趋势/秒级急冲/实时直冲/M5前兆的幅度折算进大单边评分 ---
+// v1.314 第一刀：解实时封顶 6→8 + 新增强实时直达 8 分止损档。
+//   关键：原来升分档位最高只有 6（RtBoostFirstAtr），封顶改 8 也够不到 8 分止损线，
+//   故必须新增 RtBoostStopAtrV1 档直接给 8 分，才能秒级触发大行情全平、不再等收盘 K 线。
 input bool   EnableRealtimeBoost  = true;         // 实时强信号升分（默认开）：强行情不再只判 2-3 分
-input int    RealtimeBoostCap     = 6;            // 升分封顶（≤6 只停逆势侧；7 会触发双向停，别轻易改）
+input int    RealtimeBoostCapV2   = 8;            // v1.314 升分封顶6→8（换后缀V2强制刷新图表旧值6）；需配合RtBoostStopAtrV1才有8分档
 input double RtBoostAddAtr        = 2.0;          // 实时强度≥该×ATR → 至少 5 分（停逆势加仓）
 input double RtBoostFirstAtr      = 3.0;          // 实时强度≥该×ATR → 至少 6 分（停逆势首单+加仓）
+input double RtBoostStopAtrV1     = 4.0;          // v1.314 实时强度≥该×ATR → 至少 8 分（直达大行情全平止损线；越小平仓越快、震荡误报越多）
+// v1.314 第三刀：M5 前兆判据——现价偏离已收盘 M5 EMA21 达阈值即预警，比 H4/H1/M15 收盘判据早
+input bool   EnableM5FrontV1      = true;         // v1.314 M5前兆判据开关（默认开；关=退回旧评分结构）
+input double M5FrontAtrMultV1     = 2.0;          // v1.314 M5前兆门槛：现价偏离M5 EMA21≥该×M5 ATR（越小越早、过小震荡误报）
 // v1.261 短周期方向翻转：修「H4背景把权威方向锁死在涨、但M15持续净跌→多单当顺势加到满仓」。
 //   用已收盘 M15 的累计净推进+路径效率+确认秒数，直接翻权威方向（早、且不依赖 g_slow_dir 的30秒时序）。
 input bool   EnableShortFlipV1    = true;         // v1.261 短周期方向翻转总开关（关=退回旧方向裁决；V1重置图表旧值）
@@ -135,16 +141,16 @@ input bool   StopAllOnBigTrendV2  = false;       // v1.277 认出大单边不再
 // v1.303 分数独立硬闸：用户要在裸奔框架下单独加一道「分数≥7就禁逆势」保护（阈值由6上调到7）。
 //   不走 WideStallFree 震荡全放总闸——分数到线直接拦逆势侧首单+加仓；分数<7维持裸奔全放。
 //   面板「停X单·放」强制放行期(UniForceActive)让行，尊重手动干预；顺势侧不受影响。
-//   v1.303 关键：实时升分封顶RealtimeBoostCap=6，永远到不了7 → 7分闸只在收盘判据(ComputeFeatures)本身算出≥7时才拦，
-//                 即H4/H1/M15确认的强单边才触发，比旧6分更稳、不易被秒级急冲误触发。参数换V2后缀刷新图表旧值6。
+//   v1.303原设计：实时升分封顶6，7分只由收盘判据算出；v1.314解封顶到8+新增8分升分档后，
+//                 强实时信号(≥4×ATR)也能升到7/8提前触发本闸与大行情止损，不再等H4/H1/M15收盘。参数V2后缀刷新图表旧值。
 input bool   EnableScoreBlockV2    = true;        // v1.303 分数独立硬闸总开关（开=分数≥7拦逆势首单+加仓，绕过裸奔总闸；关=维持完全裸奔；V2刷新图表旧值）
-input double ScoreBlockPtsV2       = 7.0;         // v1.303 硬闸触发分数（0-10，默认7；升分封顶6到不了7，须收盘判据本身≥7才拦；V2刷新图表旧值6）
+input double ScoreBlockPtsV2       = 7.0;         // v1.303 硬闸触发分数（0-10，默认7；v1.314实时升分封顶解到8后强实时信号也能到7拦逆势；V2刷新图表旧值6）
 // v1.310 大行情止损：用户"增加止损，遇到大行情平仓止损，暂停开单"（讨论后选：分数判据触发 + 多空全平 + 当日停开）。
 //   独立于裸奔总闸 WideStallFree——分数达线且持续确认即触发，不受震荡放行短路；方向未明确(横盘dir=0)不触发。
 //   触发后多空两侧全平 + 停开到当日切日（北京时间 TodayCutHour），次日切日自动恢复；
 //   「停X单·放」强制放行按钮不能解除本止损（硬风控，防一键绕过）。
 input bool   EnableBigTrendStopV1   = true;        // v1.310 大行情止损总开关（开=分数≥阈值持续确认→多空全平+当日停开；关=无止损维持裸奔）
-input double BigTrendStopScoreV1    = 8.0;         // v1.310 触发分数（0-10，默认8=收盘判据确认的强单边；实时升分封顶6到不了8；v1.303的7分闸只拦逆势、本闸8分才全平）
+input double BigTrendStopScoreV1    = 8.0;         // v1.310 触发分数（0-10，默认8=强单边；v1.314起强实时≥4×ATR也能升到8直触发本闸，不必等收盘判据；v1.303的7分闸只拦逆势、本闸8分才全平）
 input int    BigTrendStopSecV1      = 60;          // v1.310 分数持续确认秒数（防抖，默认60秒；0=立即触发）
 // v1.265：用户改口径「放宽趋势节奏、只用大单预测预判单边、其他趋势不拦逆势、为了正常双向网格」
 //   → 恢复 v1.236「震荡全放」：只要大单预测(HaltActive)没触发，所有逆势闸一律放行，多空都按手数列表下。
@@ -462,7 +468,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.313"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.314"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -486,7 +492,8 @@ int      g_h_atr_fast = INVALID_HANDLE;
 int      g_h_atr_slow = INVALID_HANDLE;
 int      g_h_atr_h4  = INVALID_HANDLE;
 int      g_h_atr_m15 = INVALID_HANDLE;
-int      g_h_ema21_m5 = INVALID_HANDLE;   // M5 EMA21（预警器信号④）
+int      g_h_ema21_m5 = INVALID_HANDLE;   // M5 EMA21（预警器信号④ + v1.314 M5前兆判据）
+int      g_h_atr_m5   = INVALID_HANDLE;   // v1.314 M5 ATR14（M5前兆判据归一化用）
 int      g_h_ema21_m15 = INVALID_HANDLE;  // M15 EMA21（趋势健康度信号③）
 int      g_h_atr15_f  = INVALID_HANDLE;   // M15 ATR(5)（预警器信号③）
 int      g_h_atr15_s  = INVALID_HANDLE;   // M15 ATR(20)（预警器信号③）
@@ -644,12 +651,12 @@ int      g_trim_once_quota[2] = {0, 0};
 // v1.215 超线侧减到0笔后的重开冷却截止（该侧清仓后多久才允许重新开首单）
 datetime g_trim_flat_until[2] = {0, 0};
 
-// --- 大单边预测：判据明细（供日志/CSV/复盘，索引 0..9 对应判据1..10）---
-int      g_feat[12];
+// --- 大单边预测：判据明细（供日志/CSV/复盘，索引 0..11 原判据1..12；v1.314 新增索引12=M5前兆）---
+int      g_feat[13];
 // 四大类加权评分的中间结果（100 分制、带符号），供日志/面板展示明细
-double   g_cat[4];                     // 大周期H4/H1(30) / 中周期M15(30) / 推进突破(25) / 波动持续(15)
+double   g_cat[4];                     // v1.314 权重重配：大周期H4/H1(25) / 中周期M15(25) / 推进突破(40) / 波动持续(10)
 double   g_score100 = 0.0;             // 四类合计（-100 ~ +100）
-double   g_diag[13];                   // adx,atr,dev_atr,impulse_atr,adx_m15,h4slope_atr,atr_ratio,consec,atr_m15,stretch,grind_disp,grind_mae,now_thrust
+double   g_diag[14];                   // ...now_thrust(12), m5_front(13=v1.314新增)
 
 // 秒级急冲预判：每 2 秒采样一次 Bid 与时间戳（环形缓冲），算最近 FastBurstSec 秒净推进 / M15 ATR
 #define  FB_N          61              // 61 点 × 2 秒 ≈ 122 秒，足够覆盖 30 秒窗口
@@ -3201,11 +3208,11 @@ int Sign(const double v) { return (v > 0.0 ? 1 : (v < 0.0 ? -1 : 0)); }
 
 string FeatText()
 {
-   string names[12] = {"ADX强", "偏离EMA", "M15推进", "M15确认", "H4背景",
-                       "M15连收", "波动扩张", "破区间", "均线排列", "实时拉伸", "持续推进", "实时直冲"};
+   string names[13] = {"ADX强", "偏离EMA", "M15推进", "M15确认", "H4背景",
+                       "M15连收", "波动扩张", "破区间", "均线排列", "实时拉伸", "持续推进", "实时直冲", "M5前兆"};
    string s = "";
    int shown = 0;
-   for(int i = 0; i < 12; i++)
+   for(int i = 0; i < 13; i++)
    {
       if(g_feat[i] == 0) continue;
       // 面板最多列 4 个：列全 10 个会把面板撑到半屏宽
@@ -3380,8 +3387,8 @@ void ComputeReversal()
 int ComputeFeatures(const int sh1, const int sh15, const int sh4,
                     const double price, int &dir)
 {
-   for(int i = 0; i < 12; i++) g_feat[i] = 0;
-   for(int i = 0; i < 13; i++) g_diag[i] = 0.0;
+   for(int i = 0; i < 13; i++) g_feat[i] = 0;
+   for(int i = 0; i < 14; i++) g_diag[i] = 0.0;
    g_body_atr = 0.0;
    dir = 0;
 
@@ -3568,12 +3575,29 @@ int ComputeFeatures(const int sh1, const int sh15, const int sh4,
          g_feat[11] = (g_diag[12] > 0.0 ? 1 : -1);
    }
 
+   // v1.314 第三刀：M5 前兆判据（判据13）——现价偏离「已收盘」M5 EMA21 达 M5FrontAtrMultV1×M5 ATR 即预警。
+   //   M5 是本系统最快的收盘周期；用现价 price（含进行中 K）对已收盘 M5 EMA21 的偏离，比 H4/H1/M15
+   //   收盘判据早一个周期级别，在单边刚启动、大周期还没转向时抢先给出方向票，归入「价格推进」类。
+   //   注：自检回放传历史收盘价时，M5 均线取实时值，历史统计仅供参考（与既有实时判据 f9/f11 同口径）。
+   if(EnableM5FrontV1)
+   {
+      double atrm5 = BufValue(g_h_atr_m5, 0, 1);     // 已收盘 M5 ATR14
+      double e21m5 = BufValue(g_h_ema21_m5, 0, 1);   // 已收盘 M5 EMA21
+      if(atrm5 > 0.0 && e21m5 > 0.0 && price > 0.0)
+      {
+         g_diag[13] = (price - e21m5) / atrm5;
+         if(MathAbs(g_diag[13]) >= M5FrontAtrMultV1)
+            g_feat[12] = (g_diag[13] > 0.0 ? 1 : -1);
+      }
+   }
+
    // ---- 四大类加权评分：同类判据（如 H1 ADX / H1 偏离 / EMA排列 / 连收）同属一类，
-   // 同时亮灯只把该类推向其权重上限，不会像旧「12 票简单求和」那样被重复计分放大。----
-   g_cat[0] = (g_feat[0] + g_feat[1] + g_feat[4] + g_feat[8]) * (30.0 / 4.0);   // 大周期 H4/H1，最多 ±30
-   g_cat[1] = (g_feat[3] + g_feat[5]) * (30.0 / 2.0);                           // 中周期 M15，最多 ±30
-   g_cat[2] = (g_feat[2] + g_feat[7] + g_feat[9] + g_feat[11]) * (25.0 / 4.0);  // 价格推进与突破，最多 ±25
-   g_cat[3] = (g_feat[6] + g_feat[10]) * (15.0 / 4.0);                          // 波动率+持续性（f10 幅度0~3），最多 ±15
+   // 同时亮灯只把该类推向其权重上限，不会像旧「12 票简单求和」那样被重复计分放大。
+   // v1.314 第二刀权重重配：收盘类 30/30/15 → 25/25/10，实时推进 25 → 40（含新增 M5 前兆 f12），总和仍 100。
+   g_cat[0] = (g_feat[0] + g_feat[1] + g_feat[4] + g_feat[8]) * (25.0 / 4.0);               // 大周期 H4/H1，最多 ±25
+   g_cat[1] = (g_feat[3] + g_feat[5]) * (25.0 / 2.0);                                       // 中周期 M15，最多 ±25
+   g_cat[2] = (g_feat[2] + g_feat[7] + g_feat[9] + g_feat[11] + g_feat[12]) * (40.0 / 5.0);   // 价格推进与突破(含M5前兆)，最多 ±40
+   g_cat[3] = (g_feat[6] + g_feat[10]) * (10.0 / 4.0);                                      // 波动率+持续性（f10 幅度0~3），最多 ±10
    double tot = g_cat[0] + g_cat[1] + g_cat[2] + g_cat[3];
    g_score100 = tot;
    dir = (tot > 0.0 ? 1 : (tot < 0.0 ? -1 : 0));
@@ -3719,27 +3743,32 @@ int BigTrendScore(int &dir)
    // 但回撤转向/慢趋势/秒级急冲已经在喊单边。把这些实时强度按 ATR 幅度折算进分数：
    //   ≥RtBoostAddAtr×ATR → 至少 5 分（停逆势加仓）
    //   ≥RtBoostFirstAtr×ATR → 至少 6 分（停逆势首单+加仓）
-   // v1.220 A：新增「实时直冲」g_diag[12] 作为第 4 路燃料——12-09 涨$30 那波它已到 +3.1×ATR，
-   // 但旧 rt 只算回撤/慢趋势/秒级三路，中周期 -15 一抵消总分只剩 +2，分数闸永远够不到。
-   // 只升分数不改方向；封顶 RealtimeBoostCap（默认6，只停逆势侧；停单线已恢复7，不会双向停）。
+   // v1.314 第一刀：新增 ≥RtBoostStopAtrV1×ATR → 至少 8 分（直达大行情全平止损线）。
+   //   原来升分档封顶6、永远够不到8分止损线，强实时信号只能干等着收盘判据；现在强到 4×ATR 直接给8分，
+   //   配合封顶 RealtimeBoostCapV2=8，秒级触发止损。只升分数不改方向。
+   // v1.220 A：新增「实时直冲」g_diag[12] 作为第 4 路燃料；v1.314 再加 M5 前兆 g_diag[13] 第 5 路。
    // 方向明确即升；横盘放行期原则上不升，但强直冲（≥FastNowAtrMultV2）说明是真起单边，例外放行。
    if(EnableRealtimeBoost && dir != 0 && (!g_stall_rel || MathAbs(g_diag[12]) >= FastNowAtrMultV2))
    {
-      // 取同向的实时强度最大值：回撤转向幅度 / 慢趋势净位移 / 秒级急冲 / 实时直冲
+      // 取同向的实时强度最大值：回撤转向幅度 / 慢趋势净位移 / 秒级急冲 / 实时直冲 / M5前兆
       double rt = 0.0;
       if(g_rev_dir == dir)  rt = MathMax(rt, (dir > 0 ? g_rev_up : g_rev_dn));
       if(g_slow_dir == dir) rt = MathMax(rt, g_slow_disp);
       if(g_burst_dir == dir) rt = MathMax(rt, MathAbs(g_burst));
       // v1.220 A：实时直冲计入升分燃料（与方向同向才计，避免反向信号错误加成）
       if((g_diag[12] > 0.0 ? 1 : -1) == dir) rt = MathMax(rt, MathAbs(g_diag[12]));
+      // v1.314：M5 前兆计入升分燃料（与方向同向才计）
+      if(EnableM5FrontV1 && (g_diag[13] > 0.0 ? 1 : -1) == dir && MathAbs(g_diag[13]) > 0.0)
+         rt = MathMax(rt, MathAbs(g_diag[13]));
 
       int boost = 0;
-      if(rt >= RtBoostFirstAtr)      boost = 6;
+      if(rt >= RtBoostStopAtrV1)     boost = 8;   // v1.314 新档：强实时信号直达大行情全平止损线
+      else if(rt >= RtBoostFirstAtr) boost = 6;
       else if(rt >= RtBoostAddAtr)   boost = 5;
       if(boost > 0)
       {
-         if(boost > RealtimeBoostCap) boost = RealtimeBoostCap;   // 封顶：≤6 只停逆势侧
-         if(boost > sc) sc = boost;                               // 只升不降
+         if(boost > RealtimeBoostCapV2) boost = RealtimeBoostCapV2;   // 封顶：v1.314 解到8
+         if(boost > sc) sc = boost;                                   // 只升不降
       }
    }
 
@@ -3941,7 +3970,7 @@ bool FastBurstAgainst(const int side, const double mult)
 void FeatSplit(int &up, int &dn)
 {
    up = 0; dn = 0;
-   for(int i = 0; i < 12; i++)
+   for(int i = 0; i < 13; i++)
    {
       if(g_feat[i] > 0)      up++;
       else if(g_feat[i] < 0) dn++;
@@ -4296,8 +4325,8 @@ void TrendSelfCheck()
 
    // 自检会把 g_feat/g_diag 覆盖成最后一根（最老）样本的值：必须清空并作废缓存，
    // 否则紧接着的 ManageBigTrendHalt 会拿 20 天前的特征去判实时行情，可能误停 30 分钟。
-   for(int i = 0; i < 12; i++) g_feat[i] = 0;
-   for(int i = 0; i < 13; i++) g_diag[i] = 0.0;
+   for(int i = 0; i < 13; i++) g_feat[i] = 0;
+   for(int i = 0; i < 14; i++) g_diag[i] = 0.0;
    InvalidateTrendCache();
 
    if(total <= 0) { Print("【自检】没有足够样本"); return; }
@@ -6275,7 +6304,7 @@ bool ComboBlocksOpen(const int side)
 //   与现有逆势闸的关键区别：不经过 WideStallFree() 裸奔总闸——分数到线直接拦。
 //   ——分数<7 完全裸奔；分数≥7 只拦逆势侧，顺势侧照常。
 //   ——面板「停X单·放」强制放行期(UniForceActive)让行，尊重用户手动干预。
-//   ——v1.303：实时升分封顶6到不了7，7分只由收盘判据(ComputeFeatures)算出，即H4/H1/M15确认的强单边才触发。
+//   ——v1.303原设计：实时升分封顶6到不了7；v1.314起封顶解到8，强实时信号(≥4×ATR)也能升到7/8提前触发本闸与大行情止损。
 //------------------------------------------------------------------
 bool ScoreBlockHard(const int side)
 {
@@ -7921,6 +7950,7 @@ int OnInit()
    g_h_atr_slow = iATR(_Symbol, PERIOD_H1, 20);
    g_h_atr_h4  = iATR(_Symbol, PERIOD_H4, 14);
    g_h_atr_m15 = iATR(_Symbol, PERIOD_M15, 14);
+   g_h_atr_m5   = iATR(_Symbol, PERIOD_M5, 14);   // v1.314 M5前兆判据归一化
    g_h_ema21_m5 = iMA(_Symbol, PERIOD_M5, 21, 0, MODE_EMA, PRICE_CLOSE);
    g_h_ema21_m15 = iMA(_Symbol, PERIOD_M15, 21, 0, MODE_EMA, PRICE_CLOSE);
    g_h_atr15_f  = iATR(_Symbol, PERIOD_M15, 5);
@@ -7940,6 +7970,9 @@ int OnInit()
    PrintFormat("=== 黄金网格 Pro " EA_VER " 启动 ===  品种=%s 点值=%.5f 手数档=%d",
                _Symbol, _Point, ArraySize(g_lots));
    Print("参数整理v1.311：143个废弃/备用参数已从面板隐藏(代码与默认值保留、行为不变)；诊断CSV自检与当前生效参数保留");
+   PrintFormat("预测加深v1.314：实时升分封顶%d(原6) 强实时≥%.1f×ATR直达8分止损 | 权重 大周期25/中周期25/推进40/波动10 | M5前兆:%s(现价偏离M5 EMA21≥%.1f×M5ATR)",
+               RealtimeBoostCapV2, RtBoostStopAtrV1,
+               (EnableM5FrontV1 ? "开" : "关"), M5FrontAtrMultV1);
    // 实际下单序列：首单固定 InitialLots，之后逐笔吃阶梯 → 启动时打前 14 笔方便肉眼核对
    string ladd = "";
    for(int k = 1; k <= 14; k++)
@@ -8055,6 +8088,7 @@ void OnDeinit(const int reason)
    if(g_h_atr_slow != INVALID_HANDLE) IndicatorRelease(g_h_atr_slow);
    if(g_h_atr_h4  != INVALID_HANDLE) IndicatorRelease(g_h_atr_h4);
    if(g_h_atr_m15 != INVALID_HANDLE) IndicatorRelease(g_h_atr_m15);
+   if(g_h_atr_m5   != INVALID_HANDLE) IndicatorRelease(g_h_atr_m5);   // v1.314
    if(g_h_ema21_m5 != INVALID_HANDLE) IndicatorRelease(g_h_ema21_m5);
    if(g_h_ema21_m15 != INVALID_HANDLE) IndicatorRelease(g_h_ema21_m15);
    if(g_h_atr15_f  != INVALID_HANDLE) IndicatorRelease(g_h_atr15_f);

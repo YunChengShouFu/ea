@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.316"
-#property description "v1.316稳健方向修复(用户反馈上涨途中回调被判下跌并全平:实时直冲/回撤转向不再推翻已明确的收盘方向,仅在方向未明时定方向+反向翻转需收盘确认;止损升分不变)+v1.315预测分数调加仓节奏+v1.314预测单边三刀加深+v1.313取消全部下单上限+v1.312面板对齐真实闸+v1.311隐藏143废弃参数+v1.310大行情止损+v1.303分数硬闸7分+v1.282篮子止盈+v1.277裸奔"
+#property version   "1.317"
+#property description "v1.317修止损面板方向恒显示下跌(根因:触发全平后把计时用的g_bigstop_dir清零,面板又读它做>0?上涨:下跌→恒取下跌;新增独立显示快照g_bigstop_show_dir存触发方向,面板读它+实时dir兜底)+v1.316稳健方向修复+v1.315预测调加仓节奏+v1.314预测三刀加深+v1.313取消全部上限+v1.310大行情止损+v1.303分数硬闸+v1.282篮子止盈+v1.277裸奔"
 
 #include <Trade\Trade.mqh>
 
@@ -476,7 +476,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.316"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.317"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -591,6 +591,7 @@ bool     g_trap_settled[2] = {false, false}; // v1.293 深套收敛锁定：均�
 datetime g_bigstop_until   = 0;       // 当日停开截止（切日时刻；0=未触发停开）
 int      g_bigstop_day     = 0;       // 触发所属切日编号（用于切日自动解除，避免跨日误清当日新触发）
 int      g_bigstop_dir     = 0;       // 分数持续计时对应的权威方向（方向变了重新计时）
+int      g_bigstop_show_dir= 0;       // v1.317 触发全平时的方向快照，专供面板显示（与计时用的 g_bigstop_dir 分离，避免触发清零导致面板恒显示"下跌"）
 datetime g_bigstop_since   = 0;       // 分数持续达标的起始时刻（0=未计时）
 
 // === v1.268 动态上限状态（顺势恒基准，逆势随分数收紧） ===
@@ -6407,6 +6408,7 @@ void BigTrendStopGuard()
       g_bigstop_day   = 0;
       g_bigstop_since = 0;
       g_bigstop_dir   = 0;
+      g_bigstop_show_dir = 0;   // v1.317 切日解除：同步清显示快照
       Print("【大行情止损】已过切日 → 解除当日停开，恢复开单");
       return;
    }
@@ -6437,6 +6439,7 @@ void BigTrendStopGuard()
    g_bigstop_day   = day;
    g_bigstop_since = 0;
    g_bigstop_dir   = 0;
+   g_bigstop_show_dir = dir;   // v1.317 保存触发方向快照供面板显示（计时用的 g_bigstop_dir 仍清零，不影响重新计时逻辑）
    PrintFormat("【大行情止损】单边%s %d/10分持续%d秒（≥%.0f）→ 多空两侧全平+停开至 %s（切日自动恢复；强制放行不可解）",
                (dir > 0 ? "上涨" : "下跌"), sc, BigTrendStopSecV1, BigTrendStopScoreV1, TimeToString(cutSrv));
    CloseSide(SIDE_BUY,  "大行情止损");
@@ -7088,8 +7091,12 @@ void PanelUpdate(const bool force = false)
                      sc >= (int)MathCeil(ScoreBlockPtsV2));                            // 7分硬闸达标
    if(bStopHeld)
    {
+      // v1.317 修「明明上涨却恒显示下跌」：旧版读 g_bigstop_dir，而触发全平后它已被清零(=0)，
+      //   >0?上涨:下跌 恒取"下跌"。改读触发时的方向快照 g_bigstop_show_dir；快照异常为0时用实时 dir 兜底。
+      string stopDir = (g_bigstop_show_dir != 0 ? (g_bigstop_show_dir > 0 ? "上涨" : "下跌")
+                                                : (dir > 0 ? "上涨" : (dir < 0 ? "下跌" : "方向未明")));
       gtxt = StringFormat("大行情止损   %d/10 分   单边%s   多空已全平·当日停开（切日恢复）",
-                          sc, (g_bigstop_dir > 0 ? "上涨" : "下跌"));
+                          sc, stopDir);
       gclr = CLR_STOP;
    }
    else if(bStopCnt)
@@ -8009,6 +8016,7 @@ int OnInit()
    g_bigstop_day   = 0;
    g_bigstop_dir   = 0;
    g_bigstop_since = 0;
+   g_bigstop_show_dir = 0;   // v1.317 显示快照归零
    // v1.268 动态上限状态归零（重挂=从基准档起算）
    for(int dc = 0; dc < 2; dc++) { g_dyncap_level[dc] = 0; g_dyncap_since[dc] = 0; g_dyncap_log_t[dc] = 0; }
    for(int dc = 0; dc < 2; dc++) { g_dg_gap[dc] = 0.0; g_dg_log_t[dc] = 0; g_dg_last_tf[dc] = 1.0; }  // v1.270 动态网格
@@ -8057,6 +8065,7 @@ int OnInit()
                (EnablePredictGapV1 ? "开" : "关"), PredictGapStartScoreV1, PredictGapFullScoreV1, PredictGapMaxMultV1);
    PrintFormat("稳健方向v1.316：%s（关=退回v1.315瞬时回撤即可翻方向）；现价回撤/直冲与收盘方向相反时需≥%.1f×ATR才算真反转才翻向，上涨途中回调不再被判下跌全平",
                (EnableStableDirV1 ? "开" : "关"), StableDirRevConfirmAtrV1);
+   Print("面板修复v1.317：大行情止损触发后方向不再恒显示下跌（改用触发时方向快照显示；仅显示层，交易逻辑不变）");
    // 实际下单序列：首单固定 InitialLots，之后逐笔吃阶梯 → 启动时打前 14 笔方便肉眼核对
    string ladd = "";
    for(int k = 1; k <= 14; k++)

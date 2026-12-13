@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.308"
-#property description "v1.308撤销固定手数与前后段(用户\"下到0.05就不要下了、不是无限的、也不要分前后端\":恢复38档阶梯,新增全局手数封顶0.05,下一档>0.05即永久停单约13笔,无后段;EnableFixedLot/EnableAnchorGrid换V2后缀默认关刷新图表旧值true;补仓/追势/链单独立通道不动)+v1.307固定手数(已弃用)+v1.306后段触发100→200美元+v1.305后段间隔累加(起始1000点,每多开一笔后段单+500点:1000→1500→2000→2500…;新参数AnchorRearGapStepV1=500,按已达触发位移的后段单数累加,实际下单与面板同源)+v1.304后段间隔500→1000点(参数换V2后缀刷新图表旧值500)+v1.303分数独立硬闸阈值6→7(实时升分封顶6到不了7,须收盘判据本身≥7分即H4/H1/M15确认强单边才拦)+v1.302面板分数行常显;v1.298删超线解锁按钮;v1.296前段0.1停单;v1.295价格锚点两段;v1.285止损全关;v1.282篮子止盈;v1.277裸奔"
+#property version   "1.309"
+#property description "v1.309面板不再显示手数上限(用户要求;删每侧持仓行上限N(可加N)、开关摘要行上限N/N、两处悬停明细上限描述,只动显示、后台100手上限参数仍在)+v1.308撤销固定手数与前后段(恢复38档阶梯,新增全局手数封顶0.05,下一档>0.05即永久停单约13笔,无后段)+v1.307固定手数(已弃用)+v1.306后段触发100→200美元+v1.305后段间隔累加+v1.304后段间隔500→1000点+v1.303分数独立硬闸阈值6→7+v1.302面板分数行常显;v1.298删超线解锁按钮;v1.296前段0.1停单;v1.295价格锚点两段;v1.285止损全关;v1.282篮子止盈;v1.277裸奔"
 
 #include <Trade\Trade.mqh>
 
@@ -467,7 +467,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.308"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.309"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -7235,7 +7235,6 @@ void PanelUpdate(const bool force = false)
       double pp    = (cnt > 0) ? LayerProfitPoints(side, GL()) : 0.0;
       double tgt   = TargetPoints(cnt);
       double tp    = (cnt > 0) ? ((side == SIDE_BUY) ? avg + tgt * _Point : avg - tgt * _Point) : 0.0;
-      double cap   = (side == SIDE_BUY ? g_cap_side[0] : g_cap_side[1]);
       color  sclr  = (side == SIDE_BUY) ? CLR_UP : CLR_DOWN;
       string sname = (side == SIDE_BUY) ? "多单" : "空单";
 
@@ -7292,16 +7291,14 @@ void PanelUpdate(const bool force = false)
                                       (side == SIDE_BUY ? "跌" : "涨"), trig, iv, ivtag, brakeTag,
                                       (blk != "" ? " ⛔" + blk : ""))
                        : StringFormat("已加满%.2f手", SideLots(side)));
-         string line2 = StringFormat("止盈 %.2f(%s%.0f) · %s · 上限%.2f(可加%.2f)",
-                                    tp, (side == SIDE_BUY ? "+" : "-"), tgt, nextTxt,
-                                    cap, MathMax(0.0, cap - SideLots(side)));
-         string line2Tip = StringFormat("最后单 %.0f 点 · 下次 +%.2f @ %.0f 点 · %s %.2f%s%s%s\n止盈线 %.2f（%s %.0f 点）\n手数上限 %.2f · 还可加 %.2f",
+         string line2 = StringFormat("止盈 %.2f(%s%.0f) · %s",
+                                    tp, (side == SIDE_BUY ? "+" : "-"), tgt, nextTxt);
+         string line2Tip = StringFormat("最后单 %.0f 点 · 下次 +%.2f @ %.0f 点 · %s %.2f%s%s%s\n止盈线 %.2f（%s %.0f 点）",
                                         LastOrderLossPoints(side, GL()), showNext, iv,
                                         (side == SIDE_BUY ? "跌到" : "涨到"), trig, ivtag,
                                         (brakeTag != "" ? " · " + brakeTag : ""),
                                         (blk != "" ? " · ⛔" + blk : ""), tp,
-                                        (side == SIDE_BUY ? "+" : "-"), tgt, cap,
-                                        MathMax(0.0, cap - SideLots(side)));
+                                        (side == SIDE_BUY ? "+" : "-"), tgt);
          if(g_l2_on && CountL(side, 1) > 0)
          {
             double t1 = 0.0;
@@ -7355,10 +7352,8 @@ void PanelUpdate(const bool force = false)
    }
    {
       // v1.232：扩距已删除，面板不再显示扩距状态
-      string one = StringFormat("单侧手数上限：多 %.2f / 空 %.2f（v1.268动态：基准%.2f，顺势恒基准、逆势分数≥%d压%.2f/≥%d压%.2f，放松需%d秒）｜加仓间隔：前%d单→%.0f / 之后→%.0f 点\n单边顺势侧0.02起逐笔拉大：%s（%.0f→+%.0f/笔，不封顶；0.01照旧）"
+      string one = StringFormat("加仓间隔：前%d单→%.0f / 之后→%.0f 点\n单边顺势侧0.02起逐笔拉大：%s（%.0f→+%.0f/笔，不封顶；0.01照旧）"
                                 "\n手数档位刹车：%s（欲开≥%.2f手且有单边苗头→逆势侧压回 %.2f 小档摊平，顺势侧不刹）",
-                                g_cap_side[0], g_cap_side[1], MaxLotsPerSideV4,
-                                DynCapScoreMidV1, DynCapMidLotsV1, DynCapScoreStrongV1, DynCapStrongLotsV1, DynCapRelaxSecV1,
                                 IntervalSwitchCount, FixedInterval1, FixedInterval2,
                                 (EnableWideGapTrendV1 ? "开" : "关"), WideGapTrendBaseV1, WideGapTrendStepV1,
                                 (EnableLotBrakeV3 ? "开" : "关"), BrakeTriggerLot, BrakeSmallLot);
@@ -7396,8 +7391,6 @@ void PanelUpdate(const bool force = false)
          swTip += "\n" + dgLine;
          swTxt += StringFormat("网格%.0f/%.0f·", g_dg_gap[0], g_dg_gap[1]);
       }
-      swTxt += StringFormat("上限%.2f/%.2f%s · ", g_cap_side[0], g_cap_side[1],
-                            (EnableDynCapV2 ? "(动)" : ""));
    }
    // v1.233：第二层功能已删除，说明行整行删除（按钮与分支早前已清）
    // v1.240：深水补丁已删除，原说明行整行移除

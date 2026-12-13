@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.315"
-#property description "v1.315用v1.314预测分数调加仓节奏(逆势侧分数越高加仓间隔越大:≥4分起线性拉到9分×3倍,顺势侧/横盘/低分不变,不动手数结构与开仓)+v1.314预测单边三刀加深(解实时封顶6→8+8分止损新档/权重重配推进25→40/新增M5前兆)+v1.313取消全部下单上限+v1.312面板对齐真实闸+v1.311隐藏143废弃参数+v1.310大行情止损+v1.303分数硬闸7分+v1.282篮子止盈+v1.277裸奔"
+#property version   "1.316"
+#property description "v1.316稳健方向修复(用户反馈上涨途中回调被判下跌并全平:实时直冲/回撤转向不再推翻已明确的收盘方向,仅在方向未明时定方向+反向翻转需收盘确认;止损升分不变)+v1.315预测分数调加仓节奏+v1.314预测单边三刀加深+v1.313取消全部下单上限+v1.312面板对齐真实闸+v1.311隐藏143废弃参数+v1.310大行情止损+v1.303分数硬闸7分+v1.282篮子止盈+v1.277裸奔"
 
 #include <Trade\Trade.mqh>
 
@@ -35,6 +35,9 @@ input double RtBoostStopAtrV1     = 4.0;          // v1.314 实时强度≥该×
 // v1.314 第三刀：M5 前兆判据——现价偏离已收盘 M5 EMA21 达阈值即预警，比 H4/H1/M15 收盘判据早
 input bool   EnableM5FrontV1      = true;         // v1.314 M5前兆判据开关（默认开；关=退回旧评分结构）
 input double M5FrontAtrMultV1     = 2.0;          // v1.314 M5前兆门槛：现价偏离M5 EMA21≥该×M5 ATR（越小越早、过小震荡误报）
+// v1.316 稳健方向：上涨途中回调不再被现价瞬时判据翻成下跌、也不再因回调误触发8分全平
+input bool   EnableStableDirV1        = true;     // v1.316 稳健方向总开关（关=退回v1.315：现价瞬时回撤即可翻方向）
+input double StableDirRevConfirmAtrV1 = 2.5;      // v1.316 实时判据反向翻转已明确收盘方向所需幅度(×ATR；低于此值只升分拦逆势、不改方向，防回调误判全平)
 // v1.315 用 v1.314 的预测分数调加仓节奏：分数越高→逆势侧加仓间隔越大（少铺单、慢摊平），顺势侧照常、不动手数结构。
 input bool   EnablePredictGapV1      = true;      // v1.315 预测分数调加仓间隔总开关（默认开；关=加仓间隔退回纯笔数阶梯）
 input double PredictGapStartScoreV1  = 4.0;       // v1.315 分数达到该值开始拉大间隔（<此值倍率1.0不变；越低越早介入）
@@ -473,7 +476,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.315"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.316"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -3716,13 +3719,28 @@ int BigTrendScore(int &dir)
    dir = 0;
    if(Bars(_Symbol, PERIOD_H1) > 260 && Bars(_Symbol, PERIOD_M15) > 60 && Bars(_Symbol, PERIOD_H4) > 60)
       sc = ComputeFeatures(1, 1, 1, Bid(), dir);
+   // v1.316 稳健方向：记下收盘判据算出的方向，作为现价瞬时判据是否能翻方向的基准。
+   //   收盘判据=多周期已收盘K线的结论，比现价瞬时回撤稳定；上涨途中的正常回调不该把它翻成下跌。
+   int closeDir = dir;
 
    // 峰值回撤转向覆盖：现价刚从近期高点掉下来 → 方向立刻以它为准。
    // 自检直接调 ComputeFeatures，不走这里，所以历史统计不受实时 g_rev_dir 污染。
    if(g_rev_dir != 0)
    {
-      dir = g_rev_dir;
-      sc  = MathMax(sc, 2);
+      // v1.316 稳健方向：现价回撤转向若与收盘判据方向相反，属"上涨途中回调/下跌途中反弹"，
+      //   不能仅凭瞬时回撤就翻方向（这正是截图里上涨被判下跌的元凶）；只有收盘判据也没定方向、
+      //   或回撤力度达到 StableDirRevConfirmAtrV1 的真正强反转才允许翻。
+      bool revAllowed = true;
+      if(EnableStableDirV1 && closeDir != 0 && g_rev_dir != closeDir)
+      {
+         double revMag = (g_rev_dir > 0 ? g_rev_up : g_rev_dn);
+         if(revMag < StableDirRevConfirmAtrV1) revAllowed = false;
+      }
+      if(revAllowed)
+      {
+         dir = g_rev_dir;
+         sc  = MathMax(sc, 2);
+      }
    }
 
    // 横盘衰竭：单边已停，方向归 0（分数保留供面板显示「未触发」），避免三行一直挂跌/涨
@@ -3751,8 +3769,19 @@ int BigTrendScore(int &dir)
    // 都认这个方向。只改 BigTrendScore 的返回值，不动 g_rev_dir 本身（转向拦截照常独立工作）。
    if(MathAbs(g_diag[12]) >= FastNowAtrMultV2)
    {
-      dir = (g_diag[12] > 0.0 ? 1 : -1);
-      sc  = MathMax(sc, 2);
+      // v1.316 稳健方向：实时直冲若与收盘判据方向相反（上涨途中的几根阴线回撤），
+      //   不再无条件翻方向、也不给方向打底分；只有收盘判据未明、或直冲力度达到真正强反转门槛
+      //   StableDirRevConfirmAtrV1 才允许翻。真单边启动时收盘判据会同向，届时正常翻转不受影响。
+      int  nowDir  = (g_diag[12] > 0.0 ? 1 : -1);
+      bool nowAllowed = true;
+      if(EnableStableDirV1 && closeDir != 0 && nowDir != closeDir &&
+         MathAbs(g_diag[12]) < StableDirRevConfirmAtrV1)
+         nowAllowed = false;
+      if(nowAllowed)
+      {
+         dir = nowDir;
+         sc  = MathMax(sc, 2);
+      }
    }
 
    // 原始收盘分留档：急停闸 FastStopMinScoreV2 必须用它，否则实时升分后会把 M15 急停"复活"→ 双向停单，
@@ -8026,6 +8055,8 @@ int OnInit()
                (EnableM5FrontV1 ? "开" : "关"), M5FrontAtrMultV1);
    PrintFormat("预测调节奏v1.315：%s（仅逆势侧）分数≥%.0f起拉大加仓间隔→%.0f分×%.1f倍；顺势/横盘/低分不变、手数结构不动",
                (EnablePredictGapV1 ? "开" : "关"), PredictGapStartScoreV1, PredictGapFullScoreV1, PredictGapMaxMultV1);
+   PrintFormat("稳健方向v1.316：%s（关=退回v1.315瞬时回撤即可翻方向）；现价回撤/直冲与收盘方向相反时需≥%.1f×ATR才算真反转才翻向，上涨途中回调不再被判下跌全平",
+               (EnableStableDirV1 ? "开" : "关"), StableDirRevConfirmAtrV1);
    // 实际下单序列：首单固定 InitialLots，之后逐笔吃阶梯 → 启动时打前 14 笔方便肉眼核对
    string ladd = "";
    for(int k = 1; k <= 14; k++)

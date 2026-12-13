@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.314"
-#property description "v1.314预测单边三刀加深(一解实时升分封顶6→8并新增强实时直达8分止损档RtBoostStopAtrV1/二权重重配大周期30→25中周期30→25推进突破25→40波动15→10/三新增M5前兆判据现价偏离M5 EMA21达阈值即预警,均换后缀防图表旧值)+v1.313取消全部下单上限+v1.312面板对齐真实闸+v1.311隐藏143废弃参数+v1.310大行情止损+v1.303分数硬闸7分+v1.282篮子止盈+v1.277裸奔"
+#property version   "1.315"
+#property description "v1.315用v1.314预测分数调加仓节奏(逆势侧分数越高加仓间隔越大:≥4分起线性拉到9分×3倍,顺势侧/横盘/低分不变,不动手数结构与开仓)+v1.314预测单边三刀加深(解实时封顶6→8+8分止损新档/权重重配推进25→40/新增M5前兆)+v1.313取消全部下单上限+v1.312面板对齐真实闸+v1.311隐藏143废弃参数+v1.310大行情止损+v1.303分数硬闸7分+v1.282篮子止盈+v1.277裸奔"
 
 #include <Trade\Trade.mqh>
 
@@ -35,6 +35,11 @@ input double RtBoostStopAtrV1     = 4.0;          // v1.314 实时强度≥该×
 // v1.314 第三刀：M5 前兆判据——现价偏离已收盘 M5 EMA21 达阈值即预警，比 H4/H1/M15 收盘判据早
 input bool   EnableM5FrontV1      = true;         // v1.314 M5前兆判据开关（默认开；关=退回旧评分结构）
 input double M5FrontAtrMultV1     = 2.0;          // v1.314 M5前兆门槛：现价偏离M5 EMA21≥该×M5 ATR（越小越早、过小震荡误报）
+// v1.315 用 v1.314 的预测分数调加仓节奏：分数越高→逆势侧加仓间隔越大（少铺单、慢摊平），顺势侧照常、不动手数结构。
+input bool   EnablePredictGapV1      = true;      // v1.315 预测分数调加仓间隔总开关（默认开；关=加仓间隔退回纯笔数阶梯）
+input double PredictGapStartScoreV1  = 4.0;       // v1.315 分数达到该值开始拉大间隔（<此值倍率1.0不变；越低越早介入）
+input double PredictGapFullScoreV1   = 9.0;       // v1.315 分数到该值达到最大倍率（中间线性插值；须>起点）
+input double PredictGapMaxMultV1     = 3.0;       // v1.315 最大间隔倍率（9分时间隔×3；越大越慢铺单、越不易被套但也更难摊平）
 // v1.261 短周期方向翻转：修「H4背景把权威方向锁死在涨、但M15持续净跌→多单当顺势加到满仓」。
 //   用已收盘 M15 的累计净推进+路径效率+确认秒数，直接翻权威方向（早、且不依赖 g_slow_dir 的30秒时序）。
 input bool   EnableShortFlipV1    = true;         // v1.261 短周期方向翻转总开关（关=退回旧方向裁决；V1重置图表旧值）
@@ -468,7 +473,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.314"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.315"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -2381,6 +2386,24 @@ double DynGridGapForSide(const int side)
 // v1.281：纯单数阶梯间隔——完全按该侧现有持仓笔数分档，不读ADX/ATR/趋势/波动任何行情因子。
 //   入参 count = 已持有笔数；返回的间隔用于「下一笔」（第 count+1 笔）。
 //   v1.289用户定稿：第1~15笔100 / 16~20笔200 / 21笔起500。
+// v1.315 用 v1.314 预测分数调加仓节奏：分数越高 → 逆势侧加仓间隔越大（少铺单、慢摊平）。
+//   只作用逆势侧(DirOf(side)!=g_sc_dir)：顺势侧照常铺、震荡/横盘(dir=0)/低分(<起点)倍率恒1.0。
+//   分数从 PredictGapStartScoreV1 到 PredictGapFullScoreV1 线性插值 1.0 → PredictGapMaxMultV1。
+//   直接读每秒缓存 g_sc_val/g_sc_dir（BigTrendScore 在 OnTick 早段刷新），零额外计算开销。
+double PredictGapMult(const int side)
+{
+   if(!EnablePredictGapV1) return 1.0;
+   if(g_sc_dir == 0 || DirOf(side) == g_sc_dir) return 1.0;   // 顺势侧/横盘不拉大
+   double lo = PredictGapStartScoreV1;
+   double hi = PredictGapFullScoreV1;
+   if(hi <= lo) hi = lo + 1.0;                                 // 防除零/倒挂
+   double sc = (double)g_sc_val;
+   if(sc <= lo) return 1.0;
+   if(sc >= hi) return PredictGapMaxMultV1;
+   double t = (sc - lo) / (hi - lo);                           // 0~1 线性插值
+   return 1.0 + t * (PredictGapMaxMultV1 - 1.0);
+}
+
 double CountGapPoints(const int count)
 {
    if(count <= 4)  return CntGap1PtsV5;   // 下一笔是第1~5笔 → 100
@@ -6730,6 +6753,24 @@ void ManageSide(const int side)
    bool trap = (!anchor_on && !g_l2_on && !catch_up && TrapModeActive(side));
    if(trap) interval = MathMin(interval, TrapGapPtsV1);
    if(catch_up) interval = MathMin(interval, CatchUpSpacing());
+   // v1.315 用 v1.314 预测分数调加仓节奏：逆势侧分数越高、加仓间隔越大（少铺单慢摊平）；
+   //   放在 anchor/trap/catch_up 之后，只对最终基础间隔乘倍率；补仓(catch_up)是密间隔抄底，排除在外不拉大。
+   if(!catch_up)
+   {
+      double pm = PredictGapMult(side);
+      if(pm > 1.0)
+      {
+         interval *= pm;
+         static datetime pg_log = 0;
+         if(TimeCurrent() - pg_log >= 60)
+         {
+            pg_log = TimeCurrent();
+            PrintFormat("【预测调节奏】%s侧 %d/10分（单边%s）→ 加仓间隔×%.1f = %.0f点（分数越高铺单越慢）",
+                        (side == SIDE_BUY ? "多" : "空"), g_sc_val,
+                        (g_sc_dir > 0 ? "涨" : "跌"), pm, interval);
+         }
+      }
+   }
    double loss     = LastOrderLossPoints(side, GL());
    if(loss < interval) return;
 
@@ -7489,6 +7530,16 @@ void PanelUpdate(const bool force = false)
          swTip += "\n" + dgLine;
          swTxt += StringFormat("网格%.0f/%.0f·", g_dg_gap[0], g_dg_gap[1]);
       }
+      // v1.315 预测调节奏：实时分数 → 逆势侧加仓间隔倍率（顺势侧恒1.0）
+      {
+         string pgLine = StringFormat("预测调节奏v1.315：%s（分数%d/10，单边%s）→ 逆势侧加仓间隔倍率 多%.1f/空%.1f；"
+                                      "≥%.0f分起拉大、%.0f分×%.1f；顺势侧与加仓手数不变",
+                                      (EnablePredictGapV1 ? "开" : "关"), g_sc_val,
+                                      (g_sc_dir > 0 ? "涨" : (g_sc_dir < 0 ? "跌" : "无")),
+                                      PredictGapMult(SIDE_BUY), PredictGapMult(SIDE_SELL),
+                                      PredictGapStartScoreV1, PredictGapFullScoreV1, PredictGapMaxMultV1);
+         swTip += "\n" + pgLine;
+      }
    }
    // v1.233：第二层功能已删除，说明行整行删除（按钮与分支早前已清）
    // v1.240：深水补丁已删除，原说明行整行移除
@@ -7973,6 +8024,8 @@ int OnInit()
    PrintFormat("预测加深v1.314：实时升分封顶%d(原6) 强实时≥%.1f×ATR直达8分止损 | 权重 大周期25/中周期25/推进40/波动10 | M5前兆:%s(现价偏离M5 EMA21≥%.1f×M5ATR)",
                RealtimeBoostCapV2, RtBoostStopAtrV1,
                (EnableM5FrontV1 ? "开" : "关"), M5FrontAtrMultV1);
+   PrintFormat("预测调节奏v1.315：%s（仅逆势侧）分数≥%.0f起拉大加仓间隔→%.0f分×%.1f倍；顺势/横盘/低分不变、手数结构不动",
+               (EnablePredictGapV1 ? "开" : "关"), PredictGapStartScoreV1, PredictGapFullScoreV1, PredictGapMaxMultV1);
    // 实际下单序列：首单固定 InitialLots，之后逐笔吃阶梯 → 启动时打前 14 笔方便肉眼核对
    string ladd = "";
    for(int k = 1; k <= 14; k++)

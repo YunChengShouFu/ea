@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.307"
-#property description "v1.307固定手数0.05(用户要求;主网格首单+加仓统一固定、绕开38档阶梯;前段改按笔数封顶默认20笔;补仓/追势/链单独立通道不动)+v1.306后段触发100→200美元(换V6后缀刷新旧值100;空窗延长)+v1.305后段间隔改累加(起始1000点,每多开一笔后段单+500点:1000→1500→2000→2500…;新参数AnchorRearGapStepV1=500,按已达触发位移的后段单数累加,实际下单与面板同源)+v1.304后段间隔500→1000点(参数换V2后缀刷新图表旧值500)+v1.303分数独立硬闸阈值6→7(实时升分封顶6到不了7,须收盘判据本身≥7分即H4/H1/M15确认强单边才拦)+v1.302面板分数行常显;v1.298删超线解锁按钮;v1.296前段0.1停单;v1.295价格锚点两段;v1.285止损全关;v1.282篮子止盈;v1.277裸奔"
+#property version   "1.308"
+#property description "v1.308撤销固定手数与前后段(用户\"下到0.05就不要下了、不是无限的、也不要分前后端\":恢复38档阶梯,新增全局手数封顶0.05,下一档>0.05即永久停单约13笔,无后段;EnableFixedLot/EnableAnchorGrid换V2后缀默认关刷新图表旧值true;补仓/追势/链单独立通道不动)+v1.307固定手数(已弃用)+v1.306后段触发100→200美元+v1.305后段间隔累加(起始1000点,每多开一笔后段单+500点:1000→1500→2000→2500…;新参数AnchorRearGapStepV1=500,按已达触发位移的后段单数累加,实际下单与面板同源)+v1.304后段间隔500→1000点(参数换V2后缀刷新图表旧值500)+v1.303分数独立硬闸阈值6→7(实时升分封顶6到不了7,须收盘判据本身≥7分即H4/H1/M15确认强单边才拦)+v1.302面板分数行常显;v1.298删超线解锁按钮;v1.296前段0.1停单;v1.295价格锚点两段;v1.285止损全关;v1.282篮子止盈;v1.277裸奔"
 
 #include <Trade\Trade.mqh>
 
@@ -50,11 +50,13 @@ input int    LotGapLinkStartV2    = 15;             // 从第几笔起联动（�
 input double LotGapLinkFactorV3   = 1.2;            // v1.292 保留备用（V3重置旧值）
 input double DeepAddLotsV2        = 0.0;            // v1.292 关掉固定附加手数（V2重置图表旧值0.08）
 
-// v1.307 固定手数模式（用户"把手数固定到0.05"）：主网格首单+加仓统一固定手数，前段改按笔数封顶停单。
-//   补仓★补(0.02)/追势★追(0.1)/顺势链/深水单走各自独立通道，不受本开关影响。
-input bool   EnableFixedLotV1      = true;          // v1.307 固定手数总开关（开=主网格首单+加仓统一固定手数、绕开38档阶梯；关=退回原阶梯+v1.306前段手数封顶）
-input double FixedLotValueV1       = 0.05;          // v1.307 固定手数值（手）：主网格每笔统一手数；新V1后缀无图表旧值
-input int    AnchorFrontMaxCountV1 = 20;            // v1.307 固定手数模式下前段封顶笔数：该侧已有N笔即停单等后段；0=不按笔数封顶；新V1后缀
+// v1.308 固定手数模式已弃用（用户推翻"每笔固定0.05无限下"，改回38档阶梯 + 手数封顶0.05永久停单）。
+//   换V2后缀强制刷新图表旧值true，参数保留仅作备用；补仓★补(0.02)/追势★追(0.1)/顺势链/深水单独立通道始终不受影响。
+input bool   EnableFixedLotV2      = false;         // v1.308 固定手数总开关（已弃用，默认关；开=回到v1.307固定手数行为；V2刷新图表旧值true）
+input double FixedLotValueV2       = 0.05;          // v1.308 固定手数值（备用，V2刷新图表旧值）
+input int    AnchorFrontMaxCountV2 = 20;            // v1.308 固定手数前段笔数封顶（备用，V2刷新图表旧值）
+// v1.308 全局手数封顶（用户"下到0.05就不要下了、不是无限的、不分前后端"）：不分前后段，下一档手数>此值即彻底停单。
+input double GridMaxLotCapV1       = 0.05;          // v1.308 全局手数封顶（手）：阶梯下一档>此值即永久停单；0=不封顶；约13笔封顶（新V1后缀无图表旧值）
 
 //==================================================================
 // v1.292 单边深套专用网格：浮亏达阈值 → 间隔切密集 + 手数按目标均价反推
@@ -63,7 +65,7 @@ input int    AnchorFrontMaxCountV1 = 20;            // v1.307 固定手数模式
 //   合约：XAUUSD.c 实测 1手=1盎司（0.49手×价差80.34=浮亏39.37→系数1.0），
 //         @1:500 每手保证金约7.5美元，$1000可开约130手——加仓空间远大于此前误算的1.25手。
 //==================================================================
-input group "===== v1.306 价格锚点前后两段网格（用户调触发200·主方案） ====="
+input group "===== v1.308 价格锚点前后两段网格（用户要求取消·已默认关） ====="
 // v1.301：以该侧「首单开仓价」为锚点，按价格位移分前后两段。与浮亏无关（v1.294 浮亏分档让位）。
 //   前段 = 现价离首单价未达 AnchorMoveUSD_V6：间隔走原38档阶梯，手数一路下到 AnchorFrontMaxLotV2（0.1）那一笔
 //          → 下一档超过0.1即彻底停单（不再压到0.1继续下），空等到后段触发。
@@ -71,7 +73,7 @@ input group "===== v1.306 价格锚点前后两段网格（用户调触发200·�
 //          （起始 AnchorRearGapPtsV2=1000，每多开一笔后段单 +AnchorRearGapStepV1=500：1000→1500→2000…），
 //          手数接阶梯从0.15往上爬（解除前段停单）。
 //   v1.306：触发 100→200 美元（用户调整），前段封顶(约25美元处)到后段之间空窗约175美元。
-input bool   EnableAnchorGridV1     = true;        // v1.295 价格锚点两段网格总开关（开=接管间隔与手数；关=退回v1.294浮亏分档）
+input bool   EnableAnchorGridV2     = false;       // v1.308 价格锚点两段网格总开关（用户"不分前后端"→默认关；V2刷新图表旧值true；关=退回单数阶梯间隔、无后段续加）
 input double AnchorMoveUSD_V6       = 200.0;       // v1.306 后段触发：100→200美元（用户调整）；换V6后缀刷新图表旧值100；现价顺单边离首单开仓价达此数切后段
 input double AnchorFrontMaxLotV2    = 0.1;         // v1.296 前段停单阈值（手）：阶梯下到0.1那笔即停，下一档>0.1不再下单（V2重置旧值语义）
 input double AnchorRearGapPtsV2     = 1000.0;      // v1.305 后段起始间隔（点）：后段第1单间隔；V2后缀刷新图表旧值500
@@ -465,7 +467,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.307"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.308"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -2077,11 +2079,11 @@ double NextLot(const int side, const int count, const int layer = 0)
    if(step <= 0.0) step = 0.01;
    double eps  = step * 0.5;
 
-   // v1.307 固定手数模式：主网格首单+加仓统一固定手数，绕开38档阶梯的"缺档补齐"逻辑。
-   //   单边手数上限仍生效（收口向下取整），避免固定手数把累计手数顶过 cap。
-   if(EnableFixedLotV1 && FixedLotValueV1 > 0.0)
+   // v1.308 固定手数模式（已弃用、默认关，参数保留备用）：开=主网格统一固定手数、绕开38档阶梯；关=走38档阶梯（当前主方案）。
+   //   单边手数上限仍生效（收口向下取整）。当前默认关，正常走不到这里。
+   if(EnableFixedLotV2 && FixedLotValueV2 > 0.0)
    {
-      double lots = NormalizeLots(FixedLotValueV1);
+      double lots = NormalizeLots(FixedLotValueV2);
       double cap  = (side == SIDE_BUY ? g_cap_side[0] : g_cap_side[1]);
       if(cap > 0.0)
       {
@@ -2476,7 +2478,7 @@ double FirstOrderOpenPrice(const int side, const int layer = 0)
 //   空单（被套在涨势）：Ask - first >= move；多单（被套在跌势）：first - Bid >= move。
 bool AnchorRearActive(const int side)
 {
-   if(!EnableAnchorGridV1) return false;
+   if(!EnableAnchorGridV2) return false;
    if(CountL(side, GL()) <= 0) return false;
    double first = FirstOrderOpenPrice(side, GL());
    if(first <= 0.0) return false;
@@ -6618,7 +6620,7 @@ void ManageSide(const int side)
 
    double interval = g_l2_on ? L2GapPoints : IntervalForSide(side, count);   // v1.243：扩距已删，间隔严格按笔数 100/150
    // v1.295 价格锚点两段：主方案开启时优先接管间隔与手数，v1.294浮亏分档整体让位
-   bool anchor_on = (EnableAnchorGridV1 && !g_l2_on && !catch_up && CountL(side, GL()) > 0);
+   bool anchor_on = (EnableAnchorGridV2 && !g_l2_on && !catch_up && CountL(side, GL()) > 0);
    bool rear      = anchor_on && AnchorRearActive(side);
    if(rear) interval = AnchorRearGapNow(side, GL());  // 后段：起始1000、每多开一笔+500累加（v1.305；与面板同源）
    bool shallow = (!anchor_on && !g_l2_on && !catch_up && ShallowSparseActive(side));
@@ -6639,17 +6641,11 @@ void ManageSide(const int side)
       next = TrapLotForNext(side, next);
       if(next <= 0.0) return;                        // 深套总手数硬顶：停止加仓
    }
-   // v1.307 前段封顶停单：固定手数模式按笔数封顶（该侧已有≥AnchorFrontMaxCountV1笔即停），空等价格走够触发距离（v1.306=200美元）启动后段；
-   //   非固定模式仍按原手数判定（下一档>0.1手即停）。放在刹车之前，不受手数刹车压档影响。
-   if(anchor_on && !rear)
-   {
-      if(EnableFixedLotV1)
-      {
-         if(AnchorFrontMaxCountV1 > 0 && count >= AnchorFrontMaxCountV1) return;
-      }
-      else if(AnchorFrontMaxLotV2 > 0.0 && next > AnchorFrontMaxLotV2 + 1e-8)
-         return;
-   }
+   // v1.308 全局手数封顶（用户"下到0.05就不要下了、不是无限的、不分前后端"）：
+   //   不分前后段、不依赖锚点，38档阶梯下一档手数>GridMaxLotCapV1即彻底永久停单（约13笔封顶）。
+   //   放在刹车之前，不受手数刹车压档影响；补仓单走独立手数、也一并按封顶线管住。
+   if(GridMaxLotCapV1 > 0.0 && next > GridMaxLotCapV1 + 1e-8)
+      return;
    // v1.245 手数档位刹车：逆势侧欲上大手数且有单边苗头 → 压回小档摊平（顺势/纯震荡不刹）
    if(!catch_up) next = BrakeLotForMomentum(side, next);
    // v1.249 深度硬闸：笔数≥6且该侧净浮亏→封顶小档（不依赖趋势判据，慢涨也拦得住）
@@ -7263,7 +7259,7 @@ void PanelUpdate(const bool force = false)
          bool   cuw = CatchUpActive(side);
          bool   cu  = cuw && CatchUpReady(side) && !TsmCtBlocked(side) && !g_l2_on;
          // v1.295 价格锚点两段 / v1.294 浮亏分档：展示与实际加仓同源的间隔档位
-         bool   anc = (EnableAnchorGridV1 && !g_l2_on && !cu && CountL(side, GL()) > 0);
+         bool   anc = (EnableAnchorGridV2 && !g_l2_on && !cu && CountL(side, GL()) > 0);
          bool   rew = anc && AnchorRearActive(side);
          bool   shw = (!anc && !g_l2_on && !cu && ShallowSparseActive(side));
          bool   trw = (!anc && !g_l2_on && !cu && TrapModeActive(side));
@@ -7276,22 +7272,20 @@ void PanelUpdate(const bool force = false)
          else if(cuw && !cu)     ivtag = (TsmCtBlocked(side) ? "（补仓窗口开·状态机拦）" : "（补仓窗口开·三关未过）");
          else if(cu)             ivtag = "（补仓）";
          else if(rew)            ivtag = StringFormat("（锚点后段·当前%.0f点）", iv);
-         else if(anc)            ivtag = (EnableFixedLotV1 ? StringFormat("（锚点前段·封顶%d笔）", AnchorFrontMaxCountV1) : "（锚点前段·封顶0.1手）");
+         else if(anc)            ivtag = "（锚点前段·已弃用）";
          else if(trw)            ivtag = "（深套密集）";
          else if(shw)            ivtag = "（浅套稀松）";
          double trig = LastOrderOpenPrice(side, GL()) + ((side == SIDE_BUY) ? -iv : iv) * _Point;
          string blk = AddBlockReason(side, cnt);
          double rawNext = NextLot(side, cnt, GL());                       // v1.245：面板显示的"下次手数"走与实际加仓同源的刹车
-         // v1.307 前段封顶停单：固定手数模式按笔数封顶；非固定模式仍按下档手数>0.1判定
-         bool frontStopped = (anc && !rew && (
-                              (EnableFixedLotV1 ? (AnchorFrontMaxCountV1 > 0 && cnt >= AnchorFrontMaxCountV1)
-                                                : (AnchorFrontMaxLotV2 > 0.0 && rawNext > AnchorFrontMaxLotV2 + 1e-8))));
+         // v1.308 全局手数封顶：不分前后段，下一档手数>封顶线即停单（与实际加仓同源）
+         bool frontStopped = (GridMaxLotCapV1 > 0.0 && rawNext > GridMaxLotCapV1 + 1e-8);
          double showNext = (!cu && !g_l2_on) ? BrakeLotForMomentum(side, rawNext) : rawNext;
          showNext = GridDeepBrake(side, cnt, showNext);                    // v1.249：深度硬闸同源显示
          string brakeTag = (showNext < rawNext - 1e-8 ? "·刹车小档" : "");
          string nextTxt;
          if(frontStopped)
-            nextTxt = StringFormat("前段已封顶%d笔·停单等后段%s", (EnableFixedLotV1 ? AnchorFrontMaxCountV1 : (int)AnchorFrontMaxLotV2), (blk != "" ? " ⛔" + blk : ""));
+            nextTxt = StringFormat("已封顶%.2f手·永久停单%s", GridMaxLotCapV1, (blk != "" ? " ⛔" + blk : ""));
          else
             nextTxt = (showNext > 0.0
                        ? StringFormat("下次+%.2f@%s%.2f（%.0f点%s%s）%s", showNext,
@@ -7881,11 +7875,11 @@ int OnInit()
       ladd += (k > 1 ? "、" : "") + DoubleToString(L, 2);
    }
    PrintFormat("手数序列（前14笔）：%s", ladd);
-   if(EnableFixedLotV1)
-      PrintFormat("固定手数v1.307：开（主网格首单+加仓统一%.2f手，绕开38档阶梯；前段封顶%d笔后等后段；补仓/追势/链单独立通道按各自设定）",
-                  NormalizeLots(FixedLotValueV1), AnchorFrontMaxCountV1);
+   if(EnableFixedLotV2)
+      PrintFormat("固定手数v1.308：开（备用：主网格统一%.2f手，绕开38档阶梯）", NormalizeLots(FixedLotValueV2));
    else
-      PrintFormat("固定手数v1.307：关（退回38档阶梯）");
+      PrintFormat("固定手数v1.308：关（走38档阶梯；全局手数封顶%.2f手：下一档>%.2f即永久停单、不分前后段）",
+                  GridMaxLotCapV1, GridMaxLotCapV1);
    g_tc_auto_on  = false;                // v1.212：顺势链彻底禁用，运行时开关恒关（入口已 return false 双保险）
    // v1.183 追势单：全局变量名按 magic+品种隔离，重挂 EA / 换图表都保留当日计数
    g_rush_gv_cnt = "GP_RUSH_CNT_" + IntegerToString(MagicNumberV2) + "_" + _Symbol;
@@ -7912,9 +7906,8 @@ int OnInit()
    PrintFormat("手数-间隔联动：%s（v1.292默认关；第%d笔起，间隔200点×%.1f / 500点×%.1f；固定附加%.2f手）",
                (EnableLotGapLinkV2 ? "开" : "关"), LotGapLinkStartV2,
                1.0 + LotGapLinkFactorV3, 1.0 + LotGapLinkFactorV3 * 4.0, DeepAddLotsV2);
-   PrintFormat("价格锚点两段v1.307：%s（以首单开仓价为锚；未走够%.0f美元=前段，间隔原阶梯、前段封顶条件见固定手数开关那行；走够=后段，起始间隔%.0f点、每多开一笔+%.0f点累加(1000→1500→2000…)、后段手数同前段口径；v1.294浮亏分档%s）",
-               (EnableAnchorGridV1 ? "开" : "关"), AnchorMoveUSD_V6, AnchorRearGapPtsV2, AnchorRearGapStepV1,
-               (EnableAnchorGridV1 ? "让位" : "生效"));
+   PrintFormat("价格锚点两段v1.308：%s（用户要求不分前后端→默认关；开=旧前后段备用；关=走单数阶梯间隔、无后段续加）",
+               (EnableAnchorGridV2 ? "开" : "关"));
    PrintFormat("浮亏分档间隔v1.294：浅套稀松 %s（浮亏0~-%.0f刀且≥%d笔 → 间隔%.0f点）；深套密集 %s（浮亏≤-%.0f刀 → 间隔%.0f点；目标距现价%.0f点；分%d笔、单笔≤%.2f手、总量≤%.0f手；收敛缓冲%.0f点、收敛后单笔≤%.2f手）",
                (EnableShallowSparseV1 ? "开" : "关"), TrapTriggerLossV2, TrapStartCountV1, ShallowSparseGapPtsV1,
                (EnableTrapModeV1 ? "开" : "关"), TrapTriggerLossV2,

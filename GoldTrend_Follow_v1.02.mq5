@@ -1,13 +1,13 @@
 //+------------------------------------------------------------------+
 //|                                       GoldTrend_Follow_v1.02.mq5  |
 //|  顺势追击 EA v1.02                                                 |
-//|  多空永远各保底一笔 / 涨只加多跌只加空 / 篮子浮盈5美分全平           |
-//|  复用主线8分口径判单边 -> 触发只平逆势侧 / 仿主线深色面板+止盈指引线 |
+//|  纯顺势单边持仓(有多不开空/有空不开多) / 篮子浮盈30美分全平         |
+//|  空仓锚点动态跟随 / 今日已落袋随主线 / 深色面板+止盈指引线          |
 //|  独立于 GoldGrid_Pro(逆势网格), 魔术号998 与主线999隔离             |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
 #property version   "1.02"
-#property description "顺势追击v1.02：多空永远各保底一笔；涨只加多跌只加空，间隔100/200/500点；篮子浮盈5美分整方向全平；复用主线8分口径判单边，平逆势侧时保底单豁免；仿主线深色面板与止盈指引线。魔术号998，与主线999隔离"
+#property description "顺势追击v1.02：纯顺势单边持仓(有多不开空/有空不开多)；空仓锚点动态跟随现价；涨只加多跌只加空，间隔100/200/500点；篮子浮盈30美分整方向全平；面板显示多空与今日已落袋(随主线口径)；止盈指引线。魔术号998，与主线999隔离"
 
 #include <Trade/Trade.mqh>
 CTrade trade;
@@ -27,16 +27,16 @@ input int    MaxOrdersPerSide   = 38;     // 单边最大笔数(0=不限)
 input long   MagicNumber        = 998;    // 魔术号(与主线999隔离)
 input bool   ManageAllMagics    = false;  // false=只管本魔术号(推荐)
 input int    SlippagePoints     = 30;     // 允许滑点(点)
-input bool   SeedBothSides      = true;   // 挂上多空各开一笔(锁仓起步)；已有仓的那侧不重复开
-input bool   EnsureMinOne        = true;   // v1.02双向保底：任何清仓后某方向0笔→立即补回首单(0.01手)
+input bool   SeedBothSides      = false;  // [已废弃·纯顺势不用] 挂上多空各开一笔(锁仓起步)
+input bool   EnsureMinOne        = false;  // [已废弃·纯顺势不用] 双向保底：清仓后补回首单
 
-input group "===== 止盈（篮子合计 · 固定5美分） ====="
-input double TargetProfitCentsV3 = 5.0;    // 篮子止盈金额(美分,固定5美分)：某方向浮盈≥此值即整方向全平
+input group "===== 止盈（篮子合计 · 固定30美分） ====="
+input double TargetProfitCentsV4 = 30.0;   // 篮子止盈金额(美分,固定30美分)：某方向浮盈≥此值即整方向全平
 input bool   IncludeSwapInTP    = true;   // 止盈浮盈是否计入库存费
 input bool   ShowTpGuideLine    = true;   // 图表画多/空止盈指引线(仅显示,不改金额止盈逻辑)
 
 input group "===== 单边平逆势（复用主线8分口径） ====="
-input bool   EnableOneSideStop  = true;   // 单边分数达标时只平逆势侧
+input bool   EnableOneSideStop  = false;  // [已废弃·纯顺势不用] 单边分数达标只平逆势侧
 input double OneSideStopScore   = 8.0;    // 触发分数(主线大行情止损线=8)
 input int    OneSideStopHoldSec = 0;      // 分数需持续的秒数(0=立即平)
 input int    OneSideCoolSec     = 7200;   // 平后逆势侧停开秒数(2小时)
@@ -578,6 +578,16 @@ void EnsureBothSidesMinOne()
    if(SideCount(SIDE_SELL) == 0) OpenOne(SIDE_SELL, first);
 }
 
+// 纯顺势：多空都空仓时锚点动态跟随当前价
+//   价格从当前价涨/跌满第一档间隔才开首单，避免老锚点卡死；
+//   平仓后不会立刻开回原方向（须从新锚点再走满一个间隔）
+void RefreshFlatAnchors()
+{
+   if(SideCount(SIDE_BUY) > 0 || SideCount(SIDE_SELL) > 0) return;
+   g_anchor[SIDE_BUY]  = BidP();
+   g_anchor[SIDE_SELL] = AskP();
+}
+
 // 单边分数达标 → 只平逆势侧；平后该侧停开，分数回落并确认后恢复
 void CheckOneSideStop()
 {
@@ -635,14 +645,18 @@ void ProcessSide(const int side)
 {
    if(SideStopped(side)) return;
 
+   // 纯顺势单边持仓：反向有仓时不开本方向（有多不开空 / 有空不开多）
+   int other = (side == SIDE_BUY ? SIDE_SELL : SIDE_BUY);
+   if(SideCount(other) > 0) return;
+
    int cnt  = SideCount(side);
    double pl = SideProfitMoney(side);
 
    if(cnt > 0)
    {
-      if(pl >= TargetProfitCentsV3)
+      if(pl >= TargetProfitCentsV4)
       {
-         CloseSideAll(side, StringFormat("篮子止盈 浮盈%.2f美分≥固定目标%.0f美分", pl, TargetProfitCentsV3));
+         CloseSideAll(side, StringFormat("篮子止盈 浮盈%.2f美分≥固定目标%.0f美分", pl, TargetProfitCentsV4));
          return;
       }
       if(StopLossCentsPerSide > 0.0 && pl <= -StopLossCentsPerSide)
@@ -697,8 +711,8 @@ void DrawTpGuide(const int side, const string name, const color clr, const strin
    }
    double avg = SideAvgPrice(side);
    // 1手=1盎司：价格变动 $1 × 手数 = 盈亏 $1；赚 target 需变动 target/lots 美元
-   double tp = (side == SIDE_BUY) ? (avg + TargetProfitCentsV3 / 100.0 / lots)
-                                  : (avg - TargetProfitCentsV3 / 100.0 / lots);
+   double tp = (side == SIDE_BUY) ? (avg + TargetProfitCentsV4 / 100.0 / lots)
+                                  : (avg - TargetProfitCentsV4 / 100.0 / lots);
    tp = NormalizeDouble(tp, _Digits);
 
    int    secs = PeriodSeconds(PERIOD_CURRENT);
@@ -805,15 +819,10 @@ void PanelUpdate()
       return;
    }
 
-   const int W = 560;
-   const int H = 84;
-   const int px = PanelX, py = PanelY;
-   UI_Rect("TF_BG", px, py, W, H, CLR_BG);
-
-   string t[2];
-   color  c[2];
-   int    f[2];
-   bool   sp[2];
+   string t[3];
+   color  c[3];
+   int    f[3];
+   bool   sp[3];
 
    int cb = SideCount(SIDE_BUY), cs = SideCount(SIDE_SELL);
    double lb = SideLots(SIDE_BUY), ls = SideLots(SIDE_SELL);
@@ -829,8 +838,46 @@ void PanelUpdate()
                        cs, ls, ps, _Digits, g_anchor[SIDE_SELL], fs, GapForCount(cs), stopS);
    c[1] = CLR_DOWN; f[1] = 14; sp[1] = false;
 
+   double todayPnl = TodayRealizedPnL();
+   int    ti = (int)MathFloor(MathAbs(todayPnl) + 0.5);
+   string todayTxt = (todayPnl < 0 ? "-" : "+") + IntegerToString(ti) + " 美分";
+   t[2] = "今日已落袋 " + todayTxt + "   (北京" + IntegerToString(TodayCutHour) + "点切日,含手续费/库存费)";
+   c[2] = (todayPnl < 0 ? CLR_UP : CLR_TEXT); f[2] = 12; sp[2] = false;
+
+   // 自适应：宽度按实际文字像素测量，高度按行数求和，整体约束在图表可视区
+   int W = 0;
+   for(int i = 0; i < 3; i++)
+   {
+      if(sp[i]) continue;
+      TextSetFont("Microsoft YaHei", f[i], 0);
+      uint tw = 0, th = 0;
+      if(TextGetSize(t[i], tw, th) > 0 && (int)tw > W) W = (int)tw;
+   }
+   W += 36;
+   if(W < 220) W = 220;
+   int chartW = (int)ChartGetInteger(0, CHART_WIDTH_IN_PIXELS);
+   int chartH = (int)ChartGetInteger(0, CHART_HEIGHT_IN_PIXELS);
+   if(chartW <= 0) chartW = 800;
+   if(chartH <= 0) chartH = 600;
+   if(W > chartW - 16) W = chartW - 16;
+   if(W < 120) W = 120;
+
+   int H = 16;
+   for(int i = 0; i < 3; i++) H += (sp[i] ? 10 : 34);
+   if(H > chartH - 16) H = chartH - 16;
+
+   int px = PanelX, py = PanelY;
+   if(px < 0) px = 0;
+   if(py < 0) py = 0;
+   if(px + W > chartW) px = chartW - W;
+   if(py + H > chartH) py = chartH - H;
+   if(px < 0) px = 0;
+   if(py < 0) py = 0;
+
+   UI_Rect("TF_BG", px, py, W, H, CLR_BG);
+
    int cy = py + 8;
-   for(int i = 0; i < 2; i++)
+   for(int i = 0; i < 3; i++)
    {
       if(sp[i])
       {
@@ -906,9 +953,9 @@ int OnInit()
       return INIT_FAILED;
    }
 
-   PrintFormat("顺势追击v1.02 初始化：魔术号%d 双向保底=%s 间隔%.0f/%.0f/%.0f点 止盈固定%.0f美分 单边闸≥%d分平逆势(保底单豁免) 阶梯%d档",
-               MagicNumber, (EnsureMinOne ? "开" : "关"), Gap1Pts, Gap2Pts, Gap3Pts,
-               TargetProfitCentsV3, (int)OneSideStopScore, ArraySize(g_lots));
+   PrintFormat("顺势追击v1.02 初始化：魔术号%d 纯顺势单边持仓(有多不开空/有空不开多) 空仓锚点动态跟随 间隔%.0f/%.0f/%.0f点 止盈固定%.0f美分 今日已落袋随主线 阶梯%d档",
+               MagicNumber, Gap1Pts, Gap2Pts, Gap3Pts,
+               TargetProfitCentsV4, ArraySize(g_lots));
    return INIT_SUCCEEDED;
 }
 
@@ -925,13 +972,17 @@ bool ParseLots()
 
 void OnTick()
 {
-   if(SeedBothSides && !g_seeded) DoSeedBothSides();
-   CheckOneSideStop();
+   RefreshFlatAnchors();
    ProcessSide(SIDE_BUY);
    ProcessSide(SIDE_SELL);
-   EnsureBothSidesMinOne();
    UpdateTpGuideLines();
    PanelUpdate();
+}
+
+// 图表缩放/窗口尺寸变化时立即重算面板宽高与位置
+void OnChartEvent(const int id, const long &lparam, const double &dparam, const string &sparam)
+{
+   if(id == CHARTEVENT_CHART_CHANGE) PanelUpdate();
 }
 
 void OnDeinit(const int reason)

@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.317"
-#property description "v1.317修止损面板方向恒显示下跌(根因:触发全平后把计时用的g_bigstop_dir清零,面板又读它做>0?上涨:下跌→恒取下跌;新增独立显示快照g_bigstop_show_dir存触发方向,面板读它+实时dir兜底)+v1.316稳健方向修复+v1.315预测调加仓节奏+v1.314预测三刀加深+v1.313取消全部上限+v1.310大行情止损+v1.303分数硬闸+v1.282篮子止盈+v1.277裸奔"
+#property version   "1.318"
+#property description "v1.318止损改按行情恢复(用户要平仓后不等第二天、行情平稳即开;选冷却+分数双条件:停够2小时且分数回落到≤5分持续30秒才恢复开仓;切日仍作兜底;可关退回切日旧行为)+v1.317修止损面板方向恒显示下跌+v1.316稳健方向修复+v1.315预测调加仓节奏+v1.314预测三刀加深+v1.313取消全部上限+v1.310大行情止损+v1.303分数硬闸+v1.282篮子止盈+v1.277裸奔"
 
 #include <Trade\Trade.mqh>
 
@@ -153,13 +153,18 @@ input bool   StopAllOnBigTrendV2  = false;       // v1.277 认出大单边不再
 //                 强实时信号(≥4×ATR)也能升到7/8提前触发本闸与大行情止损，不再等H4/H1/M15收盘。参数V2后缀刷新图表旧值。
 input bool   EnableScoreBlockV2    = true;        // v1.303 分数独立硬闸总开关（开=分数≥7拦逆势首单+加仓，绕过裸奔总闸；关=维持完全裸奔；V2刷新图表旧值）
 input double ScoreBlockPtsV2       = 7.0;         // v1.303 硬闸触发分数（0-10，默认7；v1.314实时升分封顶解到8后强实时信号也能到7拦逆势；V2刷新图表旧值6）
-// v1.310 大行情止损：用户"增加止损，遇到大行情平仓止损，暂停开单"（讨论后选：分数判据触发 + 多空全平 + 当日停开）。
+// v1.310 大行情止损：用户"增加止损，遇到大行情平仓止损，暂停开单"（分数判据触发 + 只平逆势侧 + 停开）。
 //   独立于裸奔总闸 WideStallFree——分数达线且持续确认即触发，不受震荡放行短路；方向未明确(横盘dir=0)不触发。
-//   触发后多空两侧全平 + 停开到当日切日（北京时间 TodayCutHour），次日切日自动恢复；
+//   v1.318 用户改成：平仓只平逆势侧（顺势保留）；停开不再等第二天，最短冷却2小时且分数回落到≤5持续30秒即恢复开仓，切日仍作兜底。
 //   「停X单·放」强制放行按钮不能解除本止损（硬风控，防一键绕过）。
-input bool   EnableBigTrendStopV1   = true;        // v1.310 大行情止损总开关（开=分数≥阈值持续确认→多空全平+当日停开；关=无止损维持裸奔）
+input bool   EnableBigTrendStopV1   = true;        // v1.310 大行情止损总开关（开=分数≥阈值持续确认→只平逆势侧+停开；关=无止损维持裸奔）
 input double BigTrendStopScoreV1    = 8.0;         // v1.310 触发分数（0-10，默认8=强单边；v1.314起强实时≥4×ATR也能升到8直触发本闸，不必等收盘判据；v1.303的7分闸只拦逆势、本闸8分才全平）
 input int    BigTrendStopSecV1      = 60;          // v1.310 分数持续确认秒数（防抖，默认60秒；0=立即触发）
+// v1.318 用户要「平仓后不用等第二天、行情平稳即可再开」→ 按行情恢复：冷却+分数双条件（切日仍作兜底）。关=退回v1.317纯切日恢复。
+input bool   EnableStopResumeByMarketV1 = true;    // v1.318 按行情提前恢复开关（开=冷却满且分数≤阈值持续确认即恢复开仓；关=只靠切日恢复=旧行为）
+input int    StopResumeCoolSecV1    = 7200;        // v1.318 最短冷却秒数（默认7200=2小时；全平后至少停这么久才允许按行情恢复，防刚平就秒开）
+input double StopResumeScoreV1      = 5.0;         // v1.318 恢复分数阈值（0-10，默认5；分数回落到≤此值才算「没行情了」；必须明显低于触发8分留缓冲，防反复割肉）
+input int    StopResumeHoldSecV1    = 30;          // v1.318 恢复分数持续秒数（默认30；分数≤阈值需稳住这么久才恢复，避瞬时下探）
 // v1.265：用户改口径「放宽趋势节奏、只用大单预测预判单边、其他趋势不拦逆势、为了正常双向网格」
 //   → 恢复 v1.236「震荡全放」：只要大单预测(HaltActive)没触发，所有逆势闸一律放行，多空都按手数列表下。
 //   防套只剩两道：大单预测急停(HaltActive) + 28笔硬顶(MaxPositionsPerSideV6)。
@@ -476,7 +481,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.317"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.318"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -587,12 +592,14 @@ datetime g_combo_log_t[2]  = {0, 0};  // 组合止损日志限频（每侧）
 datetime g_combo_vol_log_t = 0;       // 波动异常日志限频
 bool     g_trap_settled[2] = {false, false}; // v1.293 深套收敛锁定：均价进目标区间后锁住，该侧不再追加大手数（浮亏回到阈值内自动解锁）
 
-// === v1.310 大行情止损：分数判据触发 → 多空全平 + 当日停开 ===
+// === v1.310 大行情止损：分数判据触发 → 只平逆势侧 + 停开（v1.318 按行情恢复）===
 datetime g_bigstop_until   = 0;       // 当日停开截止（切日时刻；0=未触发停开）
 int      g_bigstop_day     = 0;       // 触发所属切日编号（用于切日自动解除，避免跨日误清当日新触发）
 int      g_bigstop_dir     = 0;       // 分数持续计时对应的权威方向（方向变了重新计时）
 int      g_bigstop_show_dir= 0;       // v1.317 触发全平时的方向快照，专供面板显示（与计时用的 g_bigstop_dir 分离，避免触发清零导致面板恒显示"下跌"）
 datetime g_bigstop_since   = 0;       // 分数持续达标的起始时刻（0=未计时）
+datetime g_bigstop_trig    = 0;       // v1.318 本轮全平触发时刻（算最短冷却用；0=未触发）
+datetime g_bigstop_resume  = 0;       // v1.318 冷却满后分数首次≤恢复阈值的时刻（持续确认用；0=未开始确认）
 
 // === v1.268 动态上限状态（顺势恒基准，逆势随分数收紧） ===
 int      g_dyncap_level[2]  = {0, 0};  // 当前档位：0=基准 1=中(1.5手) 2=强(0.5手)
@@ -6381,14 +6388,28 @@ bool ScoreBlockHard(const int side)
 
 //------------------------------------------------------------------
 // v1.310 大行情止损：分数≥BigTrendStopScoreV1 且方向明确，持续 BigTrendStopSecV1 秒 →
-//   多空两侧全部市价平仓 + 停开到当日切日（北京时间 TodayCutHour），次日切日自动恢复。
-//   与 v1.303 分数硬闸区别：那道只拦逆势侧开单（7分），这道是 8分全平+全停（含顺势侧）。
+//   v1.318：只市价平掉逆势侧（顺势侧保留），随后停开；恢复不再只靠切日——
+//   最短冷却 StopResumeCoolSecV1(默认2小时)满、且分数回落到≤StopResumeScoreV1(默认5)持续
+//   StopResumeHoldSecV1(默认30秒)即提前恢复开仓；切日仍作兜底；开关关=退回旧切日恢复+旧双侧平的逻辑另需改回。
+//   与 v1.303 分数硬闸区别：那道只拦逆势侧开单（7分），这道触发后平逆势仓+全停开单。
 //   独立于 WideStallFree 裸奔总闸；不读 UniForceActive——强制放行按钮不能解除本止损。
 //   横盘 dir=0 不触发；方向变了重新计时；停开期内不再重复计时/平仓。
 //------------------------------------------------------------------
 bool BigTrendStopBlocks()
 {
    return (g_bigstop_until > 0 && TimeCurrent() < g_bigstop_until);
+}
+
+// v1.318 统一清理大行情止损的停开状态（切日兜底解除 / 按行情提前恢复 / OnInit 三处共用）
+void BigTrendStopClear()
+{
+   g_bigstop_until    = 0;
+   g_bigstop_day      = 0;
+   g_bigstop_since    = 0;
+   g_bigstop_dir      = 0;
+   g_bigstop_show_dir = 0;
+   g_bigstop_trig     = 0;
+   g_bigstop_resume   = 0;
 }
 
 void BigTrendStopGuard()
@@ -6401,19 +6422,37 @@ void BigTrendStopGuard()
    long   bjn  = (long)now + off + (long)RushDayShiftHours * 3600;
    int    day  = TodayCutDay((datetime)bjn);
 
-   // 停开到期（已跨过切日）→ 解除，清计时（只清属于旧切日的，避免误清新一天刚起的计时）
-   if(g_bigstop_until > 0 && now >= g_bigstop_until)
+   // === 停开期内 ===
+   if(g_bigstop_until > 0)
    {
-      g_bigstop_until = 0;
-      g_bigstop_day   = 0;
-      g_bigstop_since = 0;
-      g_bigstop_dir   = 0;
-      g_bigstop_show_dir = 0;   // v1.317 切日解除：同步清显示快照
-      Print("【大行情止损】已过切日 → 解除当日停开，恢复开单");
-      return;
+      // 切日兜底：过了切日无条件恢复（防趋势持续多日时永不复开；新模式关掉时这也成为唯一恢复途径）
+      if(now >= g_bigstop_until)
+      {
+         BigTrendStopClear();
+         Print("【大行情止损】已过切日 → 解除当日停开，恢复开单");
+         return;
+      }
+      // v1.318 按行情提前恢复：最短冷却已满 + 分数回落到阈值以下持续确认
+      if(EnableStopResumeByMarketV1 && g_bigstop_trig > 0 &&
+         now - g_bigstop_trig >= (datetime)StopResumeCoolSecV1)
+      {
+         int rdir = 0;
+         int rsc  = BigTrendScore(rdir);              // 每秒缓存，停开期内调用零额外开销
+         if(rdir == 0 || rsc <= (int)MathCeil(StopResumeScoreV1))
+         {
+            if(g_bigstop_resume == 0) g_bigstop_resume = now;
+            if(now - g_bigstop_resume >= (datetime)StopResumeHoldSecV1)
+            {
+               BigTrendStopClear();
+               PrintFormat("【大行情止损】冷却%d秒已满且分数回落至%d/10≤%.0f持续%d秒 → 行情平稳，提前恢复开仓（切日兜底仍有效）",
+                           StopResumeCoolSecV1, rsc, StopResumeScoreV1, StopResumeHoldSecV1);
+               return;
+            }
+         }
+         else g_bigstop_resume = 0;                   // 分数又升回去 → 重置恢复确认
+      }
+      return;                                         // 仍停开：维持封锁，不再计时、不再平仓
    }
-   // 停开期内：维持封锁，不再计时、不再平仓
-   if(BigTrendStopBlocks()) return;
 
    int dir = 0;
    int sc  = BigTrendScore(dir);                 // 权威方向+分数（含实时升分；横盘清0）
@@ -6431,7 +6470,7 @@ void BigTrendStopGuard()
    }
    if(now - g_bigstop_since < (datetime)BigTrendStopSecV1) return;   // 持续确认未够，防抖
 
-   // 分数持续达标 → 多空全平 + 停开到下一切日
+   // 分数持续达标 → 多空全平 + 停开到下一切日（v1.318：切日仅作兜底，正常按行情提前恢复）
    long cutBJ = (long)(day + 1) * 86400 + (long)TodayCutHour * 3600;
    datetime cutSrv = (datetime)(cutBJ - off - (long)RushDayShiftHours * 3600);
    if(cutSrv <= now) cutSrv = now + 1;
@@ -6439,11 +6478,14 @@ void BigTrendStopGuard()
    g_bigstop_day   = day;
    g_bigstop_since = 0;
    g_bigstop_dir   = 0;
-   g_bigstop_show_dir = dir;   // v1.317 保存触发方向快照供面板显示（计时用的 g_bigstop_dir 仍清零，不影响重新计时逻辑）
-   PrintFormat("【大行情止损】单边%s %d/10分持续%d秒（≥%.0f）→ 多空两侧全平+停开至 %s（切日自动恢复；强制放行不可解）",
-               (dir > 0 ? "上涨" : "下跌"), sc, BigTrendStopSecV1, BigTrendStopScoreV1, TimeToString(cutSrv));
-   CloseSide(SIDE_BUY,  "大行情止损");
-   CloseSide(SIDE_SELL, "大行情止损");
+   g_bigstop_show_dir = dir;   // v1.317 保存触发方向快照供面板显示
+   g_bigstop_trig     = now;   // v1.318 记触发时刻，用于最短冷却计时
+   g_bigstop_resume   = 0;     // v1.318 恢复确认重新开始
+   int advSide = (dir > 0 ? SIDE_SELL : SIDE_BUY);   // v1.318 只平逆势侧：预测涨→平空、预测跌→平多；顺势侧保留
+   PrintFormat("【大行情止损】单边%s %d/10分持续%d秒（≥%.0f）→ 只平逆势%s（顺势保留）+停开（最短%d秒且分数≤%.0f持续%d秒可提前恢复；切日 %s 兜底；强制放行不可解）",
+               (dir > 0 ? "上涨" : "下跌"), sc, BigTrendStopSecV1, BigTrendStopScoreV1,
+               (dir > 0 ? "空" : "多"), StopResumeCoolSecV1, StopResumeScoreV1, StopResumeHoldSecV1, TimeToString(cutSrv));
+   CloseSide(advSide, "大行情止损");
 }
 
 bool CanOpenNew(const int side, const bool l2first = false)
@@ -7081,11 +7123,11 @@ void PanelUpdate(const bool force = false)
    // v1.312 面板分数行全面对齐真实生效闸（用户"面板和实际逻辑对不上"）：
    //   旧口径 GuardBlockFirst=5/Add=4 早被裸奔总闸 WideStallFree 短路、根本不拦；HaltActive 恒false
    //   (StopAllOnBigTrendV2=false)，那套急停文案是死代码。全删，改为只反映当前真正生效的两道独立闸：
-   //     ①v1.310 大行情止损：分数≥BigTrendStopScoreV1(8)持续BigTrendStopSecV1秒 → 多空全平+当日停开
+   //     ①v1.310 大行情止损：分数≥BigTrendStopScoreV1(8)持续BigTrendStopSecV1秒 → 只平逆势侧+停开（v1.318按行情/切日恢复）
    //     ②v1.303 分数独立硬闸：分数≥ScoreBlockPtsV2(7)且方向明确 → 拦逆势侧首单+加仓
    //   两道都是独立开关(EnableBigTrendStopV1/EnableScoreBlockV2)，不受 g_guard_on/g_big_on 控制，
    //   故删掉"守卫关闭=全部放行"的误导文案。
-   bool bStopHeld = BigTrendStopBlocks();                                             // 已触发：全平+当日停开中
+   bool bStopHeld = BigTrendStopBlocks();                                             // 已触发：只平逆势+停开中
    bool bStopCnt  = (EnableBigTrendStopV1 && !bStopHeld && g_bigstop_since > 0);      // 8分达标、持续确认中
    bool bScoreBlk = (EnableScoreBlockV2 && ScoreBlockPtsV2 > 0.0 && dir != 0 &&
                      sc >= (int)MathCeil(ScoreBlockPtsV2));                            // 7分硬闸达标
@@ -7095,13 +7137,24 @@ void PanelUpdate(const bool force = false)
       //   >0?上涨:下跌 恒取"下跌"。改读触发时的方向快照 g_bigstop_show_dir；快照异常为0时用实时 dir 兜底。
       string stopDir = (g_bigstop_show_dir != 0 ? (g_bigstop_show_dir > 0 ? "上涨" : "下跌")
                                                 : (dir > 0 ? "上涨" : (dir < 0 ? "下跌" : "方向未明")));
-      gtxt = StringFormat("大行情止损   %d/10 分   单边%s   多空已全平·当日停开（切日恢复）",
-                          sc, stopDir);
+      string advTxt  = (g_bigstop_show_dir > 0 ? "空" : (g_bigstop_show_dir < 0 ? "多" : "逆势"));
+      string resumeTxt;
+      if(EnableStopResumeByMarketV1 && g_bigstop_trig > 0)
+      {
+         long cooled = (long)(TimeCurrent() - g_bigstop_trig);
+         if(cooled < (long)StopResumeCoolSecV1)
+            resumeTxt = StringFormat("冷却%d/%ds", (int)cooled, StopResumeCoolSecV1);
+         else
+            resumeTxt = StringFormat("冷却满·等分数≤%.0f稳%d秒", StopResumeScoreV1, StopResumeHoldSecV1);
+      }
+      else resumeTxt = StringFormat("至%s切日", TimeToString(g_bigstop_until, TIME_DATE|TIME_MINUTES));
+      gtxt = StringFormat("大行情止损   %d/10 分   单边%s   只平%s·停开中（%s）",
+                          sc, stopDir, advTxt, resumeTxt);
       gclr = CLR_STOP;
    }
    else if(bStopCnt)
    {
-      gtxt = StringFormat("大行情止损确认   %d/10 分   %d/%ds（够即全平+当日停开）",
+      gtxt = StringFormat("大行情止损确认   %d/10 分   %d/%ds（够即只平逆势+停开）",
                           sc, (int)(TimeCurrent() - g_bigstop_since), BigTrendStopSecV1);
       gclr = CLR_STOP;
    }
@@ -7743,9 +7796,13 @@ void PanelUpdate(const bool force = false)
       }
       if(BigTrendStopBlocks())
       {
-         alarmTxt += "大行情止损·当日停开 · ";
-         alarmTip += StringFormat("\n分数≥%.0f持续%d秒触发：多空已全平，停开至 %s（切日自动恢复；强制放行不可解）",
-                                  BigTrendStopScoreV1, BigTrendStopSecV1, TimeToString(g_bigstop_until));
+         alarmTxt += "大行情止损·停开中 · ";
+         string aStopDir = (g_bigstop_show_dir > 0 ? "上涨(已平空)" : (g_bigstop_show_dir < 0 ? "下跌(已平多)" : "已平逆势"));
+         string aResume = (EnableStopResumeByMarketV1
+                           ? StringFormat("最短%d秒后分数≤%.0f稳%d秒可提前恢复；切日兜底", StopResumeCoolSecV1, StopResumeScoreV1, StopResumeHoldSecV1)
+                           : StringFormat("停开至 %s 切日恢复", TimeToString(g_bigstop_until)));
+         alarmTip += StringFormat("\n分数≥%.0f持续%d秒触发：单边%s，只平逆势侧（顺势保留）；%s（强制放行不可解）",
+                                  BigTrendStopScoreV1, BigTrendStopSecV1, aStopDir, aResume);
       }
       if(UniForceActive(SIDE_BUY) || UniForceActive(SIDE_SELL))
       {
@@ -8012,11 +8069,7 @@ int OnInit()
    g_combo_day_id    = 0;
    for(int cs = 0; cs < 2; cs++) { g_combo_side_lock[cs] = 0; g_combo_rev_since[cs] = 0; g_combo_rev_dir[cs] = 0; }
    // v1.310 大行情止损状态归零（重挂=无停开、无计时）
-   g_bigstop_until = 0;
-   g_bigstop_day   = 0;
-   g_bigstop_dir   = 0;
-   g_bigstop_since = 0;
-   g_bigstop_show_dir = 0;   // v1.317 显示快照归零
+   BigTrendStopClear();     // v1.318 统一清（含新增的 trig/resume；v1.317 show_dir 一并清）
    // v1.268 动态上限状态归零（重挂=从基准档起算）
    for(int dc = 0; dc < 2; dc++) { g_dyncap_level[dc] = 0; g_dyncap_since[dc] = 0; g_dyncap_log_t[dc] = 0; }
    for(int dc = 0; dc < 2; dc++) { g_dg_gap[dc] = 0.0; g_dg_log_t[dc] = 0; g_dg_last_tf[dc] = 1.0; }  // v1.270 动态网格
@@ -8117,8 +8170,11 @@ int OnInit()
                GuardStopAllScoreV4, GuardStopAllMinutes);
    PrintFormat("分数独立硬闸v1.303：%s（分数≥%.0f且逆势侧 → 拦首单+加仓，绕过裸奔总闸；分数<%.0f维持裸奔；强制放行让行）",
                (EnableScoreBlockV2 ? "开" : "关"), ScoreBlockPtsV2, ScoreBlockPtsV2);
-   PrintFormat("大行情止损v1.310：%s（分数≥%.0f持续%d秒 → 多空全平+停开至当日切日，次日自动恢复；绕过裸奔总闸、强制放行不可解；与7分逆势闸独立）",
-               (EnableBigTrendStopV1 ? "开" : "关"), BigTrendStopScoreV1, BigTrendStopSecV1);
+   PrintFormat("大行情止损v1.318：%s（分数≥%.0f持续%d秒 → 只平逆势侧+停开；恢复：%s；绕过裸奔总闸、强制放行不可解；与7分逆势闸独立）",
+               (EnableBigTrendStopV1 ? "开" : "关"), BigTrendStopScoreV1, BigTrendStopSecV1,
+               (EnableStopResumeByMarketV1
+                ? StringFormat("按行情：停≥%d秒且分数≤%.0f稳%d秒即复开（切日兜底）", StopResumeCoolSecV1, StopResumeScoreV1, StopResumeHoldSecV1)
+                : "仅切日恢复(旧行为)"));
    PrintFormat("急停快线：%s（A 三根推进≥2.0×ATR 且拉伸≥2.0×ATR 同向 / B 三根推进≥1.5×ATR 且连续≥%d 根同向收盘；命中任一即双向停单）",
                (GuardFastStop ? "开" : "关"), ConsecutiveCloses);
    PrintFormat("冲突急停：%s（单向判据 ≥%d 个但净分 ≤%d → 双向停单；续期上限 %d 次）",
@@ -8448,7 +8504,7 @@ void OnTick()
    ManageGuard();
    GuardHeartbeat();
    ComboRiskGuard();     // v1.267 组合止损栈：5层风控，基于净值，产出平仓+自己的封锁（总开关默认关）
-   BigTrendStopGuard();  // v1.310 大行情止损：分数≥8持续60秒 → 多空全平+当日停开（独立于裸奔总闸）
+   BigTrendStopGuard();  // v1.310 大行情止损：分数≥8持续60秒 → 只平逆势侧+停开（v1.318 按行情恢复；独立于裸奔总闸）
    UpdateDynCap();       // v1.268 动态上限：顺势恒3.0基准，逆势随分数收紧（只改 g_cap_side，不碰旧闸）
    DynGridCompute();     // v1.270 动态网格间隔：ATR×K×ADX五档 + 多空独立 + 连加保护 + 波动异常 + 平滑恢复（只写间隔+现成封锁出口）
    TrendCsvSample();

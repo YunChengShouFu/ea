@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.302"
-#property description "v1.302新增6分独立硬闸(用户选推荐:分数≥6且逆势侧→拦首单+加仓,绕过裸奔总闸WideStallFree;强制放行UniForce让行;其<6维持裸奔)+面板分数行常显(移出明细隐藏);v1.301后段触发100美元;v1.298删超线解锁按钮;v1.296前段0.1停单;v1.295价格锚点两段;v1.285止损全关;v1.282篮子止盈;v1.277裸奔"
+#property version   "1.303"
+#property description "v1.303分数独立硬闸阈值6→7(用户要求改成7分禁逆势;实时升分封顶6到不了7,须收盘判据本身≥7分即H4/H1/M15确认强单边才拦,更稳不易被秒级急冲误触发;参数换后缀V2刷新图表旧值)+v1.302面板分数行常显(移出明细隐藏);v1.301后段触发100美元;v1.298删超线解锁按钮;v1.296前段0.1停单;v1.295价格锚点两段;v1.285止损全关;v1.282篮子止盈;v1.277裸奔"
 
 #include <Trade\Trade.mqh>
 
@@ -124,11 +124,13 @@ input bool   EnableTpFirewall   = true;          // 已有均价盈利达标时�
 input group "===== 大单边预测（核心） ====="
 input bool   EnableBigTrendGuard  = true;        // 启用大单边预测
 input bool   StopAllOnBigTrendV2  = false;       // v1.277 认出大单边不再自动双向停单(只读分数不动作):关=HaltActive恒false→8道逆势闸也全放(裸奔),判据继续算分面板照显;V2重置图表旧值true
-// v1.302 6分独立硬闸：用户要在裸奔框架下单独加一道「分数≥6就禁逆势」保护。
-//   不走 WideStallFree 震荡全放总闸——分数到线直接拦逆势侧首单+加仓；分数<6维持裸奔全放。
+// v1.303 分数独立硬闸：用户要在裸奔框架下单独加一道「分数≥7就禁逆势」保护（阈值由6上调到7）。
+//   不走 WideStallFree 震荡全放总闸——分数到线直接拦逆势侧首单+加仓；分数<7维持裸奔全放。
 //   面板「停X单·放」强制放行期(UniForceActive)让行，尊重手动干预；顺势侧不受影响。
-input bool   EnableScore6BlockV1   = true;        // v1.302 6分独立硬闸总开关（开=分数≥6拦逆势首单+加仓，绕过裸奔总闸；关=维持v1.301完全裸奔）
-input double Score6BlockPtsV1      = 6.0;         // v1.302 硬闸触发分数（0-10，默认6；升分封顶RealtimeBoostCap=6，故6=升分打满那一档才拦）
+//   v1.303 关键：实时升分封顶RealtimeBoostCap=6，永远到不了7 → 7分闸只在收盘判据(ComputeFeatures)本身算出≥7时才拦，
+//                 即H4/H1/M15确认的强单边才触发，比旧6分更稳、不易被秒级急冲误触发。参数换V2后缀刷新图表旧值6。
+input bool   EnableScoreBlockV2    = true;        // v1.303 分数独立硬闸总开关（开=分数≥7拦逆势首单+加仓，绕过裸奔总闸；关=维持完全裸奔；V2刷新图表旧值）
+input double ScoreBlockPtsV2       = 7.0;         // v1.303 硬闸触发分数（0-10，默认7；升分封顶6到不了7，须收盘判据本身≥7才拦；V2刷新图表旧值6）
 // v1.265：用户改口径「放宽趋势节奏、只用大单预测预判单边、其他趋势不拦逆势、为了正常双向网格」
 //   → 恢复 v1.236「震荡全放」：只要大单预测(HaltActive)没触发，所有逆势闸一律放行，多空都按手数列表下。
 //   防套只剩两道：大单预测急停(HaltActive) + 28笔硬顶(MaxPositionsPerSideV5)。
@@ -455,7 +457,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.302"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.303"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -6208,28 +6210,28 @@ bool ComboBlocksOpen(const int side)
 }
 
 //------------------------------------------------------------------
-// v1.302 6分独立硬闸：分数≥Score6BlockPtsV1 且权威方向明确、该侧为逆势侧 → 拦首单+加仓。
+// v1.303 分数独立硬闸：分数≥ScoreBlockPtsV2(=7) 且权威方向明确、该侧为逆势侧 → 拦首单+加仓。
 //   与现有逆势闸的关键区别：不经过 WideStallFree() 裸奔总闸——分数到线直接拦。
-//   ——分数<6 完全裸奔（维持v1.301行为）；分数≥6 只拦逆势侧，顺势侧照常。
+//   ——分数<7 完全裸奔；分数≥7 只拦逆势侧，顺势侧照常。
 //   ——面板「停X单·放」强制放行期(UniForceActive)让行，尊重用户手动干预。
-//   ——BigTrendScore 含实时升分、封顶RealtimeBoostCap=6，故6=升分打满档；分数由判据算，不因裸奔清零。
+//   ——v1.303：实时升分封顶6到不了7，7分只由收盘判据(ComputeFeatures)算出，即H4/H1/M15确认的强单边才触发。
 //------------------------------------------------------------------
-bool Score6HardBlock(const int side)
+bool ScoreBlockHard(const int side)
 {
-   if(!EnableScore6BlockV1) return false;
-   if(Score6BlockPtsV1 <= 0.0) return false;
+   if(!EnableScoreBlockV2) return false;
+   if(ScoreBlockPtsV2 <= 0.0) return false;
    if(UniForceActive(side)) return false;              // 强制放行期让行
    int dir = 0;
    int sc  = BigTrendScore(dir);                       // 权威方向+分数（含实时升分）
    if(dir == 0) return false;                          // 方向未明确不拦
    if(DirOf(side) == dir) return false;                // 顺势侧不拦
-   if(sc < (int)MathCeil(Score6BlockPtsV1)) return false;
-   static datetime s6_log = 0;
-   if(TimeCurrent() - s6_log >= 30)
+   if(sc < (int)MathCeil(ScoreBlockPtsV2)) return false;
+   static datetime sb_log = 0;
+   if(TimeCurrent() - sb_log >= 30)
    {
-      s6_log = TimeCurrent();
-      PrintFormat("【6分硬闸】停%s首单+加仓：单边%s %d/10分（≥%.0f，绕过裸奔总闸；分数回落或点强制放行可解）",
-                  (side == SIDE_BUY ? "多" : "空"), (dir > 0 ? "上涨" : "下跌"), sc, Score6BlockPtsV1);
+      sb_log = TimeCurrent();
+      PrintFormat("【分数硬闸】停%s首单+加仓：单边%s %d/10分（≥%.0f，绕过裸奔总闸；分数回落或点强制放行可解）",
+                  (side == SIDE_BUY ? "多" : "空"), (dir > 0 ? "上涨" : "下跌"), sc, ScoreBlockPtsV2);
    }
    return true;
 }
@@ -6238,8 +6240,8 @@ bool CanOpenNew(const int side, const bool l2first = false)
 {
    if(g_paused) return false;
 
-   // v1.302 6分独立硬闸：放在所有闸最前面、且不读 WideStallFree——裸奔框架下分数≥6仍拦逆势侧。
-   if(Score6HardBlock(side)) return false;
+   // v1.303 分数独立硬闸：放在所有闸最前面、且不读 WideStallFree——裸奔框架下分数≥7仍拦逆势侧。
+   if(ScoreBlockHard(side)) return false;
 
    // v1.267 组合止损栈硬闸：日熔断/波动异常/单侧封锁 → 首单+加仓一律不开（顺势链/追势单另在各自入口拦）
    if(ComboBlocksOpen(side)) return false;
@@ -7852,8 +7854,8 @@ int OnInit()
    PrintFormat("大单边预测：%s  逆势停加 %d/10 分 / 逆势停首单 %d/10 分 / 双向停单 %d/10 分（保持 %d 分钟）",
                (EnableBigTrendGuard ? "开启" : "关闭"), GuardBlockAddScoreV2, GuardBlockFirstScoreV2,
                GuardStopAllScoreV4, GuardStopAllMinutes);
-   PrintFormat("6分独立硬闸v1.302：%s（分数≥%.0f且逆势侧 → 拦首单+加仓，绕过裸奔总闸；分数<%.0f维持裸奔；强制放行让行）",
-               (EnableScore6BlockV1 ? "开" : "关"), Score6BlockPtsV1, Score6BlockPtsV1);
+   PrintFormat("分数独立硬闸v1.303：%s（分数≥%.0f且逆势侧 → 拦首单+加仓，绕过裸奔总闸；分数<%.0f维持裸奔；强制放行让行）",
+               (EnableScoreBlockV2 ? "开" : "关"), ScoreBlockPtsV2, ScoreBlockPtsV2);
    PrintFormat("急停快线：%s（A 三根推进≥2.0×ATR 且拉伸≥2.0×ATR 同向 / B 三根推进≥1.5×ATR 且连续≥%d 根同向收盘；命中任一即双向停单）",
                (GuardFastStop ? "开" : "关"), ConsecutiveCloses);
    PrintFormat("冲突急停：%s（单向判据 ≥%d 个但净分 ≤%d → 双向停单；续期上限 %d 次）",

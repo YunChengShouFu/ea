@@ -1,13 +1,13 @@
 //+------------------------------------------------------------------+
 //|                                       GoldTrend_Follow_v1.02.mq5  |
 //|  顺势追击 EA v1.02                                                 |
-//|  多空永远各保底一笔 / 涨只加多跌只加空 / 篮子浮盈10美分全平          |
+//|  多空永远各保底一笔 / 涨只加多跌只加空 / 篮子浮盈1美分全平           |
 //|  复用主线8分口径判单边 -> 触发只平逆势侧 / 仿主线深色面板+止盈指引线 |
 //|  独立于 GoldGrid_Pro(逆势网格), 魔术号998 与主线999隔离             |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
 #property version   "1.02"
-#property description "顺势追击v1.02：多空永远各保底一笔；涨只加多跌只加空，间隔100/200/500点；篮子浮盈10美分整方向全平；复用主线8分口径判单边，平逆势侧时保底单豁免；仿主线深色面板与止盈指引线。魔术号998，与主线999隔离"
+#property description "顺势追击v1.02：多空永远各保底一笔；涨只加多跌只加空，间隔100/200/500点；篮子浮盈1美分整方向全平；复用主线8分口径判单边，平逆势侧时保底单豁免；仿主线深色面板与止盈指引线。魔术号998，与主线999隔离"
 
 #include <Trade/Trade.mqh>
 CTrade trade;
@@ -30,8 +30,8 @@ input int    SlippagePoints     = 30;     // 允许滑点(点)
 input bool   SeedBothSides      = true;   // 挂上多空各开一笔(锁仓起步)；已有仓的那侧不重复开
 input bool   EnsureMinOne        = true;   // v1.02双向保底：任何清仓后某方向0笔→立即补回首单(0.01手)
 
-input group "===== 止盈（篮子合计 · 固定10美分） ====="
-input double TargetProfitCents  = 10.0;   // 篮子止盈金额(美分,固定10美分)：某方向浮盈≥此值即整方向全平
+input group "===== 止盈（篮子合计 · 固定1美分） ====="
+input double TargetProfitCentsV2 = 1.0;    // 篮子止盈金额(美分,固定1美分)：某方向浮盈≥此值即整方向全平
 input bool   IncludeSwapInTP    = true;   // 止盈浮盈是否计入库存费
 input bool   ShowTpGuideLine    = true;   // 图表画多/空止盈指引线(仅显示,不改金额止盈逻辑)
 
@@ -587,9 +587,9 @@ void ProcessSide(const int side)
 
    if(cnt > 0)
    {
-      if(pl >= TargetProfitCents)
+      if(pl >= TargetProfitCentsV2)
       {
-         CloseSideAll(side, StringFormat("篮子止盈 浮盈%.2f美分≥固定目标%.0f美分", pl, TargetProfitCents));
+         CloseSideAll(side, StringFormat("篮子止盈 浮盈%.2f美分≥固定目标%.0f美分", pl, TargetProfitCentsV2));
          return;
       }
       if(StopLossCentsPerSide > 0.0 && pl <= -StopLossCentsPerSide)
@@ -644,8 +644,8 @@ void DrawTpGuide(const int side, const string name, const color clr, const strin
    }
    double avg = SideAvgPrice(side);
    // 1手=1盎司：价格变动 $1 × 手数 = 盈亏 $1；赚 target 需变动 target/lots 美元
-   double tp = (side == SIDE_BUY) ? (avg + TargetProfitCents / 100.0 / lots)
-                                  : (avg - TargetProfitCents / 100.0 / lots);
+   double tp = (side == SIDE_BUY) ? (avg + TargetProfitCentsV2 / 100.0 / lots)
+                                  : (avg - TargetProfitCentsV2 / 100.0 / lots);
    tp = NormalizeDouble(tp, _Digits);
 
    int    secs = PeriodSeconds(PERIOD_CURRENT);
@@ -779,9 +779,9 @@ void PanelUpdate()
 
    t[6] = "";  c[6] = CLR_LINE; f[6] = 1; sp[6] = true;
    double avgB = SideAvgPrice(SIDE_BUY), avgS = SideAvgPrice(SIDE_SELL);
-   string tpB = (cb > 0 && lb > 0) ? StringFormat("%.*f", _Digits, avgB + TargetProfitCents / 100.0 / lb) : "--";
-   string tpS = (cs > 0 && ls > 0) ? StringFormat("%.*f", _Digits, avgS - TargetProfitCents / 100.0 / ls) : "--";
-   t[7] = StringFormat("止盈 固定%.0f美分  多线%s  空线%s", TargetProfitCents, tpB, tpS);
+   string tpB = (cb > 0 && lb > 0) ? StringFormat("%.*f", _Digits, avgB + TargetProfitCentsV2 / 100.0 / lb) : "--";
+   string tpS = (cs > 0 && ls > 0) ? StringFormat("%.*f", _Digits, avgS - TargetProfitCentsV2 / 100.0 / ls) : "--";
+   t[7] = StringFormat("止盈 固定%.0f美分  多线%s  空线%s", TargetProfitCentsV2, tpB, tpS);
    c[7] = CLR_TEXT; f[7] = 9; sp[7] = false;
    t[8] = StringFormat("单边闸≥%d分平逆势(平后停开%ds/分数<%g恢复)  间隔%.0f/%.0f/%.0f点",
                        (int)OneSideStopScore, OneSideCoolSec, OneSideResumeScore, Gap1Pts, Gap2Pts, Gap3Pts);
@@ -866,7 +866,7 @@ int OnInit()
 
    PrintFormat("顺势追击v1.02 初始化：魔术号%d 双向保底=%s 间隔%.0f/%.0f/%.0f点 止盈固定%.0f美分 单边闸≥%d分平逆势(保底单豁免) 阶梯%d档",
                MagicNumber, (EnsureMinOne ? "开" : "关"), Gap1Pts, Gap2Pts, Gap3Pts,
-               TargetProfitCents, (int)OneSideStopScore, ArraySize(g_lots));
+               TargetProfitCentsV2, (int)OneSideStopScore, ArraySize(g_lots));
    return INIT_SUCCEEDED;
 }
 

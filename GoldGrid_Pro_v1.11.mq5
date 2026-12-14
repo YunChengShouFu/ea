@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.325"
-#property description "v1.325保护全关(用户要求不要任何强平/熔断,只靠评分拦截):关7分平逆势(换V4刷新)+关最后防线25%整侧强平+熔断(换V2刷新)+关只减不加12%+撤面板平逆势按钮;仅保留6分禁逆势闸+评分拦截+止盈解套。无自动止损,一次单边可亏光本金。+v1.324单数间隔第21笔起递增(500起每笔+250)+v1.322分数闸+v1.320快慢分档+v1.319降敏+v1.318恢复+v1.316稳健方向+v1.314预测加深+v1.282篮子止盈+v1.277裸奔"
+#property version   "1.326"
+#property description "v1.326递增彻底优先:废掉深套TrapMode的MathMin压间隔(原750后一进深套被砍回100),第21笔起递增500→750→1000…一路到底,深套仅保留手数反推;面板标签同步+v1.325保护全关(只靠评分拦截,无自动止损一次单边可亏光本金)+v1.324单数间隔递增+v1.322分数闸+v1.320快慢分档+v1.319降敏+v1.318恢复+v1.316稳健方向+v1.314预测加深+v1.282篮子止盈+v1.277裸奔"
 
 #include <Trade\Trade.mqh>
 
@@ -487,7 +487,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.325"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.326"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -6922,7 +6922,10 @@ void ManageSide(const int side)
    if(shallow) interval = MathMax(interval, ShallowSparseGapPtsV1);
    // v1.292 深套专用：v1.295开启时让位（trap恒false）
    bool trap = (!anchor_on && !g_l2_on && !catch_up && TrapModeActive(side));
-   if(trap) interval = MathMin(interval, TrapGapPtsV1);
+   // v1.326：用户要求递增彻底优先——深套不再把间隔砍到 TrapGapPtsV1(100点)，
+   //   否则第22笔递增到750后一进深套就被 MathMin 压回100（用户反馈"递增只生效一次"）。
+   //   现在深套侧间隔照走 CountGapPoints 递增(500→750→1000…)，仅手数反推 TrapLotForNext 仍生效。
+   //   if(trap) interval = MathMin(interval, TrapGapPtsV1);   // v1.326 已废，保留参数备查/回退
    if(catch_up) interval = MathMin(interval, CatchUpSpacing());
    // v1.315 用 v1.314 预测分数调加仓节奏：逆势侧分数越高、加仓间隔越大（少铺单慢摊平）；
    //   放在 anchor/trap/catch_up 之后，只对最终基础间隔乘倍率；补仓(catch_up)是密间隔抄底，排除在外不拉大。
@@ -7601,7 +7604,8 @@ void PanelUpdate(const bool force = false)
          bool   trw = (!anc && !g_l2_on && !cu && TrapModeActive(side));
          if(rew) iv = AnchorRearGapNow(side, GL());
          if(shw) iv = MathMax(iv, ShallowSparseGapPtsV1);
-         if(trw) iv = MathMin(iv, TrapGapPtsV1);
+         // v1.326：深套不再压间隔（与实际加仓路径一致），递增一路走到底
+         // if(trw) iv = MathMin(iv, TrapGapPtsV1);
          if(cu)  iv = MathMin(iv, CatchUpSpacing());
          string ivtag = "";
          if(g_l2_on && cuw)      ivtag = "（二层开·不补仓）";
@@ -7609,7 +7613,7 @@ void PanelUpdate(const bool force = false)
          else if(cu)             ivtag = "（补仓）";
          else if(rew)            ivtag = StringFormat("（锚点后段·当前%.0f点）", iv);
          else if(anc)            ivtag = "（锚点前段·已弃用）";
-         else if(trw)            ivtag = "（深套密集）";
+         else if(trw)            ivtag = "（深套·递增不压间隔）";   // v1.326：深套不再压回100点
          else if(shw)            ivtag = "（浅套稀松）";
          double trig = LastOrderOpenPrice(side, GL()) + ((side == SIDE_BUY) ? -iv : iv) * _Point;
          string blk = AddBlockReason(side, cnt);
@@ -8232,6 +8236,7 @@ int OnInit()
                CountGapIncStartV1, CountGapIncStepV1, CountGapIncStartV1,
                CountGapIncStartV1+CountGapIncStepV1, CountGapIncStartV1+2*CountGapIncStepV1,
                (CountGapIncCapV1 > 0.0 ? StringFormat("%.0f点", CountGapIncCapV1) : "不封顶"));
+   Print("递增优先v1.326：深套不再把加仓间隔砍到100点(原TrapMode的MathMin已废)，第21笔起递增500→750→1000…一路走到底；深套仅保留手数反推TrapLotForNext。用户反馈原递增只生效一次(750后回100)");
    PrintFormat("预测调节奏v1.315：%s（仅逆势侧）分数≥%.0f起拉大加仓间隔→%.0f分×%.1f倍；顺势/横盘/低分不变、手数结构不动",
                (EnablePredictGapV1 ? "开" : "关"), PredictGapStartScoreV1, PredictGapFullScoreV1, PredictGapMaxMultV1);
    PrintFormat("稳健方向v1.316：%s（关=退回v1.315瞬时回撤即可翻方向）；现价回撤/直冲与收盘方向相反时需≥%.1f×ATR才算真反转才翻向，上涨途中回调不再被判下跌全平",

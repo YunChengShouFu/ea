@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.322"
-#property description "v1.322恢复分数闸做平仓主力:禁逆势7→6分先拦开、平逆势8→7分只平逆势+停开(用户回测反馈8分没平仓/资金风控乱平仓);关逐步减仓(不再每20分钟平最差一笔),保留只减不加12%+最后防线25%保命。+v1.321三层资金风控+v1.320快慢分档+v1.319降敏+v1.318恢复+v1.316稳健方向+v1.314预测加深+v1.282篮子止盈+v1.277裸奔"
+#property version   "1.323"
+#property description "v1.323给7分平逆势加面板按钮开关(默认关=不按分数平仓,点「平逆势」按钮才开,重挂复位):禁逆势闸6分拦开仓与最后防线25%保命不受按钮影响恒生效。+v1.322恢复分数闸(禁逆势7→6/平逆势8→7)+关逐步减仓+v1.321三层资金风控+v1.320快慢分档+v1.319降敏+v1.318恢复+v1.316稳健方向+v1.314预测加深+v1.282篮子止盈+v1.277裸奔"
 
 #include <Trade\Trade.mqh>
 
@@ -487,7 +487,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.322"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.323"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -526,6 +526,7 @@ datetime g_reopen_after[2];           // 平仓后允许重开的时间
 datetime g_emergency_until[2];        // v1.321 最后防线：该侧强平后的冷却截止（冷却期内不开该侧新单）
 bool     g_emergency_fired[2] = {false, false};  // v1.321 本轮是否已触发（防同一波反复强平，浮亏回到线内才复位）
 bool     g_paused     = false;        // 手动暂停开新单
+bool     g_bigstop_ui_on = false;     // v1.323 面板按钮控制的7分平逆势开关（默认关=不平仓，点按钮开；重挂后复位回关）
 bool     g_side_off[2] = {false, false};   // 手动停开多/空单（面板按钮切换，重挂后恢复）
 // v1.255 自动停侧：单边方向明确+分数≥AutoSideOffScoreV1 → 自动停逆势侧；回落持续秒数后自动解除。
 //   与手动 g_side_off 独立并存：任一为 true 即停该侧；手动按钮只切手动位，自动位由 EvalAutoSideOff 管理。
@@ -6505,7 +6506,8 @@ void BigTrendStopClear()
 
 void BigTrendStopGuard()
 {
-   if(!EnableBigTrendStopV3) return;
+   // v1.323：参数总许可 AND 面板按钮运行时开关——按钮默认关=不触发平逆势（点「平逆势」按钮才开）
+   if(!EnableBigTrendStopV3 || !g_bigstop_ui_on) return;
    datetime now = TimeCurrent();
 
    // 北京时间切日编号 + 当日切日的服务器时间戳（复用 v1.267 日熔断口径）
@@ -7222,7 +7224,7 @@ void PanelUpdate(const bool force = false)
    //   两道都是独立开关(EnableBigTrendStopV3/EnableScoreBlockV2)，不受 g_guard_on/g_big_on 控制，
    //   故删掉"守卫关闭=全部放行"的误导文案。
    bool bStopHeld = BigTrendStopBlocks();                                             // 已触发：只平逆势+停开中
-   bool bStopCnt  = (EnableBigTrendStopV3 && !bStopHeld && g_bigstop_since > 0);      // 平仓闸达标、持续确认中
+   bool bStopCnt  = (EnableBigTrendStopV3 && g_bigstop_ui_on && !bStopHeld && g_bigstop_since > 0);  // v1.323 平仓闸达标确认中（按钮关则不算）
    bool bScoreBlk = (EnableScoreBlockV2 && ScoreBlockPtsV3 > 0.0 && dir != 0 &&
                      sc >= (int)MathCeil(ScoreBlockPtsV3));                            // 禁逆势闸(6分)达标
    // v1.321 最后防线冷却优先显示：强平后该侧停开倒计时（比分数行更重要）
@@ -7282,8 +7284,11 @@ void PanelUpdate(const bool force = false)
       }
       else
       {
-         gtxt = StringFormat("大单边预测   %d/10 分   未触发，双向正常（≥%.0f拦逆势/≥%.0f止损）",
-                             sc, ScoreBlockPtsV3, BigTrendStopScoreV2);
+         string bsTxt = (EnableBigTrendStopV3 && g_bigstop_ui_on)
+                        ? StringFormat("≥%.0f平逆势", BigTrendStopScoreV2)
+                        : "平逆势·关";                                          // v1.323 按钮关时明确显示，不误导
+         gtxt = StringFormat("大单边预测   %d/10 分   未触发，双向正常（≥%.0f拦逆势/%s）",
+                             sc, ScoreBlockPtsV3, bsTxt);
          gclr = CLR_DIM;
       }
    }
@@ -8087,15 +8092,16 @@ void PanelUpdate(const bool force = false)
    if(btn_cols > 6) btn_cols = 6;
    int by  = cy + 8;                                   // 信息区最后一行下方 8px 开始
 
-   // v1.298：9 个按钮按网格绘制（删「超线解锁」GP_BN37）。趋势类 5 + 手动干预 2 + 深水补丁GP_BN29 已移除
-   int    bnum[9] = {1,2,3,4,7,8,5,33,34};
-   string btxt2[9] = {g_paused ? "继续开单" : "暂停开单", "平多单", "平空单", "全部平仓",
+   // v1.323：10 个按钮按网格绘制（新增 GP_BN39「平逆势」开关）。趋势类 5 + 手动干预 2 + 深水补丁GP_BN29 已移除
+   int    bnum[10] = {1,2,3,4,7,8,5,33,34,39};
+   string btxt2[10] = {g_paused ? "继续开单" : "暂停开单", "平多单", "平空单", "全部平仓",
                        (UniForceActive(SIDE_BUY) ? "停多单·放" : (g_side_off[SIDE_BUY] || g_uni_off[SIDE_BUY] || AutoSideOff(SIDE_BUY)) ? "停多单·停" : "停多单"),
                        (UniForceActive(SIDE_SELL) ? "停空单·放" : (g_side_off[SIDE_SELL] || g_uni_off[SIDE_SELL] || AutoSideOff(SIDE_SELL)) ? "停空单·停" : "停空单"),
                        (TrailAny() ? "动态止盈·开" : "动态止盈·关"),
                        ((g_hedge_auto[SIDE_BUY]  || g_hedge_trap[SIDE_BUY])  ? "多对冲·开" : "多对冲·关"),
-                       ((g_hedge_auto[SIDE_SELL] || g_hedge_trap[SIDE_SELL]) ? "空对冲·开" : "空对冲·关")};
-   for(int i = 0; i < 9; i++)
+                       ((g_hedge_auto[SIDE_SELL] || g_hedge_trap[SIDE_SELL]) ? "空对冲·开" : "空对冲·关"),
+                       (g_bigstop_ui_on ? "平逆势·开" : "平逆势·关")};
+   for(int i = 0; i < 10; i++)
    {
       int col = i % btn_cols;
       int row = i / btn_cols;
@@ -8224,10 +8230,11 @@ int OnInit()
                TrimLossBalancePct,
                (TrimAutoClose ? "开" : "关"), TrimEveryMinutes, TrimMaxPerDay,
                (EnableEmergencyStopV1 ? "开" : "关"), EmergencyStopEquityPctV1, EmergencyCoolMinV1);
-   PrintFormat("恢复分数闸v1.322：禁逆势闸=%.0f分(V3刷新旧值7,分数≥6先拦逆势开仓)；平逆势闸=%.0f分(V2刷新旧值8,分数≥7持续%d秒只平逆势+停开)=%s；逐步减仓=%s(关=不再每20分钟平最差一笔)；最后防线=%s(保留保命)",
+   PrintFormat("分数闸v1.322：禁逆势闸=%.0f分(≥6先拦逆势开仓)；平逆势闸=%.0f分(≥7持续%d秒只平逆势+停开)；逐步减仓=%s(关)；最后防线=%s(保命)",
                ScoreBlockPtsV3, BigTrendStopScoreV2, BigTrendStopSecV1,
-               (EnableBigTrendStopV3 ? "开" : "关"), (TrimAutoClose ? "开" : "关"),
-               (EnableEmergencyStopV1 ? "开" : "关"));
+               (TrimAutoClose ? "开" : "关"), (EnableEmergencyStopV1 ? "开" : "关"));
+   PrintFormat("平逆势按钮v1.323：默认%s(不按分数平仓)，面板「平逆势」按钮点一下才开启；参数许可=%s。禁逆势闸(6分拦开仓)/最后防线(25%%保命)不受按钮影响恒生效",
+               (g_bigstop_ui_on ? "开" : "关"), (EnableBigTrendStopV3 ? "开" : "关"));
    PrintFormat("预测调节奏v1.315：%s（仅逆势侧）分数≥%.0f起拉大加仓间隔→%.0f分×%.1f倍；顺势/横盘/低分不变、手数结构不动",
                (EnablePredictGapV1 ? "开" : "关"), PredictGapStartScoreV1, PredictGapFullScoreV1, PredictGapMaxMultV1);
    PrintFormat("稳健方向v1.316：%s（关=退回v1.315瞬时回撤即可翻方向）；现价回撤/直冲与收盘方向相反时需≥%.1f×ATR才算真反转才翻向，上涨途中回调不再被判下跌全平",
@@ -8836,6 +8843,21 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
       return;
    }
 
+   // v1.323 面板「平逆势」按钮：切换 7 分平逆势开关（默认关=不触发；点开后分数闸按参数生效）
+   else if(sparam == "GP_BN39")
+   {
+      if(!EnableBigTrendStopV3)
+      {
+         Print("【面板】7分平逆势已被参数 EnableBigTrendStopV3=false 禁用，按钮无效（改参数 true 后重挂才可用）");
+         return;
+      }
+      g_bigstop_ui_on = !g_bigstop_ui_on;
+      PrintFormat("【面板】7分平逆势开关已%s%s", (g_bigstop_ui_on ? "开启" : "关闭"),
+                  g_bigstop_ui_on ? StringFormat("（分数≥%.0f持续%d秒→只平逆势侧+停开）", BigTrendStopScoreV2, BigTrendStopSecV1)
+                                  : "（不再按分数平逆势，仅保留只减不加+最后防线）");
+      // 由开切关时清掉停开状态，避免按钮关了仍被旧停开拦着不开仓
+      if(!g_bigstop_ui_on) BigTrendStopClear();
+   }
    else if(sparam == "GP_BN35")
    {
       // v1.199 明细折叠：只折开关/风控两段文字，按钮区始终保留

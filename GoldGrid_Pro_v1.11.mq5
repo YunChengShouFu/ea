@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.327"
-#property description "v1.327动态止盈拆多空:撤总按钮GP_BN5,拆「多止盈」GP_BN9/「空止盈」GP_BN10两个独立按钮各切各侧(底层g_trail_side[0/1]本就独立),总开关EnableDynTrailV1保持关需参数面板手动开+v1.326递增彻底优先(废深套压间隔,500→750→1000一路到底)+v1.325保护全关(只靠评分拦截,无自动止损)+v1.324递增间隔+v1.322分数闸+v1.320快慢分档+v1.319降敏+v1.316稳健方向+v1.314预测加深+v1.282篮子止盈+v1.277裸奔"
+#property version   "1.328"
+#property description "v1.328防爆仓(总浮亏闸30%+单边12手硬顶,只拦不加不平仓)+v1.327动态止盈拆多空:撤总按钮GP_BN5,拆「多止盈」GP_BN9/「空止盈」GP_BN10两个独立按钮各切各侧(底层g_trail_side[0/1]本就独立),总开关EnableDynTrailV1保持关需参数面板手动开+v1.326递增彻底优先(废深套压间隔,500→750→1000一路到底)+v1.325保护全关(只靠评分拦截,无自动止损)+v1.324递增间隔+v1.322分数闸+v1.320快慢分档+v1.319降敏+v1.316稳健方向+v1.314预测加深+v1.282篮子止盈+v1.277裸奔"
 
 #include <Trade\Trade.mqh>
 
@@ -58,6 +58,9 @@ input double ThEffFloor          = 0.15;         // 趋势健康度：路径效�
 input group "===== 手数阶梯（对齐参考EA 38档） ====="
 input string CustomLotsList     = "0.01,0.01,0.01,0.01,0.01,0.01,0.02,0.02,0.02,0.02,0.05,0.05,0.06,0.06,0.07,0.07,0.08,0.08,0.09,0.1,0.15,0.19,0.23,0.26,0.29,0.3,0.35,0.4,0.5,0.6,0.7,0.8,0.9,1.0,1.0,1.0,1.0,1.0"; // 逐笔手数列表（第1笔取第1个）
 input double MaxLotsPerSideV4     = 100.0;         // v1.281 单边累计手数上限100手（V4强制重置图表旧值3.0；100=实质无限制，交给保证金约束+单笔0.5上限；原3.0为28笔封顶配套）
+// ===== v1.328 防爆仓（只拦不加·不平仓·不强平）=====
+input double MaxTotalLossPctV1   = 30.0;          // v1.328 双向总浮亏达本金该%→全侧停开新单(只拦不加,已有仓不动);0=关。$1000本金→30%=$300浮亏触发
+input double SideHardCapLotsV1   = 12.0;          // v1.328 单边累计手数硬顶(38档铺满约11.5手,12手不误伤正常铺满);0=不启用仍用MaxLotsPerSideV4
 input double MaxOrderLotsV4       = 0.0;            // v1.313取消单笔上限：0=不限（V4强制重置图表旧值0.5）；单笔完全按38档阶梯走，最大1.0手
 // v1.290 手数-间隔联动：v1.292 默认关（盲目×5.8导致0.49手连开22笔,止盈线仍差4000点）→换V2后缀强制刷新图表旧值
 bool   EnableLotGapLinkV2   = false;          // v1.292 关掉v1.291快收敛联动（V2重置图表旧值true；关=退回38档阶梯，改由深套专用网格接管）
@@ -487,7 +490,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.327"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.328"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -5846,6 +5849,13 @@ double SideFloatingAll(const int side)
    return p;   // 含深水单（★深）——这是与 SideProfitMoney 的唯一区别
 }
 
+// v1.328 防爆仓闸专用：含深水单的双向总浮亏。深套时深水单才是最大浮亏来源，
+//   若用 TotalFloatingMoney()(排除深水) 会让浮亏闸漏掉最危险部分 → 必须含深水。
+double TotalFloatingAllMoney()
+{
+   return SideFloatingAll(SIDE_BUY) + SideFloatingAll(SIDE_SELL);
+}
+
 void EmergencyStopGuard()
 {
    if(!EnableEmergencyStopV2) return;
@@ -6703,7 +6713,7 @@ bool CanOpenNew(const int side, const bool l2first = false)
       if(TpUseAtrAdapt) tp_base *= AtrAdaptMult();   // 口径与止盈一致：不放大时不乘 ATR
       if(tp_base > 0.0 && SpreadPoints() >= tp_base * MaxSpreadToTpRatio) return false;
    }
-   if(MaxTotalLossMoney > 0.0 && TotalFloatingMoney() <= -MaxTotalLossMoney) return false;
+   if(MaxTotalLossMoney > 0.0 && TotalFloatingAllMoney() <= -MaxTotalLossMoney) return false;
    return true;
 }
 
@@ -6781,8 +6791,8 @@ string CanOpenDetail(const int side, const bool l2first)
          return StringFormat("点差 %.0f ≥ 止盈 %.0f×%.2f = %.0f 点（摩擦太大，等点差回落）",
                              SpreadPoints(), tp_base, MaxSpreadToTpRatio, tp_base * MaxSpreadToTpRatio);
    }
-   if(MaxTotalLossMoney > 0.0 && TotalFloatingMoney() <= -MaxTotalLossMoney)
-      return StringFormat("总浮亏 %.0f 触上限 %.0f", TotalFloatingMoney(), -MaxTotalLossMoney);
+   if(MaxTotalLossMoney > 0.0 && TotalFloatingAllMoney() <= -MaxTotalLossMoney)
+      return StringFormat("总浮亏(含深水) %.0f 触上限 %.0f", TotalFloatingAllMoney(), -MaxTotalLossMoney);
    return "未知原因";
 }
 
@@ -6956,6 +6966,19 @@ void ManageSide(const int side)
    {
       next = TrapLotForNext(side, next);
       if(next <= 0.0) return;                        // 深套总手数硬顶：停止加仓
+   }
+   // v1.328 敞口封顶兜底：深套反推/手数调整在 NextLot 的 cap 检查之后，会绕过单边硬顶 → 此处统一再钳一次
+   {
+      double capp = (side == SIDE_BUY ? g_cap_side[0] : g_cap_side[1]);
+      if(capp > 0.0)
+      {
+         double step4 = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+         if(step4 <= 0.0) step4 = 0.01;
+         double room4 = capp - SideLots(side);
+         if(room4 <= 0.0) return;
+         if(next > room4 + 1e-8) next = NormalizeLots(MathFloor(room4 / step4 + 1e-7) * step4);
+         if(next <= 0.0) return;
+      }
    }
    // v1.313 取消手数封顶（用户"手数上限、笔数上限、单笔上限都去了"）：
    //   GridMaxLotCapV2 默认0=不封顶，38档阶梯一路走到1.0手/笔；保留本判断仅为备用
@@ -7185,7 +7208,7 @@ string AddBlockReason(const int side, const int cnt)
       double tp_base = InitialTpPoints * AtrAdaptMult();
       if(tp_base > 0.0 && SpreadPoints() >= tp_base * MaxSpreadToTpRatio) return "点差超止盈比";
    }
-   if(MaxTotalLossMoney > 0.0 && TotalFloatingMoney() <= -MaxTotalLossMoney) return "总浮亏超限";
+   if(MaxTotalLossMoney > 0.0 && TotalFloatingAllMoney() <= -MaxTotalLossMoney) return "总浮亏超限(含深水)";
    if(CountPositions(side) >= MaxPositionsPerSideV6) return "笔数已满";
    if(g_trim_block[side]) return "浮亏超线只减不加";
    if(GridDeepHardMaxV2 > 0 && cnt >= GridDeepHardMaxV2 && SideProfitMoney(side) < 0.0)
@@ -8238,6 +8261,9 @@ int OnInit()
                (CountGapIncCapV1 > 0.0 ? StringFormat("%.0f点", CountGapIncCapV1) : "不封顶"));
    PrintFormat("动态止盈多空v1.327：撤「动态止盈」总按钮，拆成「多止盈·开/关」(GP_BN9切多侧)与「空止盈·开/关」(GP_BN10切空侧)两个独立按钮，各切各侧互不影响；底层g_trail_side[0/1]本就独立；总开关EnableDynTrailV1=%s(关=需在参数面板手动开true按钮才生效)",
                (EnableDynTrailV1 ? "开" : "关"));
+   PrintFormat("防爆仓v1.328：总浮亏闸=%s(本金%.1f%%→金额动态换算,双向浮亏触线全侧停开新单,只拦不加不平仓)；单边硬顶=%.2f手(38档约11.5手不误伤；深套反推后补兜底钳制)。⚠️仍无自动强平——极端单边不回头时已有仓浮亏可能继续扩大，仅停止新增敞口",
+               (MaxTotalLossPctV1 > 0.0 ? "开" : "关"), MaxTotalLossPctV1,
+               (SideHardCapLotsV1 > 0.0 ? MathMin(MaxLotsPerSideV4, SideHardCapLotsV1) : MaxLotsPerSideV4));
    Print("递增优先v1.326：深套不再把加仓间隔砍到100点(原TrapMode的MathMin已废)，第21笔起递增500→750→1000…一路走到底；深套仅保留手数反推TrapLotForNext。用户反馈原递增只生效一次(750后回100)");
    PrintFormat("预测调节奏v1.315：%s（仅逆势侧）分数≥%.0f起拉大加仓间隔→%.0f分×%.1f倍；顺势/横盘/低分不变、手数结构不动",
                (EnablePredictGapV1 ? "开" : "关"), PredictGapStartScoreV1, PredictGapFullScoreV1, PredictGapMaxMultV1);
@@ -8263,9 +8289,11 @@ int OnInit()
    g_rush_gv_day = "GP_RUSH_DAY_" + IntegerToString(MagicNumberV2) + "_" + _Symbol;
    // v1.212：追势单已彻底禁用，不再打印开单参数（存量单的全局变量初始化保留）
    Print("追势单：已彻底禁用（v1.212）；存量单照常管理出场");
-   g_cap_side[0] = MaxLotsPerSideV4;
-   g_cap_side[1] = MaxLotsPerSideV4;
-   PrintFormat("单边累计上限 %.2f 手（保证金自适应兜底，38档铺满约11.5手远未触及）；笔数上限已取消(实质无限)", MaxLotsPerSideV4);
+   double _eff_cap = (SideHardCapLotsV1 > 0.0) ? MathMin(MaxLotsPerSideV4, SideHardCapLotsV1) : MaxLotsPerSideV4;
+   g_cap_side[0] = _eff_cap;
+   g_cap_side[1] = _eff_cap;
+   PrintFormat("单边累计上限 %.2f 手（v1.328硬顶%.2f手,38档铺满约11.5手不误伤）；笔数上限已取消(实质无限)",
+               _eff_cap, SideHardCapLotsV1);
    PrintFormat("加仓间隔（v1.242 按笔数分档）：每侧前 %d 单 %.0f 点 / 第 %d 单起 %.0f 点",
                IntervalSwitchCount, FixedInterval1, IntervalSwitchCount + 1, FixedInterval2);
    PrintFormat("v1.262 单边顺势侧0.02起逐笔拉大间隔：%s（首笔0.02→%.0f点，之后每多一笔+%.0f，不封顶；0.01照旧、逆势侧维持全拦）",
@@ -8384,8 +8412,9 @@ void UpdateDynCap()
 {
    if(!EnableDynCapV2)
    {
-      g_cap_side[0] = MaxLotsPerSideV4;
-      g_cap_side[1] = MaxLotsPerSideV4;
+      double _eff_cap = (SideHardCapLotsV1 > 0.0) ? MathMin(MaxLotsPerSideV4, SideHardCapLotsV1) : MaxLotsPerSideV4;
+      g_cap_side[0] = _eff_cap;
+      g_cap_side[1] = _eff_cap;
       return;
    }
 
@@ -8618,6 +8647,15 @@ void OnTick()
    }
 
    EnsureSelfCheck();
+
+   // v1.328 总浮亏闸：按本金百分比动态换算成金额（只拦不加·不平仓），供 CanOpenNew/加仓三处现成判断点使用
+   double _pct = MaxTotalLossPctV1;
+   if(_pct > 0.0)
+   {
+      double _bal = AccountInfoDouble(ACCOUNT_BALANCE);
+      MaxTotalLossMoney = (_bal > 0.0) ? _bal * _pct / 100.0 : 0.0;
+   }
+   else MaxTotalLossMoney = 0.0;
 
    ComputeStall();           // 横盘衰竭检测：必须先算，供急冲/转向/方向三处共用
    SampleFastBurst();        // 秒级价格采样：急冲预判的数据源

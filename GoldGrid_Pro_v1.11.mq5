@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.320"
-#property description "v1.320快慢分档修复慢逆势漏判(8分燃料拆两组:快信号急冲/直冲/M5前兆走RtBoostStopAtrV2=6.0治误报,慢信号慢趋势/回撤转向走RtBoostSlowStopAtrV1=4.0保慢单边识别)+v1.319逆势平仓降敏(4.0改6.0)+v1.318止损改按行情恢复+v1.317修止损面板方向+v1.316稳健方向修复+v1.315预测调节奏+v1.314预测三刀加深+v1.313取消全部上限+v1.310大行情止损+v1.303分数硬闸+v1.282篮子止盈+v1.277裸奔"
+#property version   "1.321"
+#property description "v1.321策略级改造:放弃8分信号割肉(EnableBigTrendStopV2默认关),改三层资金风控软着陆(①单侧浮亏≥余额12%只减不加②每20分钟平最差一笔③单侧浮亏含深水≥本金25%整侧强平+冷却30分);深套拉均价保留。本金$1000口径+v1.320快慢分档+v1.319降敏+v1.318恢复+v1.316稳健方向+v1.314预测加深+v1.282篮子止盈+v1.277裸奔"
 
 #include <Trade\Trade.mqh>
 
@@ -158,10 +158,15 @@ input double ScoreBlockPtsV2       = 7.0;         // v1.303 硬闸触发分数�
 //   独立于裸奔总闸 WideStallFree——分数达线且持续确认即触发，不受震荡放行短路；方向未明确(横盘dir=0)不触发。
 //   v1.318 用户改成：平仓只平逆势侧（顺势保留）；停开不再等第二天，最短冷却2小时且分数回落到≤5持续30秒即恢复开仓，切日仍作兜底。
 //   「停X单·放」强制放行按钮不能解除本止损（硬风控，防一键绕过）。
-input bool   EnableBigTrendStopV1   = true;        // v1.310 大行情止损总开关（开=分数≥阈值持续确认→只平逆势侧+停开；关=无止损维持裸奔）
+input bool   EnableBigTrendStopV2   = false;       // v1.321 改为默认关（换后缀V2刷新图表旧值true）：用户要放弃信号割肉，改用三层资金风控软着陆；开=旧行为(8分持续→只平逆势+停开)，随时可开回
 input double BigTrendStopScoreV1    = 8.0;         // v1.310 触发分数（0-10，默认8=强单边；v1.314起强实时≥4×ATR也能升到8直触发本闸，不必等收盘判据；v1.303的7分闸只拦逆势、本闸8分才全平）
 input int    BigTrendStopSecV1      = 60;          // v1.310 分数持续确认秒数（防抖，默认60秒；0=立即触发）
 // v1.318 用户要「平仓后不用等第二天、行情平稳即可再开」→ 按行情恢复：冷却+分数双条件（切日仍作兜底）。关=退回v1.317纯切日恢复。
+// --- v1.321 最后防线：三层资金风控的硬闸（含深水单），防50手深套遇单边亏穿本金 ---
+input bool   EnableEmergencyStopV1   = true;        // v1.321 最后防线总开关（含深水单；单侧浮亏达本金X%→整侧强平+冷却；保命闸，非信号割肉）
+input double EmergencyStopEquityPctV1 = 25.0;      // v1.321 触发线（本金百分比，默认25=$250@本金$1000；含深水单浮亏）
+input int    EmergencyCoolMinV1      = 30;         // v1.321 强平后该侧冷却分钟（默认30；用户选30分钟恢复双向）
+// --- v1.318 按行情恢复（大行情止损关掉后这些参数闲置，保留不删） ---
 input bool   EnableStopResumeByMarketV1 = true;    // v1.318 按行情提前恢复开关（开=冷却满且分数≤阈值持续确认即恢复开仓；关=只靠切日恢复=旧行为）
 input int    StopResumeCoolSecV1    = 7200;        // v1.318 最短冷却秒数（默认7200=2小时；全平后至少停这么久才允许按行情恢复，防刚平就秒开）
 input double StopResumeScoreV1      = 5.0;         // v1.318 恢复分数阈值（0-10，默认5；分数回落到≤此值才算「没行情了」；必须明显低于触发8分留缓冲，防反复割肉）
@@ -319,9 +324,9 @@ input int    TwBreakBars         = 12;          // ⑤ 突破最近 N 根 M5 高
 input int    TwLevel1Count       = 3;           // 一级预警：命中 ≥ 该数 → 禁逆势加仓
 input int    TwLevel2Count       = 4;           // 二级预警：命中 ≥ 该数 → 禁逆势首单+准备对冲
 
-bool   EnableTrimWorstV2     = false;       // v1.246 默认关：单侧浮亏 ≥ 余额该百分比 → 该侧只减不加（改名V2强制重置图表旧值true；要恢复只减不加在参数里开回来）
-double TrimLossBalancePct   = 6.0;         // 触发线（余额百分比；按自己账户规模调）
-bool   TrimAutoClose        = false;       // 是否自动平掉最差的一笔（默认关＝只拦加仓）
+bool   EnableTrimWorstV2     = true;        // v1.321 开启：单侧浮亏 ≥ 余额该百分比 → 该侧只减不加（放弃8分割肉后的第一层软着陆）
+double TrimLossBalancePct   = 12.0;        // v1.321 6→12（本金$1000=$120；原6%= $60太早锁死摊平空间，12%才留够等回调余地）
+bool   TrimAutoClose        = true;        // v1.321 开启：超线后每隔一段时间平掉最差一笔（第二层逐步卸风险，非一次性全砍）
 int    TrimEveryMinutes     = 20;          // 自动减仓间隔（分钟，仅 TrimAutoClose 生效）
 int    TrimMaxPerDay        = 4;           // 每天最多自动减几笔
 // v1.214 超线解锁：让回调时能补仓摊平解套（原「只减不加」只看浮亏，无解锁口子）
@@ -482,7 +487,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.320"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.321"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -518,6 +523,8 @@ int      g_h_ema60_dg  = INVALID_HANDLE;
 datetime g_lock_until[2];             // 该方向禁止开新单的截止时间
 datetime g_lock_from[2];              // 封锁开始时间
 datetime g_reopen_after[2];           // 平仓后允许重开的时间
+datetime g_emergency_until[2];        // v1.321 最后防线：该侧强平后的冷却截止（冷却期内不开该侧新单）
+bool     g_emergency_fired[2] = {false, false};  // v1.321 本轮是否已触发（防同一波反复强平，浮亏回到线内才复位）
 bool     g_paused     = false;        // 手动暂停开新单
 bool     g_side_off[2] = {false, false};   // 手动停开多/空单（面板按钮切换，重挂后恢复）
 // v1.255 自动停侧：单边方向明确+分数≥AutoSideOffScoreV1 → 自动停逆势侧；回落持续秒数后自动解除。
@@ -5815,6 +5822,84 @@ void ManageTrim()
                g_trim_count, TrimMaxPerDay, gap);
 }
 
+//==================================================================
+// v1.321 最后防线：三层资金风控的硬闸。
+//   与 BigTrendStopGuard 的信号割肉完全不同——这道只看钱，不看分数：
+//   单侧浮亏（含深水单，含 swap）达本金 EmergencyStopEquityPctV1% → 整侧市价强平
+//   （追势单/顺势链单有各自独立出场，不卷入；深水单必须算进来，它是最大风险源）。
+//   强平后该侧冷却 EmergencyCoolMinV1 分钟不开新单；浮亏回到线内才复位 fired，
+//   防同一波单边里价格贴线反复强平。
+//==================================================================
+double SideFloatingAll(const int side)
+{
+   double p = 0.0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong t = PositionGetTicket(i);
+      if(t == 0 || !IsMine(t)) continue;
+      if(IsChainTicket(t) || IsRushTicket(t)) continue;   // 链单/追势单独立，不卷入
+      if((int)PositionGetInteger(POSITION_TYPE) != side) continue;
+      p += PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
+   }
+   return p;   // 含深水单（★深）——这是与 SideProfitMoney 的唯一区别
+}
+
+void EmergencyStopGuard()
+{
+   if(!EnableEmergencyStopV1) return;
+   datetime now = TimeCurrent();
+
+   // 冷却期内：只维持封锁，不再判触发
+   for(int s = 0; s < 2; s++)
+      if(g_emergency_until[s] > now && now >= g_emergency_until[s])
+      {
+         g_emergency_until[s] = 0;
+         g_emergency_fired[s] = false;
+         PrintFormat("【最后防线】%s侧冷却%d分钟已满 → 恢复开仓（双向正常运行）",
+                     (s == SIDE_BUY ? "多" : "空"), EmergencyCoolMinV1);
+      }
+
+   double bal = AccountInfoDouble(ACCOUNT_BALANCE);
+   double eq  = AccountInfoDouble(ACCOUNT_EQUITY);
+   if(bal <= 0.0 || eq <= 0.0) return;
+   double line = bal * EmergencyStopEquityPctV1 / 100.0;
+   if(line <= 0.0) return;
+
+   for(int s = 0; s < 2; s++)
+   {
+      if(g_emergency_until[s] > now) continue;          // 冷却中，不重复触发
+      if(CountPositions(s, false) <= 0) continue;        // 该侧无仓（含特殊单口径）
+      double loss = SideFloatingAll(s);
+      if(loss > -line)
+      {
+         if(g_emergency_fired[s]) g_emergency_fired[s] = false;   // 浮亏回到线内 → 复位，允许下一波再触发
+         continue;
+      }
+      if(g_emergency_fired[s]) continue;                 // 本波已强平过，等回到线内复位
+
+      // 触发：整侧市价强平（含深水单，逐个平，不用 CloseSide——它跳过深水单）
+      int    closed = 0;
+      double lots   = 0.0;
+      for(int i = PositionsTotal() - 1; i >= 0; i--)
+      {
+         ulong t = PositionGetTicket(i);
+         if(t == 0 || !IsMine(t)) continue;
+         if(IsChainTicket(t) || IsRushTicket(t)) continue;
+         if((int)PositionGetInteger(POSITION_TYPE) != s) continue;
+         lots += PositionGetDouble(POSITION_VOLUME);
+         if(trade.PositionClose(t)) closed++;
+      }
+      if(closed <= 0) continue;
+
+      g_emergency_fired[s] = true;
+      g_emergency_until[s] = now + (datetime)(EmergencyCoolMinV1 * 60);
+      g_reopen_after[s]    = g_emergency_until[s];       // 复用开仓拦截：冷却期内首单/加仓都不开
+      PrintFormat("【最后防线】%s侧浮亏 %.0f 已达本金 %.1f%%（%.0f）→ 整侧强平 %d 笔 %.2f 手（含深水单）；冷却 %d 分钟，双向恢复",
+                  (s == SIDE_BUY ? "多" : "空"), loss, EmergencyStopEquityPctV1, line,
+                  closed, lots, EmergencyCoolMinV1);
+   }
+}
+
 //------------------------------------------------------------------
 // 趋势启动预警器：用 M5 短周期五信号提前发现趋势启动
 // ① M5 连续同向实体 ≥TwBarsM5 根   ② 近 TwDispBarsM5 根 M5 净位移 ≥TwDispAtrMult×M15ATR
@@ -6420,7 +6505,7 @@ void BigTrendStopClear()
 
 void BigTrendStopGuard()
 {
-   if(!EnableBigTrendStopV1) return;
+   if(!EnableBigTrendStopV2) return;
    datetime now = TimeCurrent();
 
    // 北京时间切日编号 + 当日切日的服务器时间戳（复用 v1.267 日熔断口径）
@@ -6497,6 +6582,9 @@ void BigTrendStopGuard()
 bool CanOpenNew(const int side, const bool l2first = false)
 {
    if(g_paused) return false;
+
+   // v1.321 最后防线冷却期：强平后该侧首单+加仓一律不开（双向恢复指另一侧不受影响）
+   if(EnableEmergencyStopV1 && g_emergency_until[side] > TimeCurrent()) return false;
 
    // v1.310 大行情止损：停开期内首单+加仓一律不开（全平后防立刻重开）
    if(BigTrendStopBlocks()) return false;
@@ -7131,13 +7219,23 @@ void PanelUpdate(const bool force = false)
    //   (StopAllOnBigTrendV2=false)，那套急停文案是死代码。全删，改为只反映当前真正生效的两道独立闸：
    //     ①v1.310 大行情止损：分数≥BigTrendStopScoreV1(8)持续BigTrendStopSecV1秒 → 只平逆势侧+停开（v1.318按行情/切日恢复）
    //     ②v1.303 分数独立硬闸：分数≥ScoreBlockPtsV2(7)且方向明确 → 拦逆势侧首单+加仓
-   //   两道都是独立开关(EnableBigTrendStopV1/EnableScoreBlockV2)，不受 g_guard_on/g_big_on 控制，
+   //   两道都是独立开关(EnableBigTrendStopV2/EnableScoreBlockV2)，不受 g_guard_on/g_big_on 控制，
    //   故删掉"守卫关闭=全部放行"的误导文案。
    bool bStopHeld = BigTrendStopBlocks();                                             // 已触发：只平逆势+停开中
-   bool bStopCnt  = (EnableBigTrendStopV1 && !bStopHeld && g_bigstop_since > 0);      // 8分达标、持续确认中
+   bool bStopCnt  = (EnableBigTrendStopV2 && !bStopHeld && g_bigstop_since > 0);      // 8分达标、持续确认中
    bool bScoreBlk = (EnableScoreBlockV2 && ScoreBlockPtsV2 > 0.0 && dir != 0 &&
                      sc >= (int)MathCeil(ScoreBlockPtsV2));                            // 7分硬闸达标
-   if(bStopHeld)
+   // v1.321 最后防线冷却优先显示：强平后该侧停开倒计时（比分数行更重要）
+   int emSide = (g_emergency_until[SIDE_BUY] > TimeCurrent() ? SIDE_BUY
+                : (g_emergency_until[SIDE_SELL] > TimeCurrent() ? SIDE_SELL : -1));
+   if(emSide >= 0)
+   {
+      gtxt = StringFormat("最后防线   已平%s·冷却 %d 秒后恢复",
+                          (emSide == SIDE_BUY ? "多" : "空"),
+                          (int)(g_emergency_until[emSide] - TimeCurrent()));
+      gclr = CLR_STOP;
+   }
+   else if(bStopHeld)
    {
       // v1.317 修「明明上涨却恒显示下跌」：旧版读 g_bigstop_dir，而触发全平后它已被清零(=0)，
       //   >0?上涨:下跌 恒取"下跌"。改读触发时的方向快照 g_bigstop_show_dir；快照异常为0时用实时 dir 兜底。
@@ -8122,6 +8220,11 @@ int OnInit()
                (EnableM5FrontV1 ? "开" : "关"), M5FrontAtrMultV1);
    PrintFormat("快慢分档v1.320：快信号(急冲/直冲/M5前兆)≥%.1f×ATR→8分治误报；慢信号(慢趋势/回撤转向)≥%.1f×ATR→8分保慢逆势识别；5/6分档不变",
                RtBoostStopAtrV2, RtBoostSlowStopAtrV1);
+   PrintFormat("资金风控v1.321：信号割肉=%s；①只减不加 单侧浮亏≥余额%.0f%% ②逐步减仓=%s(每%d分/最多%d笔) ③最后防线=%s(单侧浮亏含深水≥本金%.0f%%→整侧强平+冷却%d分)；8分割肉闸已%s",
+               (EnableBigTrendStopV2 ? "开(旧)" : "关(新)"), TrimLossBalancePct,
+               (TrimAutoClose ? "开" : "关"), TrimEveryMinutes, TrimMaxPerDay,
+               (EnableEmergencyStopV1 ? "开" : "关"), EmergencyStopEquityPctV1, EmergencyCoolMinV1,
+               (EnableBigTrendStopV2 ? "开" : "关"));
    PrintFormat("预测调节奏v1.315：%s（仅逆势侧）分数≥%.0f起拉大加仓间隔→%.0f分×%.1f倍；顺势/横盘/低分不变、手数结构不动",
                (EnablePredictGapV1 ? "开" : "关"), PredictGapStartScoreV1, PredictGapFullScoreV1, PredictGapMaxMultV1);
    PrintFormat("稳健方向v1.316：%s（关=退回v1.315瞬时回撤即可翻方向）；现价回撤/直冲与收盘方向相反时需≥%.1f×ATR才算真反转才翻向，上涨途中回调不再被判下跌全平",
@@ -8179,7 +8282,7 @@ int OnInit()
    PrintFormat("分数独立硬闸v1.303：%s（分数≥%.0f且逆势侧 → 拦首单+加仓，绕过裸奔总闸；分数<%.0f维持裸奔；强制放行让行）",
                (EnableScoreBlockV2 ? "开" : "关"), ScoreBlockPtsV2, ScoreBlockPtsV2);
    PrintFormat("大行情止损v1.318：%s（分数≥%.0f持续%d秒 → 只平逆势侧+停开；恢复：%s；绕过裸奔总闸、强制放行不可解；与7分逆势闸独立）",
-               (EnableBigTrendStopV1 ? "开" : "关"), BigTrendStopScoreV1, BigTrendStopSecV1,
+               (EnableBigTrendStopV2 ? "开" : "关"), BigTrendStopScoreV1, BigTrendStopSecV1,
                (EnableStopResumeByMarketV1
                 ? StringFormat("按行情：停≥%d秒且分数≤%.0f稳%d秒即复开（切日兜底）", StopResumeCoolSecV1, StopResumeScoreV1, StopResumeHoldSecV1)
                 : "仅切日恢复(旧行为)"));
@@ -8523,6 +8626,7 @@ void OnTick()
    ComputeTsm();             // 五级趋势状态机：统一调度+顺势限额
    ComputeTwWarn();          // 趋势启动预警器：M5 五信号抢跑
    ManageTrim();             // 逆势减仓兜底：单侧浮亏超线 → 只减不加
+   EmergencyStopGuard();     // v1.321 最后防线：单侧浮亏(含深水)达本金25% → 整侧强平+冷却30分钟
    ManageAdverseLock();      // 逆势硬锁：6分单边确认即锁逆势侧（防判据抖动漏单）
    ManageDeepBrake();        // v1.250 深度闸笔数封顶：达额度暂停、价格反向走够恢复
 
@@ -8607,6 +8711,10 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
       CloseSide(SIDE_SELL, "手动全平");
       g_reopen_after[SIDE_BUY]  = 0;
       g_reopen_after[SIDE_SELL] = 0;
+      g_emergency_until[SIDE_BUY] = 0;   // v1.321：手动全平同时清最后防线冷却+复位
+      g_emergency_until[SIDE_SELL] = 0;
+      g_emergency_fired[SIDE_BUY] = false;
+      g_emergency_fired[SIDE_SELL] = false;
       g_trim_flat_until[SIDE_BUY] = 0;   // v1.215：手动全平立即清冷却，下一 tick 正常重开
       g_trim_flat_until[SIDE_SELL] = 0;
    }

@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.326"
-#property description "v1.326递增彻底优先:废掉深套TrapMode的MathMin压间隔(原750后一进深套被砍回100),第21笔起递增500→750→1000…一路到底,深套仅保留手数反推;面板标签同步+v1.325保护全关(只靠评分拦截,无自动止损一次单边可亏光本金)+v1.324单数间隔递增+v1.322分数闸+v1.320快慢分档+v1.319降敏+v1.318恢复+v1.316稳健方向+v1.314预测加深+v1.282篮子止盈+v1.277裸奔"
+#property version   "1.327"
+#property description "v1.327动态止盈拆多空:撤总按钮GP_BN5,拆「多止盈」GP_BN9/「空止盈」GP_BN10两个独立按钮各切各侧(底层g_trail_side[0/1]本就独立),总开关EnableDynTrailV1保持关需参数面板手动开+v1.326递增彻底优先(废深套压间隔,500→750→1000一路到底)+v1.325保护全关(只靠评分拦截,无自动止损)+v1.324递增间隔+v1.322分数闸+v1.320快慢分档+v1.319降敏+v1.316稳健方向+v1.314预测加深+v1.282篮子止盈+v1.277裸奔"
 
 #include <Trade\Trade.mqh>
 
@@ -487,7 +487,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.326"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.327"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -7680,14 +7680,13 @@ void PanelUpdate(const bool force = false)
    long today = (long)(TimeCurrent() / 86400);
    string swTip = "", swTxt = "开关  ";
    {
-      // v1.231：动态止盈只留总开关（两侧同开同关），面板文案合并为单一状态，不再分多/空
+      // v1.327：动态止盈拆多/空独立按钮，面板文案按两侧各自状态显示
       bool tOn = TrailAny();
-      string one = tOn
-                 ? StringFormat("动态止盈｜开（两侧同开）｜单笔 ≥%.0f 点｜回落 %.0f%%/停滞 %d 秒（追踪中 %d 笔）",
-                                TargetPoints(1) * DynTpArmPercent / 100.0,
-                                DynTpGiveBackPct, DynTpStallSeconds,
-                                TrailTrackedCount(SIDE_BUY) + TrailTrackedCount(SIDE_SELL))
-                 : "动态止盈：关（固定公式，点下方「动态止盈」按钮开启）";
+      string stB = (g_trail_side[SIDE_BUY]  ? StringFormat("开(追踪%d笔)", TrailTrackedCount(SIDE_BUY))  : "关");
+      string stS = (g_trail_side[SIDE_SELL] ? StringFormat("开(追踪%d笔)", TrailTrackedCount(SIDE_SELL)) : "关");
+      string one = StringFormat("动态止盈｜多:%s 空:%s｜单笔 ≥%.0f 点｜回落 %.0f%%/停滞 %d 秒（点下方「多止盈」「空止盈」分别开关）",
+                                stB, stS, TargetPoints(1) * DynTpArmPercent / 100.0,
+                                DynTpGiveBackPct, DynTpStallSeconds);
       swTip += "\n" + one;
       swTxt += (tOn ? "动态止盈开 · " : "动态止盈关 · ");
    }
@@ -7972,7 +7971,7 @@ void PanelUpdate(const bool force = false)
    // v1.229：删「第二层」「止盈摊平」「手数上限±0.1×4」「手动追单对冲×2」——对应文案清空，避免撑宽按钮
    string btxt[33] = {"暂停开单", "平多单", "平空单", "全部平仓",
                       (TrailAny() ? "动态止盈·开" : "动态止盈·关"), "解除停单", "停多单", "停空单",
-                      "", "", "", "", "", "",   // v1.231：删「动态止盈多/空」分开关，只留总开关 GP_BN5（上面已含）
+                      "", "", "", "", "", "",   // 宽度测量占位：v1.327起动态止盈已拆多空独立按钮(GP_BN9/10)，见绘制数组
                       "恢复守卫", "", "", "", "", "", "", "", (g_th_on ? "健康度·开" : "健康度·关"), (g_ex_on ? "衰竭·开" : "衰竭·关"),
                       "", "",                       // v1.228：删「补仓1笔」「11单限制」按钮，仅留宽度测量占位
                       "",                           // v1.229：删「止盈摊平」
@@ -8096,15 +8095,16 @@ void PanelUpdate(const bool force = false)
    if(btn_cols > 6) btn_cols = 6;
    int by  = cy + 8;                                   // 信息区最后一行下方 8px 开始
 
-   // v1.325：撤掉「平逆势」按钮（GP_BN39），恢复 9 个按钮——强平保护已全关，按钮留着会误导
-   int    bnum[9] = {1,2,3,4,7,8,5,33,34};
-   string btxt2[9] = {g_paused ? "继续开单" : "暂停开单", "平多单", "平空单", "全部平仓",
+   // v1.327：动态止盈拆成多/空两个独立按钮（GP_BN9多 / GP_BN10空），撤原来的总按钮 GP_BN5；10 个按钮
+   int    bnum[10] = {1,2,3,4,7,8,9,10,33,34};
+   string btxt2[10] = {g_paused ? "继续开单" : "暂停开单", "平多单", "平空单", "全部平仓",
                        (UniForceActive(SIDE_BUY) ? "停多单·放" : (g_side_off[SIDE_BUY] || g_uni_off[SIDE_BUY] || AutoSideOff(SIDE_BUY)) ? "停多单·停" : "停多单"),
                        (UniForceActive(SIDE_SELL) ? "停空单·放" : (g_side_off[SIDE_SELL] || g_uni_off[SIDE_SELL] || AutoSideOff(SIDE_SELL)) ? "停空单·停" : "停空单"),
-                       (TrailAny() ? "动态止盈·开" : "动态止盈·关"),
+                       (g_trail_side[SIDE_BUY] ? "多止盈·开" : "多止盈·关"),
+                       (g_trail_side[SIDE_SELL] ? "空止盈·开" : "空止盈·关"),
                        ((g_hedge_auto[SIDE_BUY]  || g_hedge_trap[SIDE_BUY])  ? "多对冲·开" : "多对冲·关"),
                        ((g_hedge_auto[SIDE_SELL] || g_hedge_trap[SIDE_SELL]) ? "空对冲·开" : "空对冲·关")};
-   for(int i = 0; i < 9; i++)
+   for(int i = 0; i < 10; i++)
    {
       int col = i % btn_cols;
       int row = i / btn_cols;
@@ -8236,6 +8236,8 @@ int OnInit()
                CountGapIncStartV1, CountGapIncStepV1, CountGapIncStartV1,
                CountGapIncStartV1+CountGapIncStepV1, CountGapIncStartV1+2*CountGapIncStepV1,
                (CountGapIncCapV1 > 0.0 ? StringFormat("%.0f点", CountGapIncCapV1) : "不封顶"));
+   PrintFormat("动态止盈多空v1.327：撤「动态止盈」总按钮，拆成「多止盈·开/关」(GP_BN9切多侧)与「空止盈·开/关」(GP_BN10切空侧)两个独立按钮，各切各侧互不影响；底层g_trail_side[0/1]本就独立；总开关EnableDynTrailV1=%s(关=需在参数面板手动开true按钮才生效)",
+               (EnableDynTrailV1 ? "开" : "关"));
    Print("递增优先v1.326：深套不再把加仓间隔砍到100点(原TrapMode的MathMin已废)，第21笔起递增500→750→1000…一路走到底；深套仅保留手数反推TrapLotForNext。用户反馈原递增只生效一次(750后回100)");
    PrintFormat("预测调节奏v1.315：%s（仅逆势侧）分数≥%.0f起拉大加仓间隔→%.0f分×%.1f倍；顺势/横盘/低分不变、手数结构不动",
                (EnablePredictGapV1 ? "开" : "关"), PredictGapStartScoreV1, PredictGapFullScoreV1, PredictGapMaxMultV1);
@@ -8751,25 +8753,27 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
       Print("【面板】恢复守卫按钮已于 v1.239 移除；守卫始终生效，无需手动恢复");
       return;
    }
-   else if(sparam == "GP_BN5")
+   else if(sparam == "GP_BN9" || sparam == "GP_BN10")   // v1.327：动态止盈拆多/空独立按钮（GP_BN9多 / GP_BN10空）
    {
       if(!EnableDynTrailV1)            // v1.284 总开关关：面板按钮不生效
       {
          Print("【面板】动态止盈已被总开关 EnableDynTrailV1=false 禁用，按钮无效（改参数 true 后重挂才可用）");
          return;
       }
-      bool to = !TrailAny();           // 全关→全开；任一开着→全关
-      g_trail_side[0] = to;
-      g_trail_side[1] = to;
-      if(!to)
-      {
-         TrailClearSide(SIDE_BUY);
-         TrailClearSide(SIDE_SELL);
-      }
-      PrintFormat("【面板】逐单追踪止盈（两侧）%s%s", (to ? "开启" : "关闭"),
-                  to ? StringFormat("（单笔 ≥%.0f 点开始追踪，回落 %.0f%%/停滞 %d 秒逐单落袋）",
-                              TargetPoints(1) * DynTpArmPercent / 100.0, DynTpGiveBackPct, DynTpStallSeconds)
-                     : "（止盈距离仍按固定公式）");
+      int  ts   = (sparam == "GP_BN9") ? SIDE_BUY : SIDE_SELL;   // GP_BN9→多侧，GP_BN10→空侧
+      bool to   = !g_trail_side[ts];                              // 只切该侧，另一侧不动
+      g_trail_side[ts] = to;
+      if(!to) TrailClearSide(ts);                                 // 关该侧时清掉该侧追踪记录
+      PrintFormat("【面板】逐单追踪止盈·%s侧 %s%s", (ts == SIDE_BUY ? "多" : "空"), (to ? "开启" : "关闭"),
+                  to ? StringFormat("（单笔 ≥%.0f 点开始追踪，回落 %.0f%%/停滞 %d 秒逐单落袋；另一侧%s）",
+                              TargetPoints(1) * DynTpArmPercent / 100.0, DynTpGiveBackPct, DynTpStallSeconds,
+                              (g_trail_side[1-ts] ? "保持开" : "保持关"))
+                     : "（该侧止盈距离仍按固定公式，另一侧不变）");
+   }
+   // v1.327：GP_BN5 原「动态止盈」总按钮已撤，分支保留空操作防旧对象误触
+   else if(sparam == "GP_BN5")
+   {
+      return;
    }
    // v1.232：GP_BN15「扩距」按钮已删（功能彻底删除）；分支保留空操作防旧对象误触
    else if(sparam == "GP_BN15")
@@ -8803,12 +8807,6 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
       // v1.226：衰竭首单闸已禁用、按钮已隐藏；g_ex_on 保持开以维持衰竭加仓闸与状态机S4。
       Print("【面板】衰竭首单闸已于 v1.226 禁用（按钮隐藏）；衰竭加仓闸与状态机S4仍照常工作");
    }
-   // v1.231：GP_BN9/10 动态止盈多空分开关已删（只留总开关 GP_BN5）；分支保留空操作防旧对象误触
-   else if(sparam == "GP_BN9" || sparam == "GP_BN10")
-   {
-      return;
-   }
-
    // v1.228：GP_BN25 补仓1笔 / GP_BN26 11单限制 / GP_BN30 单边优先 已删，分支保留空操作防旧对象误触
    else if(sparam == "GP_BN25" || sparam == "GP_BN26" || sparam == "GP_BN30")
    {

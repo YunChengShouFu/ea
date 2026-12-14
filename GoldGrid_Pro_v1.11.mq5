@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.319"
-#property description "v1.319逆势平仓降敏(RtBoostStopAtrV1=4.0改V2=6.0,实时冲击要更强才直达8分平逆势;换后缀强制刷新图表旧值)+v1.318止损改按行情恢复(停够2小时且分数回落到≤5分持续30秒才恢复开仓;切日仍作兜底)+v1.317修止损面板方向+v1.316稳健方向修复+v1.315预测调节奏+v1.314预测三刀加深+v1.313取消全部上限+v1.310大行情止损+v1.303分数硬闸+v1.282篮子止盈+v1.277裸奔"
+#property version   "1.320"
+#property description "v1.320快慢分档修复慢逆势漏判(8分燃料拆两组:快信号急冲/直冲/M5前兆走RtBoostStopAtrV2=6.0治误报,慢信号慢趋势/回撤转向走RtBoostSlowStopAtrV1=4.0保慢单边识别)+v1.319逆势平仓降敏(4.0改6.0)+v1.318止损改按行情恢复+v1.317修止损面板方向+v1.316稳健方向修复+v1.315预测调节奏+v1.314预测三刀加深+v1.313取消全部上限+v1.310大行情止损+v1.303分数硬闸+v1.282篮子止盈+v1.277裸奔"
 
 #include <Trade\Trade.mqh>
 
@@ -31,7 +31,8 @@ input bool   EnableRealtimeBoost  = true;         // 实时强信号升分（默
 input int    RealtimeBoostCapV2   = 8;            // v1.314 升分封顶6→8（换后缀V2强制刷新图表旧值6）；需配合RtBoostStopAtrV2才有8分档
 input double RtBoostAddAtr        = 2.0;          // 实时强度≥该×ATR → 至少 5 分（停逆势加仓）
 input double RtBoostFirstAtr      = 3.0;          // 实时强度≥该×ATR → 至少 6 分（停逆势首单+加仓）
-input double RtBoostStopAtrV2     = 6.0;          // v1.319 逆势平仓降敏：4.0→6.0（换后缀V2强制刷新图表旧值4；越大越难直达8分、平逆势越少）。实时强度≥该×ATR → 至少 8 分（直达大行情全平止损线）
+input double RtBoostStopAtrV2     = 6.0;          // v1.319 快信号门槛：4.0→6.0（换后缀V2强制刷新图表旧值4）。秒级急冲/实时直冲/M5前兆≥该×ATR → 至少8分；调大治急拉误报
+input double RtBoostSlowStopAtrV1 = 4.0;          // v1.320 慢信号门槛（快慢分档新增）：慢趋势位移/回撤转向≥该×ATR → 至少8分平逆势；保持4.0让慢单边判得出来，与快信号6.0分开
 // v1.314 第三刀：M5 前兆判据——现价偏离已收盘 M5 EMA21 达阈值即预警，比 H4/H1/M15 收盘判据早
 input bool   EnableM5FrontV1      = true;         // v1.314 M5前兆判据开关（默认开；关=退回旧评分结构）
 input double M5FrontAtrMultV1     = 2.0;          // v1.314 M5前兆门槛：现价偏离M5 EMA21≥该×M5 ATR（越小越早、过小震荡误报）
@@ -481,7 +482,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.319"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.320"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -3810,19 +3811,24 @@ int BigTrendScore(int &dir)
    // 方向明确即升；横盘放行期原则上不升，但强直冲（≥FastNowAtrMultV2）说明是真起单边，例外放行。
    if(EnableRealtimeBoost && dir != 0 && (!g_stall_rel || MathAbs(g_diag[12]) >= FastNowAtrMultV2))
    {
-      // 取同向的实时强度最大值：回撤转向幅度 / 慢趋势净位移 / 秒级急冲 / 实时直冲 / M5前兆
-      double rt = 0.0;
-      if(g_rev_dir == dir)  rt = MathMax(rt, (dir > 0 ? g_rev_up : g_rev_dn));
-      if(g_slow_dir == dir) rt = MathMax(rt, g_slow_disp);
-      if(g_burst_dir == dir) rt = MathMax(rt, MathAbs(g_burst));
+      // v1.320 快慢分档：把 5 路燃料按"急冲/慢爬"拆两组，各自判 8 分门槛。
+      //   快信号(秒级急冲/实时直冲/M5前兆)几秒冲高易误报 → 用 RtBoostStopAtrV2(=6) 高门槛；
+      //   慢信号(慢趋势位移/回撤转向)慢单边幅度小 → 用 RtBoostSlowStopAtrV1(=4) 低门槛，保住慢逆势识别。
+      //   取同向的最大值；5/6 分档仍取全部燃料最大值 rt，行为不变。
+      double rtSlow = 0.0, rtFast = 0.0;
+      if(g_rev_dir == dir)  rtSlow = MathMax(rtSlow, (dir > 0 ? g_rev_up : g_rev_dn));  // 回撤转向=慢信号
+      if(g_slow_dir == dir) rtSlow = MathMax(rtSlow, g_slow_disp);                        // 慢趋势位移=慢信号
+      if(g_burst_dir == dir) rtFast = MathMax(rtFast, MathAbs(g_burst));                  // 秒级急冲=快信号
       // v1.220 A：实时直冲计入升分燃料（与方向同向才计，避免反向信号错误加成）
-      if((g_diag[12] > 0.0 ? 1 : -1) == dir) rt = MathMax(rt, MathAbs(g_diag[12]));
+      if((g_diag[12] > 0.0 ? 1 : -1) == dir) rtFast = MathMax(rtFast, MathAbs(g_diag[12]));
       // v1.314：M5 前兆计入升分燃料（与方向同向才计）
       if(EnableM5FrontV1 && (g_diag[13] > 0.0 ? 1 : -1) == dir && MathAbs(g_diag[13]) > 0.0)
-         rt = MathMax(rt, MathAbs(g_diag[13]));
+         rtFast = MathMax(rtFast, MathAbs(g_diag[13]));
+      double rt = MathMax(rtSlow, rtFast);   // 5/6 分档用全部燃料最大值，维持原行为
 
       int boost = 0;
-      if(rt >= RtBoostStopAtrV2)     boost = 8;   // v1.314 新档：强实时信号直达大行情全平止损线
+      // v1.320：快信号走高门槛（治急拉误报）、慢信号走低门槛（治慢逆势漏判），任一达标即 8 分
+      if(rtFast >= RtBoostStopAtrV2 || rtSlow >= RtBoostSlowStopAtrV1) boost = 8;
       else if(rt >= RtBoostFirstAtr) boost = 6;
       else if(rt >= RtBoostAddAtr)   boost = 5;
       if(boost > 0)
@@ -8114,8 +8120,8 @@ int OnInit()
    PrintFormat("预测加深v1.314：实时升分封顶%d(原6) 强实时≥%.1f×ATR直达8分止损 | 权重 大周期25/中周期25/推进40/波动10 | M5前兆:%s(现价偏离M5 EMA21≥%.1f×M5ATR)",
                RealtimeBoostCapV2, RtBoostStopAtrV2,
                (EnableM5FrontV1 ? "开" : "关"), M5FrontAtrMultV1);
-   PrintFormat("逆势平仓降敏v1.319：RtBoostStopAtrV2=%.1f（原V1=4.0→V2=6.0，换后缀刷新图表旧值）；实时冲击要≥%.1f×ATR才直达8分平逆势，4~6×ATR区间不再误触发",
-               RtBoostStopAtrV2, RtBoostStopAtrV2);
+   PrintFormat("快慢分档v1.320：快信号(急冲/直冲/M5前兆)≥%.1f×ATR→8分治误报；慢信号(慢趋势/回撤转向)≥%.1f×ATR→8分保慢逆势识别；5/6分档不变",
+               RtBoostStopAtrV2, RtBoostSlowStopAtrV1);
    PrintFormat("预测调节奏v1.315：%s（仅逆势侧）分数≥%.0f起拉大加仓间隔→%.0f分×%.1f倍；顺势/横盘/低分不变、手数结构不动",
                (EnablePredictGapV1 ? "开" : "关"), PredictGapStartScoreV1, PredictGapFullScoreV1, PredictGapMaxMultV1);
    PrintFormat("稳健方向v1.316：%s（关=退回v1.315瞬时回撤即可翻方向）；现价回撤/直冲与收盘方向相反时需≥%.1f×ATR才算真反转才翻向，上涨途中回调不再被判下跌全平",

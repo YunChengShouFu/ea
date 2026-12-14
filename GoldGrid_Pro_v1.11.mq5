@@ -4,8 +4,8 @@
 //|  v1.10：大单边预测器（10 判据多周期打分）→ 认出来就双向停单       |
 //+------------------------------------------------------------------+
 #property copyright "GGR"
-#property version   "1.323"
-#property description "v1.323给7分平逆势加面板按钮开关(默认关=不按分数平仓,点「平逆势」按钮才开,重挂复位):禁逆势闸6分拦开仓与最后防线25%保命不受按钮影响恒生效。+v1.322恢复分数闸(禁逆势7→6/平逆势8→7)+关逐步减仓+v1.321三层资金风控+v1.320快慢分档+v1.319降敏+v1.318恢复+v1.316稳健方向+v1.314预测加深+v1.282篮子止盈+v1.277裸奔"
+#property version   "1.324"
+#property description "v1.324单数间隔第21笔起改递增(原固定500作废:第21笔500点起,每多一笔+250点→750/1000/1250…,可封顶;1~20笔100/100/100/200不变)+v1.323给7分平逆势加面板按钮开关(默认关=不按分数平仓,点「平逆势」按钮才开,重挂复位)+v1.322恢复分数闸(禁逆势6/平逆势7)+关逐步减仓+v1.321三层资金风控+v1.320快慢分档+v1.319降敏+v1.318恢复+v1.316稳健方向+v1.314预测加深+v1.282篮子止盈+v1.277裸奔"
 
 #include <Trade\Trade.mqh>
 
@@ -442,10 +442,10 @@ input double CntGap1PtsV5           = 100.0;       // v1.289单数阶梯：第1~
 input double CntGap2PtsV5           = 100.0;       // v1.289：第6~10笔 100
 input double CntGap3PtsV5           = 100.0;       // v1.289：第11~15笔 100
 input double CntGap4PtsV5           = 200.0;       // v1.289：第16~20笔 200（原150）
-input double CntGap5PtsV5           = 500.0;       // v1.289：第21~24笔 500（原200）
-input double CntGap6PtsV5           = 500.0;       // v1.289：第25~30笔 500（原200）
-input double CntGap7PtsV5           = 500.0;       // v1.289：第31~40笔 500（原200）
-input double CntGap8PtsV5           = 500.0;       // v1.289：第41笔起 500（原200）
+// v1.324 第21笔起改递增：原固定500的4档(CntGap5~8PtsV5)作废，换3个新参数(V1无图表旧值)
+input double CountGapIncStartV1     = 500.0;       // v1.324 第21笔起始间隔（点）：第21笔=此值
+input double CountGapIncStepV1      = 250.0;       // v1.324 每多一笔的递增步长（点）：500→750→1000→1250…
+input double CountGapIncCapV1       = 0.0;         // v1.324 递增封顶（点）：0=不封顶；>0=到顶后不再加大
 
 input group "===== 滑点检测 + 超阈暂停 ====="
 input bool   EnableSlipDiag     = true;          // 滑点记录诊断：成交后读真实成交价与请求价对比，写日志（默认开）
@@ -487,7 +487,7 @@ input int   TpLinePixels   = 150;                   // 止盈线长度（像素�
 #define SIDE_BUY   0
 #define SIDE_SELL  1
 
-#define EA_VER     "v1.323"   // 面板首行展示的迭代版本（改版时只需改这一处）
+#define EA_VER     "v1.324"   // 面板首行展示的迭代版本（改版时只需改这一处）
 
 #define CLR_UP     C'255,110,110'   // 涨/多：红（中式配色）
 #define CLR_DOWN   C'110,210,150'   // 跌/空：绿
@@ -2430,10 +2430,11 @@ double CountGapPoints(const int count)
    if(count <= 9)  return CntGap2PtsV5;   // 第6~10笔 → 100
    if(count <= 14) return CntGap3PtsV5;   // 第11~15笔 → 100
    if(count <= 19) return CntGap4PtsV5;   // 第16~20笔 → 200
-   if(count <= 23) return CntGap5PtsV5;   // 第21~24笔 → 500
-   if(count <= 29) return CntGap6PtsV5;   // 第25~30笔 → 500
-   if(count <= 39) return CntGap7PtsV5;   // 第31~40笔 → 500
-   return CntGap8PtsV5;                    // 第41笔起 → 500
+   // v1.324 第21笔起递增：入参count=已持有笔数，下一笔是第count+1笔。
+   //   第21笔(count=20)→起始500；第22笔(count=21)→750；第23笔→1000…每多一笔+CountGapIncStepV1
+   double gap = CountGapIncStartV1 + (double)(count - 20) * CountGapIncStepV1;
+   if(CountGapIncCapV1 > 0.0 && gap > CountGapIncCapV1) gap = CountGapIncCapV1;  // 封顶（0=不封顶）
+   return gap;
 }
 
 double IntervalForSide(const int side, const int count)
@@ -7708,9 +7709,9 @@ void PanelUpdate(const bool force = false)
          int c0 = (int)CountL(SIDE_BUY, GL());
          int c1 = (int)CountL(SIDE_SELL, GL());
          string cntLine = StringFormat("单数阶梯间隔：开（多第%d笔→%.0f点/空第%d笔→%.0f点；"
-                                       "1~15笔%.0f/16~20笔%.0f/21笔起%.0f点；不读行情）",
+                                       "1~15笔%.0f/16~20笔%.0f/21笔起%.0f+%.0f/笔递增；不读行情）",
                                        c0+1, CountGapPoints(c0), c1+1, CountGapPoints(c1),
-                                       CntGap3PtsV5, CntGap4PtsV5, CntGap8PtsV5);
+                                       CntGap3PtsV5, CntGap4PtsV5, CountGapIncStartV1, CountGapIncStepV1);
          swTip += "\n" + cntLine;
          swTxt += StringFormat("单数档%.0f/%.0f·", CountGapPoints(c0), CountGapPoints(c1));
       }
@@ -8235,6 +8236,10 @@ int OnInit()
                (TrimAutoClose ? "开" : "关"), (EnableEmergencyStopV1 ? "开" : "关"));
    PrintFormat("平逆势按钮v1.323：默认%s(不按分数平仓)，面板「平逆势」按钮点一下才开启；参数许可=%s。禁逆势闸(6分拦开仓)/最后防线(25%%保命)不受按钮影响恒生效",
                (g_bigstop_ui_on ? "开" : "关"), (EnableBigTrendStopV3 ? "开" : "关"));
+   PrintFormat("递增间隔v1.324：第21笔起改为递增间隔，起始%.0f点/每多一笔+%.0f点（21笔%.0f→22笔%.0f→23笔%.0f…），封顶%s；1~20笔固定档(100/100/100/200)不变",
+               CountGapIncStartV1, CountGapIncStepV1, CountGapIncStartV1,
+               CountGapIncStartV1+CountGapIncStepV1, CountGapIncStartV1+2*CountGapIncStepV1,
+               (CountGapIncCapV1 > 0.0 ? StringFormat("%.0f点", CountGapIncCapV1) : "不封顶"));
    PrintFormat("预测调节奏v1.315：%s（仅逆势侧）分数≥%.0f起拉大加仓间隔→%.0f分×%.1f倍；顺势/横盘/低分不变、手数结构不动",
                (EnablePredictGapV1 ? "开" : "关"), PredictGapStartScoreV1, PredictGapFullScoreV1, PredictGapMaxMultV1);
    PrintFormat("稳健方向v1.316：%s（关=退回v1.315瞬时回撤即可翻方向）；现价回撤/直冲与收盘方向相反时需≥%.1f×ATR才算真反转才翻向，上涨途中回调不再被判下跌全平",

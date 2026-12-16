@@ -2896,6 +2896,7 @@ int BuildChainLots(const double start_lot, double &out[])
 // 开一笔链单（带逐单 TP，备注★顺）：skip_limits=true 时跳过网格单边手数上限，只守保证金/单笔上限
 bool OpenChainLot(const int side, const double lots, const int seq, const double tp)
 {
+   if(MaxTotalLossMoney > 0.0 && TotalFloatingAllMoney() <= -MaxTotalLossMoney) return false;   // 防爆仓闸：双向总浮亏触线时链单也停开（与 CanOpenNew 同口径）
    if(BigTrendStopBlocks()) return false;   // v1.310 大行情止损：当日停开期内链单一律拦
    if(ComboBlocksOpen(side)) return false;   // v1.267 组合止损栈封锁（日熔断/波动异常/单侧封锁）
    if(SlipPauseBlocks()) return false;   // v1.163 滑点超阈暂停
@@ -5040,6 +5041,7 @@ double RushTpPrice(const int side, const double ref, double &tp_out)
 
 bool OpenRushLot(const int side, const double lots, const double tp)
 {
+   if(MaxTotalLossMoney > 0.0 && TotalFloatingAllMoney() <= -MaxTotalLossMoney) return false;   // 防爆仓闸：双向总浮亏触线时追势单也停开（与 CanOpenNew 同口径）
    if(BigTrendStopBlocks()) return false;   // v1.310 大行情止损：当日停开期内追势单一律拦
    if(ComboBlocksOpen(side)) return false;   // v1.267 组合止损栈封锁（日熔断/波动异常/单侧封锁）
    if(SlipPauseBlocks()) return false;
@@ -5863,7 +5865,7 @@ void EmergencyStopGuard()
 
    // 冷却期内：只维持封锁，不再判触发
    for(int s = 0; s < 2; s++)
-      if(g_emergency_until[s] > now && now >= g_emergency_until[s])
+      if(g_emergency_until[s] > 0 && now >= g_emergency_until[s])
       {
          g_emergency_until[s] = 0;
          g_emergency_fired[s] = false;
